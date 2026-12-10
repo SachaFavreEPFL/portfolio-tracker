@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, Self
 
@@ -173,6 +174,156 @@ class PortfolioUpdateResult(BaseModel):
         return [item for item in self.results if not item.ok]
 
 
+def _require_non_empty_str(value: Any, *, field_name: str = "Ce champ") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} doit être une chaîne de caractères non vide.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} ne peut pas être vide.")
+    return cleaned
+
+
+def _reject_bool_number(value: Any, *, field_name: str = "Ce champ") -> Any:
+    # En Python, bool est une sous-classe de int : True/False ne doivent pas être acceptés comme nombres.
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} doit être un nombre, pas un booléen.")
+    return value
+
+
+class PortfolioPosition(BaseModel):
+    """Position détenue dans un portefeuille (quantité positive, fractions autorisées)."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    shares: float = Field(gt=0)
+    avg_cost: float | None = Field(default=None, gt=0)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return _require_non_empty_str(value, field_name="symbol").upper()
+
+    @field_validator("shares", "avg_cost", mode="before")
+    @classmethod
+    def _reject_bool_values(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="La valeur numérique")
+
+
+class PortfolioSnapshot(BaseModel):
+    """Photographie à un instant T des positions et liquidités d'un portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    updated_at: datetime
+    positions: list[PortfolioPosition] = Field(default_factory=list)
+    cash: float = Field(default=0.0, ge=0)
+
+    @field_validator("cash", mode="before")
+    @classmethod
+    def _reject_bool_cash(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="cash")
+
+    @model_validator(mode="after")
+    def _validate_unique_symbols(self) -> Self:
+        seen: set[str] = set()
+        for position in self.positions:
+            if position.symbol in seen:
+                raise ValueError(f"Symbole en doublon dans le snapshot : '{position.symbol}'.")
+            seen.add(position.symbol)
+        return self
+
+
+class AllocationLine(BaseModel):
+    """Ligne valorisée d'une position dans un portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    shares: float
+    price: float
+    market_value: float
+    weight_pct: float
+    exceeds_max_weight: bool = False
+
+
+class PortfolioValuation(BaseModel):
+    """Valorisation déterministe complète d'un portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    profile_id: str
+    total_equity_value: float
+    cash: float
+    total_value: float
+    lines: list[AllocationLine] = Field(default_factory=list)
+
+
+class PortfolioProfile(BaseModel):
+    """Profil utilisateur complet incluant stratégie, watchlist et snapshot."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    id: str
+    name: str
+    telegram_chat_id: str
+    strategy: str
+    max_position_pct: float = Field(default=25.0, gt=0, le=100)
+    watchlist: list[str] = Field(default_factory=list)
+    snapshot: PortfolioSnapshot = Field(
+        default_factory=lambda: PortfolioSnapshot(updated_at=datetime.now(UTC))
+    )
+
+    @field_validator("id", "name", "telegram_chat_id", "strategy", mode="before")
+    @classmethod
+    def _validate_non_empty_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("max_position_pct", mode="before")
+    @classmethod
+    def _reject_bool_max_pct(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="max_position_pct")
+
+    @field_validator("watchlist", mode="before")
+    @classmethod
+    def _normalize_watchlist(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("watchlist doit être une liste de symboles.")
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            symbol = _require_non_empty_str(item, field_name="Symbole de watchlist").upper()
+            if symbol not in seen:
+                seen.add(symbol)
+                normalized.append(symbol)
+        return normalized
+
+
+class PreferencesConfig(BaseModel):
+    """Configuration globale multi-profils stockée dans preferences.json."""
+
+    model_config = ConfigDict(frozen=True)
+
+    profiles: list[PortfolioProfile] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_unique_profiles(self) -> Self:
+        seen_ids: set[str] = set()
+        seen_chat_ids: set[str] = set()
+        for profile in self.profiles:
+            if profile.id in seen_ids:
+                raise ValueError(f"Identifiant de profil en doublon : '{profile.id}'.")
+            seen_ids.add(profile.id)
+            if profile.telegram_chat_id in seen_chat_ids:
+                raise ValueError(
+                    f"telegram_chat_id en doublon : '{profile.telegram_chat_id}'."
+                )
+            seen_chat_ids.add(profile.telegram_chat_id)
+        return self
+
+
 class MarketDataProvider(Protocol):
     """Contrat d'interface pour tout fournisseur de données boursières."""
 
@@ -183,3 +334,16 @@ class StockEvaluator(Protocol):
     """Contrat d'interface pour tout évaluateur d'action."""
 
     def evaluate(self, stock: StockData) -> StockEvaluation: ...
+
+
+class PortfolioStore(Protocol):
+    """Contrat d'interface pour la lecture et la persistance de preferences.json."""
+
+    def load_preferences(self) -> tuple[PreferencesConfig, str | int | None]: ...
+
+    def save_preferences(
+        self,
+        config: PreferencesConfig,
+        *,
+        version_token: str | int | None = None,
+    ) -> None: ...

@@ -145,9 +145,18 @@ def _build_evaluation_prompt(
     stock: StockData,
     *,
     analysis_date: str | None = None,
+    portfolio_context: str | None = None,
 ) -> str:
     stock_json = json.dumps(stock.model_dump(mode="json"), indent=2, ensure_ascii=False)
     date_line = f"Date d'analyse : {analysis_date}\n" if analysis_date else ""
+    cleaned_context = portfolio_context.strip() if portfolio_context is not None else ""
+    context_block = (
+        "\n\nContexte portefeuille du profil (tiens compte de la stratégie, "
+        "du poids actuel de l'action et de l'exposition maximale autorisée) :\n"
+        f"{cleaned_context}"
+        if cleaned_context
+        else ""
+    )
     return (
         "Tu es un analyste financier rigoureux. Évalue l'action ci-dessous en croisant "
         "les données financières fournies avec une recherche Google sur son actualité récente "
@@ -168,7 +177,7 @@ def _build_evaluation_prompt(
         "- summary : synthèse concise et factuelle intégrant fondamentaux et actualité récente.\n"
         "- strengths : liste des principaux points forts observables.\n"
         "- risks : liste des principaux risques ou points de vigilance.\n\n"
-        f"Données de l'action :\n{stock_json}"
+        f"Données de l'action :\n{stock_json}{context_block}"
     )
 
 
@@ -299,11 +308,20 @@ class GeminiStockEvaluator(StockEvaluator):
         self._clock = clock
         self._max_validation_retries = max_validation_retries
 
-    def evaluate(self, stock: StockData) -> StockEvaluation:
+    def evaluate(
+        self,
+        stock: StockData,
+        *,
+        portfolio_context: str | None = None,
+    ) -> StockEvaluation:
         url = f"{self._api_base_url}/models/{self._model}:generateContent"
         headers = {"x-goog-api-key": self._api_key}
         analysis_date = self._clock().date().isoformat()
-        base_prompt = _build_evaluation_prompt(stock, analysis_date=analysis_date)
+        base_prompt = _build_evaluation_prompt(
+            stock,
+            analysis_date=analysis_date,
+            portfolio_context=portfolio_context,
+        )
 
         last_validation_note: str | None = None
         for attempt in range(self._max_validation_retries + 1):

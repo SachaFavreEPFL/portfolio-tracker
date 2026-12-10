@@ -1430,3 +1430,58 @@ def test_http_post_json_rejects_oversized_response_body(monkeypatch: pytest.Monk
         )
 
     assert read_sizes == [65]
+
+
+def test_evaluate_injects_portfolio_context_into_prompt() -> None:
+    captured_prompts: list[str] = []
+    stock = _sample_stock()
+    response = _gemini_response_from_text(json.dumps(_valid_evaluation_payload()))
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return response
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    context = "Profil Sacha : poids actuel NVDA = 28.5%, limite max = 25.0%, stratégie = Croissance tech."
+
+    result = evaluator.evaluate(stock, portfolio_context=context)
+
+    assert result.symbol == "NVDA"
+    assert len(captured_prompts) == 1
+    sent_prompt = captured_prompts[0]
+    assert "Contexte portefeuille du profil" in sent_prompt
+    assert context in sent_prompt
+
+
+def test_evaluate_without_portfolio_context_preserves_historical_prompt() -> None:
+    captured_prompts: list[str] = []
+    stock = _sample_stock()
+    response = _gemini_response_from_text(json.dumps(_valid_evaluation_payload()))
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return response
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+
+    result_default = evaluator.evaluate(stock)
+    result_blank = evaluator.evaluate(stock, portfolio_context="   \n\t  ")
+
+    assert result_default.verdict == "ACHAT"
+    assert result_blank.verdict == "ACHAT"
+    assert len(captured_prompts) == 2
+    assert "Contexte portefeuille du profil" not in captured_prompts[0]
+    assert captured_prompts[0] == captured_prompts[1]
+    assert captured_prompts[0] == _build_evaluation_prompt(
+        stock, analysis_date=evaluator._clock().date().isoformat()
+    )
