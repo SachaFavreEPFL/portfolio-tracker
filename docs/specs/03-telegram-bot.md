@@ -11,19 +11,18 @@ Permettre de recevoir les analyses du portefeuille sur Telegram et de mettre à 
 
 ## 3. Commandes V1
 
-### `/display`
-- **Usage** : `/display`
+### `display`
+- **Usage** : `display`
 - **Comportement** :
-  1. Charge le `PortfolioSnapshot` du profil correspondant au `chat_id`.
-  2. Calcule la valorisation et la répartition via `MarketDataProvider` (`portfolio_math.py`).
-  3. Renvoie un message lisible contenant :
+  1. Charge le `PortfolioSnapshot` du profil correspondant au `chat_id` (aucun appel `yfinance` ni calcul de valorisation).
+  2. Renvoie un message lisible contenant :
      - Nom du profil et date de mise à jour
-     - Pour chaque position : `SYMBOL — <qty> actions | <prix> | <valeur> (<poids>%)`
-     - Liquidités (`cash`) si > 0 et valeur totale du portefeuille
+     - Pour chaque position : `SYMBOL — <qty> actions` (et `PRU` si renseigné)
+     - Liquidités (`cash`) si > 0
      - Message clair si le portefeuille est vide.
 
-### `/buy <SYMBOL> <QTY>`
-- **Usage** : `/buy NVDA 3` ou `/buy aapl 1.5`
+### `buy <SYMBOL> <QTY>`
+- **Usage** : `buy NVDA 3` ou `buy aapl 1.5`
 - **Validation** :
   - Exactement 2 arguments attendus ; sinon renvoyer l'aide de syntaxe.
   - `<SYMBOL>` normalisé en majuscules (`strip().upper()`).
@@ -34,8 +33,8 @@ Permettre de recevoir les analyses du portefeuille sur Telegram et de mettre à 
   3. Sauvegarde le snapshot via `PortfolioStore`.
   4. Répond avec confirmation : `✅ Achat enregistré : +<QTY> <SYMBOL> (nouveau total : <TOTAL> actions)`.
 
-### `/sell <SYMBOL> <QTY>`
-- **Usage** : `/sell NVDA 2`
+### `sell <SYMBOL> <QTY>`
+- **Usage** : `sell NVDA 2`
 - **Validation** :
   - Mêmes règles de syntaxe et `QTY > 0`.
   - Vérifie que `<SYMBOL>` est présent dans le snapshot et que `QTY <= shares` détenues. Sinon, retourne une erreur explicite sans modifier le fichier.
@@ -45,8 +44,15 @@ Permettre de recevoir les analyses du portefeuille sur Telegram et de mettre à 
   3. Sauvegarde le snapshot via `PortfolioStore`.
   4. Répond avec confirmation : `✅ Vente enregistrée : -<QTY> <SYMBOL> (restant : <TOTAL> actions)`.
 
-### `/help` (ou `/start`)
-- Affiche la liste concise des commandes disponibles (`/display`, `/buy`, `/sell`).
+### `eval [SYMBOL]`
+- **Usage** : `eval` (évalue les positions + la watchlist du profil) ou `eval NVDA` (évalue une action précise avec le contexte du portefeuille).
+- **Comportement** :
+  1. Valorise le snapshot via `MarketDataProvider` (`portfolio_math.py`, en s'appuyant sur le cache local 24h de `yfinance`).
+  2. Pour chaque symbole ciblé, construit le contexte portefeuille (stratégie, poids actuel, `max_position_pct`) et appelle `GeminiStockEvaluator`.
+  3. Renvoie le bilan complet (valorisation + répartition + verdicts/scores/commentaires Gemini), découpé automatiquement si le message dépasse 4096 caractères.
+
+### `help` (ou `start`)
+- Affiche la liste concise des commandes disponibles (`display`, `buy`, `sell`, `eval`, `help`). Un `/` initial reste toléré (notamment `/start` envoyé par Telegram).
 
 ## 4. Sortie proactive (envoi des bilans)
 - Méthode `send_portfolio_report(chat_id, valuation, evaluations)` :

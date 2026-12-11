@@ -14,7 +14,7 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 | **1. Infra GCP (fait)** | Compte GCP, facturation, activation GCS / Cloud Run / Cloud Scheduler | — |
 | **2. Socle métier & multi-profils** | Contrats `UserProfile` / `PortfolioSnapshot`, calcul de répartition, injection dans Gemini, `JsonPortfolioStore` | [`01-domain-and-profiles.md`](01-domain-and-profiles.md) |
 | **3. Stockage GCS** | `GcsPortfolioStore` derrière le même `Protocol` + gestion de concurrence (`if_generation_match`) | [`02-gcs-storage.md`](02-gcs-storage.md) |
-| **4. Bot Telegram (local)** | Commandes `/display`, `/buy`, `/sell` (compatible JSON local & GCS) + envoi des bilans en mode *polling* | [`03-telegram-bot.md`](03-telegram-bot.md) |
+| **4. Bot Telegram (local)** | Commandes `display`, `buy`, `sell`, `eval`, `help` (compatible JSON local & GCS) + envoi des bilans en mode *polling* | [`03-telegram-bot.md`](03-telegram-bot.md) |
 | **5. Déploiement Cloud Run** | Endpoint FastAPI (Webhook Telegram + Job mensuel), `Dockerfile`, Cloud Scheduler | [`04-cloud-run-deploy.md`](04-cloud-run-deploy.md) |
 | **6. Nettoyage Apple Numbers** | Suppression de `numbers_portfolio.py`, `numbers-parser` et des options CLI associées (remplacés par GCS + historique Telegram) | [`05-cleanup-numbers.md`](05-cleanup-numbers.md) |
 
