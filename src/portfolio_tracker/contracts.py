@@ -1,10 +1,11 @@
+import re
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_COMMENT_LENGTH = 200
+SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
 
@@ -126,60 +127,23 @@ class StockEvaluation(BaseModel):
         return format_verdict(self.verdict)
 
 
-class PortfolioRow(BaseModel):
-    """Contrat d'une ligne d'action lue depuis un fichier portefeuille."""
-
-    model_config = ConfigDict(frozen=True)
-
-    row_index: int
-    symbol: str
-
-
-class PortfolioRowResult(BaseModel):
-    """Contrat du résultat d'analyse d'une ligne de portefeuille."""
-
-    model_config = ConfigDict(frozen=True)
-
-    row_index: int
-    symbol: str
-    score: int | None = None
-    comment: str | None = None
-    decision: str | None = None
-    error: str | None = None
-
-    @property
-    def ok(self) -> bool:
-        return self.error is None
-
-
-class PortfolioUpdateResult(BaseModel):
-    """Contrat de résultat global de la mise à jour d'un portefeuille Numbers."""
-
-    model_config = ConfigDict(frozen=True)
-
-    input_path: Path
-    output_path: Path
-    sheet_name: str
-    table_name: str
-    decision_column_created: bool = False
-    saved: bool = True
-    results: list[PortfolioRowResult] = Field(default_factory=list)
-
-    @property
-    def succeeded(self) -> list[PortfolioRowResult]:
-        return [item for item in self.results if item.ok]
-
-    @property
-    def failed(self) -> list[PortfolioRowResult]:
-        return [item for item in self.results if not item.ok]
-
-
 def _require_non_empty_str(value: Any, *, field_name: str = "Ce champ") -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_name} doit être une chaîne de caractères non vide.")
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{field_name} ne peut pas être vide.")
+    return cleaned
+
+
+def normalize_symbol(value: Any, *, field_name: str = "symbol") -> str:
+    """Normalise (strip + majuscules) et valide le format strict d'un symbole boursier."""
+    cleaned = _require_non_empty_str(value, field_name=field_name).upper()
+    if SYMBOL_PATTERN.fullmatch(cleaned) is None:
+        raise ValueError(
+            f"{field_name} invalide : '{cleaned}' "
+            "(1 à 16 caractères autorisés : A-Z, 0-9, '.', '-', '^', '=')."
+        )
     return cleaned
 
 
@@ -191,18 +155,18 @@ def _reject_bool_number(value: Any, *, field_name: str = "Ce champ") -> Any:
 
 
 class PortfolioPosition(BaseModel):
-    """Position détenue dans un portefeuille (quantité positive, fractions autorisées)."""
+    """Position dans un portefeuille (quantité positive ou nulle ; 0 = action suivie sans possession)."""
 
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     symbol: str
-    shares: float = Field(gt=0)
+    shares: float = Field(ge=0)
     avg_cost: float | None = Field(default=None, gt=0)
 
     @field_validator("symbol", mode="before")
     @classmethod
     def _normalize_symbol(cls, value: Any) -> str:
-        return _require_non_empty_str(value, field_name="symbol").upper()
+        return normalize_symbol(value, field_name="symbol")
 
     @field_validator("shares", "avg_cost", mode="before")
     @classmethod
@@ -256,11 +220,12 @@ class PortfolioValuation(BaseModel):
     total_equity_value: float
     cash: float
     total_value: float
+    currency: str | None = None
     lines: list[AllocationLine] = Field(default_factory=list)
 
 
 class PortfolioProfile(BaseModel):
-    """Profil utilisateur complet incluant stratégie, watchlist et snapshot."""
+    """Profil utilisateur complet incluant stratégie et snapshot."""
 
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
@@ -269,36 +234,104 @@ class PortfolioProfile(BaseModel):
     telegram_chat_id: str
     strategy: str
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
-    watchlist: list[str] = Field(default_factory=list)
+    base_currency: str | None = None
     snapshot: PortfolioSnapshot = Field(
         default_factory=lambda: PortfolioSnapshot(updated_at=datetime.now(UTC))
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_watchlist(cls, data: Any) -> Any:
+        # Assure la rétrocompatibilité des anciens preferences.json contenant une clé "watchlist".
+        if not isinstance(data, dict) or "watchlist" not in data:
+            return data
+
+        migrated = dict(data)
+        raw_watchlist = migrated.pop("watchlist")
+        if raw_watchlist is None:
+            return migrated
+        if not isinstance(raw_watchlist, list):
+            raise ValueError("watchlist doit être une liste de symboles.")
+
+        watchlist_symbols: list[str] = []
+        seen_watchlist: set[str] = set()
+        for item in raw_watchlist:
+            symbol = _require_non_empty_str(item, field_name="Symbole de watchlist").upper()
+            if symbol not in seen_watchlist:
+                seen_watchlist.add(symbol)
+                watchlist_symbols.append(symbol)
+
+        if not watchlist_symbols:
+            return migrated
+
+        snapshot = migrated.get("snapshot")
+        if snapshot is None:
+            migrated["snapshot"] = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=[
+                    PortfolioPosition(symbol=sym, shares=0.0) for sym in watchlist_symbols
+                ],
+            )
+            return migrated
+
+        if isinstance(snapshot, PortfolioSnapshot):
+            existing_symbols = {pos.symbol for pos in snapshot.positions}
+            positions = list(snapshot.positions)
+            for sym in watchlist_symbols:
+                if sym not in existing_symbols:
+                    existing_symbols.add(sym)
+                    positions.append(PortfolioPosition(symbol=sym, shares=0.0))
+            migrated["snapshot"] = snapshot.model_copy(update={"positions": positions})
+            return migrated
+
+        if isinstance(snapshot, dict):
+            snapshot_dict = dict(snapshot)
+            raw_positions = snapshot_dict.get("positions")
+            if raw_positions is None:
+                positions_list: list[Any] = []
+            elif isinstance(raw_positions, list):
+                positions_list = list(raw_positions)
+            else:
+                return migrated
+
+            existing_symbols = set()
+            for pos in positions_list:
+                if isinstance(pos, PortfolioPosition):
+                    existing_symbols.add(pos.symbol)
+                elif isinstance(pos, dict) and isinstance(pos.get("symbol"), str):
+                    cleaned = pos["symbol"].strip().upper()
+                    if cleaned:
+                        existing_symbols.add(cleaned)
+
+            for sym in watchlist_symbols:
+                if sym not in existing_symbols:
+                    existing_symbols.add(sym)
+                    positions_list.append({"symbol": sym, "shares": 0.0})
+
+            snapshot_dict["positions"] = positions_list
+            migrated["snapshot"] = snapshot_dict
+
+        return migrated
 
     @field_validator("id", "name", "telegram_chat_id", "strategy", mode="before")
     @classmethod
     def _validate_non_empty_texts(cls, value: Any) -> str:
         return _require_non_empty_str(value)
 
+    @field_validator("base_currency", mode="before")
+    @classmethod
+    def _normalize_base_currency(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("base_currency doit être une chaîne de caractères ou None.")
+        cleaned = value.strip().upper()
+        return cleaned or None
+
     @field_validator("max_position_pct", mode="before")
     @classmethod
     def _reject_bool_max_pct(cls, value: Any) -> Any:
         return _reject_bool_number(value, field_name="max_position_pct")
-
-    @field_validator("watchlist", mode="before")
-    @classmethod
-    def _normalize_watchlist(cls, value: Any) -> list[str]:
-        if value is None:
-            return []
-        if not isinstance(value, list):
-            raise ValueError("watchlist doit être une liste de symboles.")
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for item in value:
-            symbol = _require_non_empty_str(item, field_name="Symbole de watchlist").upper()
-            if symbol not in seen:
-                seen.add(symbol)
-                normalized.append(symbol)
-        return normalized
 
 
 class PreferencesConfig(BaseModel):

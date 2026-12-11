@@ -39,8 +39,13 @@ class _FakeMarketDataProvider(MarketDataProvider):
         return self._stocks[symbol]
 
 
-def _make_stock(symbol: str, price: float | None) -> StockData:
-    return StockData(symbol=symbol, name=f"Company {symbol}", currency="USD", price=price)
+def _make_stock(
+    symbol: str,
+    price: float | None,
+    *,
+    currency: str | None = "USD",
+) -> StockData:
+    return StockData(symbol=symbol, name=f"Company {symbol}", currency=currency, price=price)
 
 
 @pytest.fixture
@@ -53,13 +58,13 @@ def multi_profile_payload() -> dict[str, object]:
                 "telegram_chat_id": "100001",
                 "strategy": "Croissance tech et qualité long terme",
                 "max_position_pct": 25.0,
-                "watchlist": ["nvda", " MSFT ", "NVDA", "asml"],
                 "snapshot": {
                     "updated_at": "2026-12-10T20:00:00+00:00",
                     "cash": 500.0,
                     "positions": [
                         {"symbol": "nvda", "shares": 2.5, "avg_cost": 110.0},
                         {"symbol": " aapl ", "shares": 4, "avg_cost": None},
+                        {"symbol": "msft", "shares": 0.0, "avg_cost": None},
                     ],
                 },
             },
@@ -69,7 +74,6 @@ def multi_profile_payload() -> dict[str, object]:
                 "telegram_chat_id": "100002",
                 "strategy": "Rendement et valeurs défensives",
                 "max_position_pct": 30.0,
-                "watchlist": ["tte.pa"],
                 "snapshot": {
                     "updated_at": "2026-12-10T20:00:00+00:00",
                     "cash": 0.0,
@@ -93,13 +97,20 @@ def test_portfolio_position_normalizes_symbol_and_accepts_fractions() -> None:
         setattr(pos, "shares", 1.0)
 
 
+def test_portfolio_position_accepts_zero_shares() -> None:
+    pos = PortfolioPosition(symbol=" nvda ", shares=0)
+    assert pos.symbol == "NVDA"
+    assert pos.shares == 0.0
+    assert pos.avg_cost is None
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
         {"symbol": "", "shares": 1.0},
         {"symbol": "   ", "shares": 1.0},
         {"symbol": 123, "shares": 1.0},
-        {"symbol": "AAPL", "shares": 0},
+        {"symbol": "AAPL", "shares": -0.001},
         {"symbol": "AAPL", "shares": -2.5},
         {"symbol": "AAPL", "shares": True},
         {"symbol": "AAPL", "shares": False},
@@ -113,6 +124,41 @@ def test_portfolio_position_normalizes_symbol_and_accepts_fractions() -> None:
 def test_portfolio_position_rejects_invalid_inputs(kwargs: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         PortfolioPosition.model_validate(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("raw_symbol", "expected"),
+    [
+        ("nvda", "NVDA"),
+        ("  mc.pa ", "MC.PA"),
+        ("brk-b", "BRK-B"),
+        ("^gspc", "^GSPC"),
+        ("eurusd=x", "EURUSD=X"),
+        ("A123456789012345", "A123456789012345"),
+    ],
+)
+def test_portfolio_position_accepts_valid_strict_symbols(raw_symbol: str, expected: str) -> None:
+    pos = PortfolioPosition(symbol=raw_symbol, shares=1.0)
+    assert pos.symbol == expected
+
+
+@pytest.mark.parametrize(
+    "bad_symbol",
+    [
+        "A" * 17,
+        "FAIL_EVAL",
+        "NV DA",
+        "NVDA/AAPL",
+        "../etc/passwd",
+        "NVDA;DROP",
+        "<script>",
+        "NVDA\nAAPL",
+        "NVDA$1",
+    ],
+)
+def test_portfolio_position_rejects_invalid_symbol_formats(bad_symbol: str) -> None:
+    with pytest.raises(ValidationError, match="invalide"):
+        PortfolioPosition(symbol=bad_symbol, shares=1.0)
 
 
 def test_portfolio_snapshot_rejects_duplicate_symbols_after_normalization() -> None:
@@ -134,16 +180,71 @@ def test_portfolio_snapshot_rejects_invalid_cash(bad_cash: object) -> None:
         PortfolioSnapshot.model_validate({"updated_at": now, "positions": [], "cash": bad_cash})
 
 
-def test_portfolio_profile_normalizes_watchlist_without_duplicates() -> None:
-    profile = PortfolioProfile(
-        id="sacha",
-        name="Sacha",
-        telegram_chat_id="12345",
-        strategy="Croissance",
-        watchlist=[" nvda ", "aapl", "NVDA", "msft", " AAPL"],
+def test_portfolio_profile_migrates_legacy_watchlist_into_snapshot_positions() -> None:
+    # Sans snapshot initial : crée des positions à shares=0.0, normalisées, dédoublonnées, ordre conservé.
+    profile_without_snapshot = PortfolioProfile.model_validate(
+        {
+            "id": "sacha",
+            "name": "Sacha",
+            "telegram_chat_id": "12345",
+            "strategy": "Croissance",
+            "watchlist": [" nvda ", "aapl", "NVDA", "msft", " AAPL"],
+        }
     )
-    assert profile.watchlist == ["NVDA", "AAPL", "MSFT"]
+    assert [(p.symbol, p.shares) for p in profile_without_snapshot.snapshot.positions] == [
+        ("NVDA", 0.0),
+        ("AAPL", 0.0),
+        ("MSFT", 0.0),
+    ]
+    assert "watchlist" not in profile_without_snapshot.model_dump()
 
+    # Avec snapshot existant (dict) : fusionne sans doublonner ni écraser les positions détenues.
+    profile_with_dict_snapshot = PortfolioProfile.model_validate(
+        {
+            "id": "sacha",
+            "name": "Sacha",
+            "telegram_chat_id": "12345",
+            "strategy": "Croissance",
+            "watchlist": ["nvda", " MSFT ", "NVDA", "asml"],
+            "snapshot": {
+                "updated_at": "2026-12-10T20:00:00+00:00",
+                "cash": 500.0,
+                "positions": [
+                    {"symbol": "nvda", "shares": 2.5, "avg_cost": 110.0},
+                    {"symbol": " aapl ", "shares": 4.0},
+                ],
+            },
+        }
+    )
+    assert [(p.symbol, p.shares) for p in profile_with_dict_snapshot.snapshot.positions] == [
+        ("NVDA", 2.5),
+        ("AAPL", 4.0),
+        ("MSFT", 0.0),
+        ("ASML", 0.0),
+    ]
+    assert "watchlist" not in profile_with_dict_snapshot.model_dump()
+
+    # Avec snapshot déjà instancié (PortfolioSnapshot) : même comportement de fusion.
+    existing_snapshot = PortfolioSnapshot(
+        updated_at=datetime(2026, 12, 10, 20, 0, tzinfo=UTC),
+        positions=[PortfolioPosition(symbol="NVDA", shares=3.0)],
+    )
+    profile_with_model_snapshot = PortfolioProfile.model_validate(
+        {
+            "id": "sacha",
+            "name": "Sacha",
+            "telegram_chat_id": "12345",
+            "strategy": "Croissance",
+            "watchlist": ["NVDA", "asml"],
+            "snapshot": existing_snapshot,
+        }
+    )
+    assert [(p.symbol, p.shares) for p in profile_with_model_snapshot.snapshot.positions] == [
+        ("NVDA", 3.0),
+        ("ASML", 0.0),
+    ]
+
+    # watchlist=None ou [] : ignoré sans erreur.
     profile_none_watchlist = PortfolioProfile.model_validate(
         {
             "id": "sacha",
@@ -153,7 +254,8 @@ def test_portfolio_profile_normalizes_watchlist_without_duplicates() -> None:
             "watchlist": None,
         }
     )
-    assert profile_none_watchlist.watchlist == []
+    assert profile_none_watchlist.snapshot.positions == []
+    assert "watchlist" not in profile_none_watchlist.model_dump()
 
 
 @pytest.mark.parametrize(
@@ -173,6 +275,7 @@ def test_portfolio_profile_normalizes_watchlist_without_duplicates() -> None:
         {"max_position_pct": True},
         {"max_position_pct": False},
         {"watchlist": "NVDA"},
+        {"watchlist": 123},
         {"watchlist": ["NVDA", "  "]},
     ],
 )
@@ -183,7 +286,6 @@ def test_portfolio_profile_rejects_invalid_fields(field_overrides: dict[str, obj
         "telegram_chat_id": "12345",
         "strategy": "Croissance",
         "max_position_pct": 25.0,
-        "watchlist": ["NVDA"],
     }
     base.update(field_overrides)
     with pytest.raises(ValidationError):
@@ -199,6 +301,44 @@ def test_portfolio_profile_accepts_max_position_pct_boundary_100() -> None:
         max_position_pct=100.0,
     )
     assert profile.max_position_pct == 100.0
+
+
+@pytest.mark.parametrize(
+    ("raw_base_currency", "expected"),
+    [
+        (" usd ", "USD"),
+        ("eur", "EUR"),
+        ("", None),
+        ("   \t  ", None),
+        (None, None),
+    ],
+)
+def test_portfolio_profile_normalizes_base_currency(
+    raw_base_currency: str | None,
+    expected: str | None,
+) -> None:
+    profile = PortfolioProfile(
+        id="sacha",
+        name="Sacha",
+        telegram_chat_id="12345",
+        strategy="Croissance",
+        base_currency=raw_base_currency,
+    )
+    assert profile.base_currency == expected
+
+
+@pytest.mark.parametrize("bad_base_currency", [123, 45.6, True, ["EUR"], {"code": "EUR"}])
+def test_portfolio_profile_rejects_non_string_base_currency(bad_base_currency: object) -> None:
+    with pytest.raises(ValidationError):
+        PortfolioProfile.model_validate(
+            {
+                "id": "sacha",
+                "name": "Sacha",
+                "telegram_chat_id": "12345",
+                "strategy": "Croissance",
+                "base_currency": bad_base_currency,
+            }
+        )
 
 
 def test_preferences_config_rejects_duplicate_ids_and_chat_ids() -> None:
@@ -233,8 +373,11 @@ def test_preferences_config_validates_complete_multi_profile_fixture(
 ) -> None:
     config = PreferencesConfig.model_validate(multi_profile_payload)
     assert len(config.profiles) == 2
-    assert config.profiles[0].watchlist == ["NVDA", "MSFT", "ASML"]
-    assert [p.symbol for p in config.profiles[0].snapshot.positions] == ["NVDA", "AAPL"]
+    assert [(p.symbol, p.shares) for p in config.profiles[0].snapshot.positions] == [
+        ("NVDA", 2.5),
+        ("AAPL", 4.0),
+        ("MSFT", 0.0),
+    ]
     assert config.profiles[1].snapshot.positions == []
 
 
@@ -375,6 +518,227 @@ def test_valuate_snapshot_raises_on_non_finite_price(non_finite_price: float) ->
 
     with pytest.raises(PortfolioMathError, match="BAD"):
         valuate_snapshot(snapshot, provider, profile_id="p1")
+
+
+def test_valuate_snapshot_multi_currency_converts_usd_to_eur_and_caches_fx_lookup() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=140.0,
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="NVDA", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "AAPL": _make_stock("AAPL", 100.0, currency="USD"),
+            "NVDA": _make_stock("NVDA", 200.0, currency="USD"),
+            "MC.PA": _make_stock("MC.PA", 500.0, currency="EUR"),
+            "USDEUR=X": _make_stock("USDEUR=X", 0.9, currency="EUR"),
+        }
+    )
+
+    valuation = valuate_snapshot(
+        snapshot,
+        provider,
+        profile_id="multi",
+        max_position_pct=25.0,
+        force_refresh=True,
+    )
+
+    assert valuation.currency == "EUR"
+    assert valuation.total_equity_value == pytest.approx(860.0)
+    assert valuation.cash == pytest.approx(140.0)
+    assert valuation.total_value == pytest.approx(1000.0)
+    assert [line.symbol for line in valuation.lines] == ["MC.PA", "AAPL", "NVDA"]
+
+    mc, aapl, nvda = valuation.lines
+    assert mc.price == pytest.approx(500.0)
+    assert mc.market_value == pytest.approx(500.0)
+    assert mc.weight_pct == pytest.approx(50.0)
+    assert mc.exceeds_max_weight is True
+
+    assert aapl.price == pytest.approx(90.0)
+    assert aapl.market_value == pytest.approx(180.0)
+    assert aapl.weight_pct == pytest.approx(18.0)
+    assert aapl.exceeds_max_weight is False
+
+    assert nvda.price == pytest.approx(180.0)
+    assert nvda.market_value == pytest.approx(180.0)
+    assert nvda.weight_pct == pytest.approx(18.0)
+    assert nvda.exceeds_max_weight is False
+
+    fx_calls = [call for call in provider.calls if call[0] == "USDEUR=X"]
+    assert fx_calls == [("USDEUR=X", True)]
+
+
+@pytest.mark.parametrize("direct_fx_price", ["missing", None, 0.0, -0.9])
+def test_valuate_snapshot_falls_back_to_inverse_fx_pair(
+    direct_fx_price: str | float | None,
+) -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=0.0,
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+    )
+    stocks: dict[str, StockData] = {
+        "AAPL": _make_stock("AAPL", 100.0, currency="USD"),
+        "MC.PA": _make_stock("MC.PA", 240.0, currency="EUR"),
+        "EURUSD=X": _make_stock("EURUSD=X", 1.25, currency="USD"),
+    }
+    if direct_fx_price != "missing":
+        assert not isinstance(direct_fx_price, str)
+        stocks["USDEUR=X"] = _make_stock("USDEUR=X", direct_fx_price, currency="EUR")
+
+    provider = _FakeMarketDataProvider(stocks)
+
+    valuation = valuate_snapshot(snapshot, provider, profile_id="fallback")
+
+    assert valuation.currency == "EUR"
+    by_symbol = {line.symbol: line for line in valuation.lines}
+    # 100 USD / 1.25 = 80 EUR par action -> 160 EUR pour 2 actions
+    assert by_symbol["AAPL"].price == pytest.approx(80.0)
+    assert by_symbol["AAPL"].market_value == pytest.approx(160.0)
+    assert by_symbol["AAPL"].weight_pct == pytest.approx(40.0)
+    assert by_symbol["MC.PA"].market_value == pytest.approx(240.0)
+    assert by_symbol["MC.PA"].weight_pct == pytest.approx(60.0)
+    assert valuation.total_value == pytest.approx(400.0)
+    assert [symbol for symbol, _ in provider.calls if symbol.endswith("=X")] == [
+        "USDEUR=X",
+        "EURUSD=X",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fx_rates", "expected_usd_to_eur"),
+    [
+        ({"USDEUR": 0.9}, 0.9),
+        ({" usd/eur ": 0.9}, 0.9),
+        ({"USDEUR=X": 0.9}, 0.9),
+        ({"EURUSD": 1.25}, 0.8),
+        ({"EUR/USD": 1.25}, 0.8),
+        ({"EURUSD=X": 1.25}, 0.8),
+    ],
+)
+def test_valuate_snapshot_uses_explicit_fx_rates_direct_and_inverse(
+    fx_rates: dict[str, float],
+    expected_usd_to_eur: float,
+) -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=0.0,
+        positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+    )
+    provider = _FakeMarketDataProvider({"AAPL": _make_stock("AAPL", 100.0, currency="USD")})
+
+    valuation = valuate_snapshot(
+        snapshot,
+        provider,
+        profile_id="explicit-fx",
+        base_currency=" eur ",
+        fx_rates=fx_rates,
+    )
+
+    assert valuation.currency == "EUR"
+    assert len(valuation.lines) == 1
+    assert valuation.lines[0].price == pytest.approx(100.0 * expected_usd_to_eur)
+    assert valuation.lines[0].market_value == pytest.approx(100.0 * expected_usd_to_eur)
+    assert provider.calls == [("AAPL", False)]
+
+
+def test_valuate_portfolio_applies_profile_base_currency() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    profile = PortfolioProfile(
+        id="sacha",
+        name="Sacha",
+        telegram_chat_id="100001",
+        strategy="Croissance",
+        base_currency=" usd ",
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            cash=100.0,
+            positions=[
+                PortfolioPosition(symbol="MC.PA", shares=2.0),
+                PortfolioPosition(symbol="AAPL", shares=1.0),
+            ],
+        ),
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "MC.PA": _make_stock("MC.PA", 100.0, currency="EUR"),
+            "AAPL": _make_stock("AAPL", 150.0, currency="USD"),
+        }
+    )
+
+    valuation = valuate_portfolio(profile, provider, fx_rates={"EUR/USD": 1.25})
+
+    assert valuation.currency == "USD"
+    assert valuation.total_equity_value == pytest.approx(400.0)
+    assert valuation.total_value == pytest.approx(500.0)
+    by_symbol = {line.symbol: line for line in valuation.lines}
+    assert by_symbol["MC.PA"].price == pytest.approx(125.0)
+    assert by_symbol["MC.PA"].market_value == pytest.approx(250.0)
+    assert by_symbol["MC.PA"].weight_pct == pytest.approx(50.0)
+    assert by_symbol["AAPL"].price == pytest.approx(150.0)
+    assert by_symbol["AAPL"].weight_pct == pytest.approx(30.0)
+
+
+@pytest.mark.parametrize(
+    ("fx_rates", "fx_stocks"),
+    [
+        (None, {}),
+        (
+            None,
+            {
+                "USDEUR=X": StockData.model_construct(
+                    symbol="USDEUR=X", name="FX", currency="EUR", price=0.0
+                ),
+                "EURUSD=X": StockData.model_construct(
+                    symbol="EURUSD=X", name="FX", currency="USD", price=-1.2
+                ),
+            },
+        ),
+        (
+            {"USDEUR": math.nan, "EURUSD": math.inf},
+            {
+                "USDEUR=X": StockData.model_construct(
+                    symbol="USDEUR=X", name="FX", currency="EUR", price=math.nan
+                ),
+                "EURUSD=X": StockData.model_construct(
+                    symbol="EURUSD=X", name="FX", currency="USD", price=math.inf
+                ),
+            },
+        ),
+    ],
+)
+def test_valuate_snapshot_raises_when_no_valid_fx_rate_available(
+    fx_rates: dict[str, float] | None,
+    fx_stocks: dict[str, StockData],
+) -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+    )
+    stocks: dict[str, StockData] = {
+        "AAPL": _make_stock("AAPL", 100.0, currency="USD"),
+        "MC.PA": _make_stock("MC.PA", 200.0, currency="EUR"),
+        **fx_stocks,
+    }
+    provider = _FakeMarketDataProvider(stocks)
+
+    with pytest.raises(PortfolioMathError, match="USD -> EUR"):
+        valuate_snapshot(snapshot, provider, profile_id="no-fx", fx_rates=fx_rates)
 
 
 # --- 3. Stockage JSON atomique (JsonPortfolioStore) ---
