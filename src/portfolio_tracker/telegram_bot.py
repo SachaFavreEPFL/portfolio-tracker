@@ -7,7 +7,7 @@ import math
 import os
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ from portfolio_tracker._http import (
     sanitize_error_message,
 )
 from portfolio_tracker.contracts import (
+    CatalogEntry,
     MarketDataProvider,
     PortfolioPosition,
     PortfolioProfile,
@@ -33,9 +34,15 @@ from portfolio_tracker.contracts import (
     PortfolioStore,
     PortfolioValuation,
     PreferencesConfig,
+    StockCatalogStore,
+    StockData,
     StockEvaluation,
     StockEvaluator,
     normalize_symbol,
+)
+from portfolio_tracker.gcs_catalog import (
+    is_catalog_entry_fresh,
+    resolve_catalog_max_age,
 )
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
@@ -478,6 +485,14 @@ def _find_position_in_error(
     return None
 
 
+def _validate_stock_price(symbol: str, stock: StockData) -> None:
+    """Vérifie qu'un cours boursier est présent, fini et positif ou nul avant usage."""
+    if stock.price is None or not math.isfinite(stock.price) or stock.price < 0:
+        raise MarketDataError(
+            f"Cours indisponible ou invalide pour le symbole {symbol} : {stock.price!r}."
+        )
+
+
 def _format_valuation_error(profile: PortfolioProfile, exc: Exception) -> str:
     """Construit un message clair et actionnable lorsque la valorisation du portefeuille échoue."""
     offending = _find_position_in_error(profile, exc)
@@ -509,6 +524,56 @@ def _format_valuation_error(profile: PortfolioProfile, exc: Exception) -> str:
     )
 
 
+class _CatalogBackedMarketDataProvider:
+    """Adapte le catalogue précalculé en MarketDataProvider pour éviter les appels marché redondants."""
+
+    def __init__(
+        self,
+        cached_stocks: dict[str, StockData],
+        *,
+        catalog_store: StockCatalogStore,
+        fallback: MarketDataProvider | None = None,
+        clock: Callable[[], datetime] = _utc_now,
+        catalog_max_age: timedelta | None = None,
+    ) -> None:
+        self._cached_stocks = cached_stocks
+        self._catalog_store = catalog_store
+        self._fallback = fallback
+        self._clock = clock
+        self._catalog_max_age = resolve_catalog_max_age(catalog_max_age)
+
+    def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+        normalized = symbol.strip().upper()
+        if not force_refresh and normalized in self._cached_stocks:
+            return self._cached_stocks[normalized]
+        if not force_refresh:
+            try:
+                entry = self._catalog_store.get_entry(normalized)
+            except Exception as exc:
+                logger.warning("Lecture du catalogue impossible pour %s : %s", normalized, exc)
+                entry = None
+            if entry is not None:
+                if is_catalog_entry_fresh(
+                    entry,
+                    now=self._clock(),
+                    max_age=self._catalog_max_age,
+                ):
+                    self._cached_stocks[normalized] = entry.stock
+                    return entry.stock
+                logger.info(
+                    "Entrée catalogue expirée ou invalide pour %s (updated_at=%s) : recalcul à la volée.",
+                    normalized,
+                    entry.updated_at.isoformat(),
+                )
+        if self._fallback is None:
+            raise MarketDataError(
+                f"Données marché indisponibles pour {normalized} (fournisseur non configuré)."
+            )
+        stock = self._fallback.get(normalized, force_refresh=force_refresh)
+        self._cached_stocks[normalized] = stock
+        return stock
+
+
 class TelegramCommandHandler:
     """Routeur pur et synchrone des commandes Telegram (indépendant du transport HTTP)."""
 
@@ -518,15 +583,42 @@ class TelegramCommandHandler:
         *,
         market_data: MarketDataProvider | None = None,
         evaluator: StockEvaluator | None = None,
+        catalog_store: StockCatalogStore | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        catalog_max_age: timedelta | None = None,
     ) -> None:
         self._store = store
         self._market_data = market_data
         self._evaluator = evaluator
+        self._catalog_store = catalog_store
         self._clock = clock
+        self._catalog_max_age = resolve_catalog_max_age(catalog_max_age)
+
+    def _get_catalog_entry_safe(self, symbol: str) -> CatalogEntry | None:
+        if self._catalog_store is None:
+            return None
+        try:
+            entry = self._catalog_store.get_entry(symbol)
+        except Exception as exc:
+            logger.warning("Lecture du catalogue impossible pour %s : %s", symbol, exc)
+            return None
+        if entry is None:
+            return None
+        if not is_catalog_entry_fresh(
+            entry,
+            now=self._clock(),
+            max_age=self._catalog_max_age,
+        ):
+            logger.info(
+                "Entrée catalogue expirée ou invalide pour %s (updated_at=%s) : ignorée.",
+                symbol,
+                entry.updated_at.isoformat(),
+            )
+            return None
+        return entry
 
     def get_ack_message(self, update: dict[str, Any]) -> str | None:
-        """Retourne un accusé de réception immédiat pour les commandes longues (eval), ou None."""
+        """Retourne un accusé de réception immédiat pour les commandes longues (eval/seval), ou None."""
         chat_id = extract_chat_id(update)
         text = extract_message_text(update)
         if chat_id is None or text is None:
@@ -535,7 +627,7 @@ class TelegramCommandHandler:
         parts = text.split()
         command = parts[0].lstrip("/").split("@", 1)[0].lower()
         args = parts[1:]
-        if command != "eval" or len(args) > 1:
+        if command not in {"eval", "seval"} or len(args) > 1:
             return None
         if self._market_data is None or self._evaluator is None:
             return None
@@ -561,6 +653,14 @@ class TelegramCommandHandler:
         target_symbols = collect_profile_symbols(profile, explicit_symbol=explicit_symbol)
         if not target_symbols:
             return None
+
+        # Pour eval avec catalogue, aucun accusé si tous les symboles ciblés sont déjà précalculés.
+        if command == "eval" and self._catalog_store is not None:
+            has_cache_miss = any(
+                self._get_catalog_entry_safe(symbol) is None for symbol in target_symbols
+            )
+            if not has_cache_miss:
+                return None
 
         if explicit_symbol is not None:
             return f"⏳ Évaluation en cours pour {explicit_symbol}..."
@@ -610,6 +710,8 @@ class TelegramCommandHandler:
             return self._handle_sell(config, profile, version_token, args)
         if command == "eval":
             return self._handle_eval(profile, args)
+        if command == "seval":
+            return self._handle_direct_eval(profile, args, command_name="seval")
         return "Commande inconnue. Envoyez help pour afficher les commandes disponibles."
 
     def _handle_help(self) -> str:
@@ -620,6 +722,7 @@ class TelegramCommandHandler:
                 "• buy <SYMBOL> <QTY> — Enregistrer un achat d'actions (ex. buy NVDA 3)",
                 "• sell <SYMBOL> <QTY> — Enregistrer une vente d'actions (ex. sell NVDA 2)",
                 "• eval [SYMBOL] — Évaluer le portefeuille ou une action précise (ex. eval NVDA)",
+                "• seval [SYMBOL] — Évaluation directe en temps réel avec contexte profil (temporaire)",
                 "• help — Afficher cette aide",
             ]
         )
@@ -628,8 +731,178 @@ class TelegramCommandHandler:
         return format_portfolio_snapshot(profile)
 
     def _handle_eval(self, profile: PortfolioProfile, args: list[str]) -> str:
+        if self._catalog_store is None:
+            return self._handle_direct_eval(profile, args, command_name="eval")
+        return self._handle_catalog_eval(profile, args)
+
+    def _handle_catalog_eval(self, profile: PortfolioProfile, args: list[str]) -> str:
+        assert self._catalog_store is not None
         if len(args) > 1:
             return "Syntaxe attendue : eval [SYMBOL] (ex. eval ou eval NVDA)"
+
+        explicit_symbol: str | None = None
+        if len(args) == 1:
+            explicit_symbol = _parse_symbol(args[0])
+            if explicit_symbol is None:
+                return INVALID_SYMBOL_MESSAGE
+
+        target_symbols = collect_profile_symbols(profile, explicit_symbol=explicit_symbol)
+        if not target_symbols:
+            return "Aucun symbole à évaluer : ajoutez des positions à votre profil."
+
+        catalog_entries: dict[str, CatalogEntry | None] = {
+            symbol: self._get_catalog_entry_safe(symbol) for symbol in target_symbols
+        }
+        has_cache_miss = any(entry is None for entry in catalog_entries.values())
+        if has_cache_miss:
+            if self._market_data is None:
+                return "Évaluation indisponible : fournisseur de données marché non configuré."
+            if self._evaluator is None:
+                return (
+                    "Évaluation indisponible : évaluateur Gemini non configuré "
+                    "(vérifiez GEMINI_API_KEY)."
+                )
+
+        cached_stocks: dict[str, StockData] = {}
+        errors: list[tuple[str, str]] = []
+        failed_symbols: set[str] = set()
+        position_exceptions: list[Exception] = []
+
+        # Pré-résout les cours des positions du profil afin qu'un titre en échec
+        # n'empêche pas la valorisation et l'évaluation des autres positions.
+        for symbol in collect_profile_symbols(profile):
+            entry = (
+                catalog_entries[symbol]
+                if symbol in catalog_entries
+                else self._get_catalog_entry_safe(symbol)
+            )
+            try:
+                if entry is not None:
+                    stock = entry.stock
+                else:
+                    if self._market_data is None:
+                        raise MarketDataError(
+                            f"Données marché indisponibles pour {symbol} "
+                            "(fournisseur non configuré)."
+                        )
+                    stock = self._market_data.get(symbol)
+                _validate_stock_price(symbol, stock)
+            except Exception as exc:
+                logger.warning("Données marché indisponibles pour %s : %s", symbol, exc)
+                failed_symbols.add(symbol)
+                position_exceptions.append(exc)
+                errors.append((symbol, format_safe_symbol_error(exc)))
+                continue
+            cached_stocks[symbol] = stock
+
+        valid_positions = [
+            position
+            for position in profile.snapshot.positions
+            if position.symbol.strip().upper() in cached_stocks
+        ]
+
+        valuation_provider = _CatalogBackedMarketDataProvider(
+            cached_stocks,
+            catalog_store=self._catalog_store,
+            fallback=self._market_data,
+            clock=self._clock,
+            catalog_max_age=self._catalog_max_age,
+        )
+
+        try:
+            if profile.snapshot.positions and not valid_positions:
+                if len(position_exceptions) == 1 and isinstance(
+                    position_exceptions[0], (PortfolioMathError, MarketDataError)
+                ):
+                    raise position_exceptions[0]
+                raise PortfolioMathError("Aucun titre du profil n'a pu être valorisé.")
+
+            valuation_profile = (
+                profile
+                if len(valid_positions) == len(profile.snapshot.positions)
+                else profile.model_copy(
+                    update={
+                        "snapshot": profile.snapshot.model_copy(
+                            update={"positions": valid_positions}
+                        )
+                    }
+                )
+            )
+            valuation = valuate_portfolio(valuation_profile, valuation_provider)
+        except (PortfolioMathError, MarketDataError) as exc:
+            logger.warning("Échec de valorisation du portefeuille %s : %s", profile.id, exc)
+            return _format_valuation_error(profile, exc)
+        except Exception as exc:
+            logger.error(
+                "Erreur inattendue lors de la valorisation du portefeuille %s : %s",
+                profile.id,
+                exc,
+            )
+            return "Impossible de valoriser le portefeuille pour le moment. Réessayez plus tard."
+
+        evaluations: list[StockEvaluation] = []
+        fatal_error: str | None = None
+
+        for symbol in target_symbols:
+            if symbol in failed_symbols:
+                continue
+
+            entry = catalog_entries.get(symbol)
+            if entry is not None:
+                evaluations.append(entry.evaluation)
+                continue
+
+            assert self._market_data is not None
+            assert self._evaluator is not None
+            try:
+                cached_stock = cached_stocks.get(symbol)
+                if cached_stock is None:
+                    cached_stock = self._market_data.get(symbol)
+                    _validate_stock_price(symbol, cached_stock)
+                    cached_stocks[symbol] = cached_stock
+                # Évaluation intrinsèque (sans portfolio_context) pour mutualiser l'entrée dans le catalogue.
+                evaluation = self._evaluator.evaluate(cached_stock)
+            except Exception as exc:
+                logger.warning("Échec de l'évaluation pour %s : %s", symbol, exc)
+                if is_gemini_auth_error(exc):
+                    fatal_error = (
+                        "Évaluation interrompue : clé API Gemini invalide ou non autorisée "
+                        "(vérifie GEMINI_API_KEY)."
+                    )
+                    break
+                errors.append((symbol, format_safe_symbol_error(exc)))
+                continue
+
+            new_entry = CatalogEntry(
+                symbol=symbol,
+                stock=cached_stock,
+                evaluation=evaluation,
+                updated_at=self._clock(),
+            )
+            try:
+                self._catalog_store.save_entry(new_entry)
+            except Exception as exc:
+                logger.warning("Impossible d'enregistrer %s dans le catalogue : %s", symbol, exc)
+
+            evaluations.append(evaluation)
+
+        return format_portfolio_report(
+            profile,
+            valuation,
+            evaluations,
+            errors=errors,
+            fatal_error=fatal_error,
+        )
+
+    def _handle_direct_eval(
+        self,
+        profile: PortfolioProfile,
+        args: list[str],
+        *,
+        command_name: str = "eval",
+    ) -> str:
+        if len(args) > 1:
+            return f"Syntaxe attendue : {command_name} [SYMBOL] (ex. {command_name} ou {command_name} NVDA)"
 
         explicit_symbol: str | None = None
         if len(args) == 1:

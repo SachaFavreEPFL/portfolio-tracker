@@ -6,36 +6,48 @@ import hmac
 import inspect
 import json
 import logging
+import math
 import os
 import sys
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, TextIO, cast
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from portfolio_tracker._evaluation import (
-    build_portfolio_context,
     collect_profile_symbols,
-    evaluate_stock_with_context,
     format_safe_symbol_error,
     is_gemini_auth_error,
 )
 from portfolio_tracker.contracts import (
+    CatalogEntry,
     MarketDataProvider,
     PortfolioProfile,
     PortfolioStore,
     PortfolioValuation,
+    StockCatalogStore,
+    StockData,
     StockEvaluation,
     StockEvaluator,
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
+from portfolio_tracker.gcs_catalog import (
+    create_catalog_store,
+    is_catalog_entry_fresh,
+    resolve_catalog_max_age,
+)
 from portfolio_tracker.gcs_store import create_portfolio_store
-from portfolio_tracker.market_data import YFinanceMarketDataProvider
-from portfolio_tracker.portfolio_math import valuate_portfolio
+from portfolio_tracker.market_data import (
+    MarketDataError,
+    StockNotFoundError,
+    YFinanceMarketDataProvider,
+)
+from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
 from portfolio_tracker.telegram_bot import (
     TelegramClient,
     TelegramCommandHandler,
@@ -49,6 +61,7 @@ TELEGRAM_SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 MONTHLY_JOB_SECRET_ENV_VAR = "MONTHLY_JOB_SECRET"
 MONTHLY_JOB_SECRET_HEADER = "X-Job-Secret"
 MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR = "MONTHLY_JOB_OIDC_AUDIENCE"
+CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR = "CATALOG_REFRESH_OIDC_AUDIENCE"
 MONTHLY_JOB_OIDC_EMAIL_ENV_VAR = "MONTHLY_JOB_OIDC_EMAIL"
 ENABLE_DOCS_ENV_VAR = "PORTFOLIO_ENABLE_DOCS"
 WEBHOOK_BACKGROUND_EVAL_ENV_VAR = "PORTFOLIO_WEBHOOK_BACKGROUND_EVAL"
@@ -60,10 +73,14 @@ MAX_PROCESSED_UPDATE_IDS = 1000
 OIDC_CERTS_DEFAULT_CACHE_TTL_SECONDS = 300.0
 OIDC_CERTS_MAX_CACHE_TTL_SECONDS = 3600.0
 OIDC_CERTS_FETCH_TIMEOUT_SECONDS = 10.0
+OIDC_CERTS_MAX_CACHE_ENTRIES = 16
 _GOOGLE_OIDC_ISSUERS = frozenset({"https://accounts.google.com", "accounts.google.com"})
 
 MONTHLY_DEPENDENCIES_ERROR_MESSAGE = "Configuration du service incomplète ou invalide."
 MONTHLY_RUN_IN_PROGRESS_MESSAGE = "Exécution mensuelle déjà en cours."
+CATALOG_REFRESH_IN_PROGRESS_MESSAGE = "Rafraîchissement du catalogue déjà en cours."
+CATALOG_DELETE_ERROR_MESSAGE = "Erreur lors de la suppression de l'entrée catalogue."
+CATALOG_SAVE_ERROR_MESSAGE = "Erreur lors de l'enregistrement de l'entrée catalogue."
 SYMBOL_EVALUATION_ERROR_MESSAGE = "Erreur lors de l'évaluation du titre."
 PROFILE_PROCESSING_ERROR_MESSAGE = "Erreur lors du traitement du profil."
 
@@ -175,21 +192,29 @@ class _CachedGoogleAuthRequest:
         default_ttl_seconds: float = OIDC_CERTS_DEFAULT_CACHE_TTL_SECONDS,
         max_ttl_seconds: float = OIDC_CERTS_MAX_CACHE_TTL_SECONDS,
         timeout_seconds: float = OIDC_CERTS_FETCH_TIMEOUT_SECONDS,
+        max_cache_entries: int = OIDC_CERTS_MAX_CACHE_ENTRIES,
     ) -> None:
         self._transport = transport
+        self._local = threading.local()
         self._clock = clock
         self._default_ttl_seconds = default_ttl_seconds
         self._max_ttl_seconds = max_ttl_seconds
         self._timeout_seconds = timeout_seconds
+        self._max_cache_entries = max(1, max_cache_entries)
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, Any]] = {}
+        self._cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
 
     def _get_transport(self) -> Callable[..., Any]:
-        if self._transport is None:
+        if self._transport is not None:
+            return self._transport
+        # requests.Session n'est pas thread-safe : chaque thread du pool obtient son propre transport.
+        thread_transport = getattr(self._local, "transport", None)
+        if thread_transport is None:
             from google.auth.transport import requests as google_auth_requests
 
-            self._transport = google_auth_requests.Request()
-        return self._transport
+            thread_transport = google_auth_requests.Request()
+            self._local.transport = thread_transport
+        return cast(Callable[..., Any], thread_transport)
 
     def __call__(
         self,
@@ -206,11 +231,13 @@ class _CachedGoogleAuthRequest:
             now = self._clock()
             with self._lock:
                 cached = self._cache.get(url)
-                if cached is not None and now < cached[0]:
-                    return cached[1]
+                if cached is not None:
+                    if now < cached[0]:
+                        self._cache.move_to_end(url)
+                        return cached[1]
+                    del self._cache[url]
 
-        with self._lock:
-            transport = self._get_transport()
+        transport = self._get_transport()
 
         response = transport(
             url,
@@ -229,9 +256,20 @@ class _CachedGoogleAuthRequest:
                 else min(parsed_ttl, self._max_ttl_seconds)
             )
             if ttl > 0:
-                expires_at = self._clock() + ttl
+                now = self._clock()
+                expires_at = now + ttl
                 with self._lock:
+                    expired_urls = [
+                        cached_url
+                        for cached_url, (cached_exp, _) in self._cache.items()
+                        if now >= cached_exp
+                    ]
+                    for cached_url in expired_urls:
+                        del self._cache[cached_url]
                     self._cache[url] = (expires_at, response)
+                    self._cache.move_to_end(url)
+                    while len(self._cache) > self._max_cache_entries:
+                        self._cache.popitem(last=False)
         return response
 
 
@@ -314,18 +352,42 @@ class TelegramMessenger(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
+class _CatalogBackedMarketDataProvider:
+    """Fournisseur mémoire servant les StockData déjà résolus et déléguant le reste (ex. FX)."""
+
+    def __init__(
+        self,
+        stocks: dict[str, StockData],
+        fallback: MarketDataProvider,
+    ) -> None:
+        self._stocks = stocks
+        self._fallback = fallback
+
+    def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+        normalized = symbol.strip().upper()
+        if not force_refresh and normalized in self._stocks:
+            return self._stocks[normalized]
+        stock = self._fallback.get(symbol, force_refresh=force_refresh)
+        if not force_refresh:
+            self._stocks[normalized] = stock
+        return stock
+
+
 def create_app(
     *,
     store: PortfolioStore | None = None,
+    catalog_store: StockCatalogStore | None = None,
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
     telegram_client: TelegramMessenger | None = None,
     webhook_secret: str | None = None,
     monthly_job_secret: str | None = None,
     monthly_job_oidc_audience: str | None = None,
+    catalog_refresh_oidc_audience: str | None = None,
     monthly_job_oidc_email: str | None = None,
     oidc_verifier: OidcTokenVerifier | None = None,
     command_handler: TelegramUpdateHandler | None = None,
+    catalog_max_age: timedelta | None = None,
     enable_docs: bool | None = None,
     webhook_background_eval: bool | None = None,
     max_webhook_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
@@ -346,6 +408,7 @@ def create_app(
     )
 
     cached_store: PortfolioStore | None = store
+    cached_catalog_store: StockCatalogStore | None = catalog_store
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
     cached_telegram_client: TelegramMessenger | None = telegram_client
@@ -353,6 +416,7 @@ def create_app(
     command_handler_has_evaluator = command_handler is not None or evaluator is not None
     deps_lock = threading.RLock()
     monthly_run_lock = threading.Lock()
+    catalog_refresh_lock = threading.Lock()
     processed_update_ids: OrderedDict[int, None] = OrderedDict()
     update_ids_lock = threading.Lock()
 
@@ -362,6 +426,13 @@ def create_app(
             if cached_store is None:
                 cached_store = create_portfolio_store()
             return cached_store
+
+    def _get_catalog_store() -> StockCatalogStore:
+        nonlocal cached_catalog_store
+        with deps_lock:
+            if cached_catalog_store is None:
+                cached_catalog_store = create_catalog_store()
+            return cached_catalog_store
 
     def _get_market_data() -> MarketDataProvider:
         nonlocal cached_market_data
@@ -399,10 +470,20 @@ def create_app(
             return monthly_job_oidc_audience.strip()
         return os.environ.get(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, "").strip()
 
+    def _get_catalog_refresh_oidc_audience() -> str:
+        if catalog_refresh_oidc_audience is not None:
+            resolved = catalog_refresh_oidc_audience.strip()
+        else:
+            resolved = os.environ.get(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, "").strip()
+        return resolved or _get_monthly_job_oidc_audience()
+
     def _get_monthly_job_oidc_email() -> str:
         if monthly_job_oidc_email is not None:
             return monthly_job_oidc_email.strip()
         return os.environ.get(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, "").strip()
+
+    def _get_catalog_max_age() -> timedelta:
+        return resolve_catalog_max_age(catalog_max_age)
 
     def _is_webhook_background_eval_enabled() -> bool:
         if webhook_background_eval is not None:
@@ -465,76 +546,94 @@ def create_app(
                 )
         return bytes(buffer)
 
-    def _verify_monthly_job_auth(
-        job_secret: str | None = Header(default=None, alias=MONTHLY_JOB_SECRET_HEADER),
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> None:
-        """Vérifie l'authentification de /jobs/monthly-run (OIDC Google et/ou X-Job-Secret)."""
-        expected_secret = _get_monthly_job_secret()
-        expected_audience = _get_monthly_job_oidc_audience()
-        expected_email = _get_monthly_job_oidc_email()
-        oidc_configured = bool(expected_audience or expected_email)
+    def _make_job_auth_dependency(
+        audience_getter: Callable[[], str],
+        audience_env_var: str,
+    ) -> Callable[..., None]:
+        def _verify_job_auth(
+            request: Request,
+            job_secret: str | None = Header(default=None, alias=MONTHLY_JOB_SECRET_HEADER),
+            authorization: str | None = Header(default=None, alias="Authorization"),
+        ) -> None:
+            """Vérifie l'authentification des jobs Cloud Scheduler (OIDC Google et/ou X-Job-Secret)."""
+            expected_secret = _get_monthly_job_secret()
+            expected_audience = audience_getter()
+            expected_email = _get_monthly_job_oidc_email()
+            oidc_configured = bool(expected_audience or expected_email)
 
-        if not expected_secret and not oidc_configured:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Accès refusé.",
-            )
-
-        if expected_secret and (
-            not job_secret or not _constant_time_equals(job_secret, expected_secret)
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Accès refusé.",
-            )
-
-        if oidc_configured:
-            if not expected_audience or not expected_email:
-                logger.error(
-                    "Configuration OIDC incomplète : définissez %s et %s.",
-                    MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR,
-                    MONTHLY_JOB_OIDC_EMAIL_ENV_VAR,
-                )
+            if not expected_secret and not oidc_configured:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Accès refusé.",
                 )
 
-            bearer_token = _extract_bearer_token(authorization)
-            if not bearer_token:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Accès refusé.",
-                )
-
-            verifier = oidc_verifier or _verify_google_oidc_token
-            try:
-                claims = verifier(bearer_token, expected_audience)
-            except Exception as exc:
-                logger.warning(
-                    "Validation OIDC refusée sur /jobs/monthly-run (%s).",
-                    type(exc).__name__,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Accès refusé.",
-                ) from exc
-
-            issuer = claims.get("iss")
-            email = claims.get("email")
-            email_verified = claims.get("email_verified")
-            if (
-                issuer not in _GOOGLE_OIDC_ISSUERS
-                or email_verified is not True
-                or not isinstance(email, str)
-                or not _constant_time_equals(email.lower(), expected_email.lower())
+            if expected_secret and (
+                not job_secret or not _constant_time_equals(job_secret, expected_secret)
             ):
-                logger.warning("Claims OIDC non autorisés sur /jobs/monthly-run.")
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Accès refusé.",
                 )
+
+            if oidc_configured:
+                if not expected_audience or not expected_email:
+                    logger.error(
+                        "Configuration OIDC incomplète : définissez %s et %s.",
+                        audience_env_var,
+                        MONTHLY_JOB_OIDC_EMAIL_ENV_VAR,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Accès refusé.",
+                    )
+
+                bearer_token = _extract_bearer_token(authorization)
+                if not bearer_token:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Accès refusé.",
+                    )
+
+                verifier = oidc_verifier or _verify_google_oidc_token
+                request_path = request.url.path
+                try:
+                    claims = verifier(bearer_token, expected_audience)
+                except Exception as exc:
+                    logger.warning(
+                        "Validation OIDC refusée sur %s (%s).",
+                        request_path,
+                        type(exc).__name__,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Accès refusé.",
+                    ) from exc
+
+                issuer = claims.get("iss")
+                email = claims.get("email")
+                email_verified = claims.get("email_verified")
+                if (
+                    issuer not in _GOOGLE_OIDC_ISSUERS
+                    or email_verified is not True
+                    or not isinstance(email, str)
+                    or not _constant_time_equals(email.lower(), expected_email.lower())
+                ):
+                    logger.warning("Claims OIDC non autorisés sur %s.", request_path)
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Accès refusé.",
+                    )
+
+        return _verify_job_auth
+
+    _verify_monthly_job_auth = _make_job_auth_dependency(
+        _get_monthly_job_oidc_audience,
+        MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR,
+    )
+    _verify_catalog_refresh_auth = _make_job_auth_dependency(
+        _get_catalog_refresh_oidc_audience,
+        CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR,
+    )
 
     def _get_command_handler() -> TelegramUpdateHandler:
         nonlocal cached_command_handler, command_handler_has_evaluator
@@ -562,6 +661,10 @@ def create_app(
                 kwargs["market_data"] = _get_market_data()
             if "evaluator" in init_params:
                 kwargs["evaluator"] = resolved_evaluator
+            if "catalog_store" in init_params:
+                kwargs["catalog_store"] = _get_catalog_store()
+            if "catalog_max_age" in init_params:
+                kwargs["catalog_max_age"] = _get_catalog_max_age()
             cached_command_handler = TelegramCommandHandler(_get_store(), **kwargs)
             command_handler_has_evaluator = (
                 "evaluator" not in init_params or resolved_evaluator is not None
@@ -655,6 +758,165 @@ def create_app(
         _process_and_reply(handler, payload, chat_id)
         return {"ok": True}
 
+    @application.post("/jobs/refresh-catalog", response_model=None)
+    def refresh_catalog(
+        _auth: None = Depends(_verify_catalog_refresh_auth),
+    ) -> dict[str, Any] | JSONResponse:
+        """Rafraîchit le catalogue global d'actions actives et purge les symboles orphelins."""
+        if not catalog_refresh_lock.acquire(blocking=False):
+            logger.warning(
+                "Requête /jobs/refresh-catalog refusée : un rafraîchissement est déjà en cours."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=CATALOG_REFRESH_IN_PROGRESS_MESSAGE,
+            )
+
+        try:
+            return _execute_refresh_catalog()
+        finally:
+            catalog_refresh_lock.release()
+
+    def _execute_refresh_catalog() -> dict[str, Any] | JSONResponse:
+        try:
+            config, _ = _get_store().load_preferences()
+        except Exception as exc:
+            logger.error("Impossible de charger preferences.json : %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Impossible de charger la configuration des portefeuilles.",
+            ) from exc
+
+        active_symbols: set[str] = set()
+        for profile in config.profiles:
+            active_symbols.update(collect_profile_symbols(profile))
+
+        try:
+            resolved_catalog_store = _get_catalog_store()
+            resolved_market_data = _get_market_data() if active_symbols else None
+            resolved_evaluator = _get_evaluator() if active_symbols else None
+        except Exception as exc:
+            logger.error(
+                "Impossible d'initialiser les dépendances de /jobs/refresh-catalog (%s) : %s",
+                type(exc).__name__,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=MONTHLY_DEPENDENCIES_ERROR_MESSAGE,
+            ) from exc
+
+        try:
+            existing_symbols = resolved_catalog_store.list_symbols()
+        except Exception as exc:
+            logger.error(
+                "Impossible de lister les entrées du catalogue (%s) : %s",
+                type(exc).__name__,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Impossible de lister le catalogue d'actions.",
+            ) from exc
+
+        obsolete_symbols = sorted(existing_symbols - active_symbols)
+        deleted: list[str] = []
+        updated: list[str] = []
+        errors: list[str] = []
+
+        for symbol in obsolete_symbols:
+            try:
+                resolved_catalog_store.delete_entry(symbol)
+                deleted.append(symbol)
+            except Exception as exc:
+                errors.append(f"{symbol}: {CATALOG_DELETE_ERROR_MESSAGE}")
+                logger.warning(
+                    "Échec de suppression de l'entrée catalogue %s (%s) : %s",
+                    symbol,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        if active_symbols and resolved_market_data is not None and resolved_evaluator is not None:
+            for symbol in sorted(active_symbols):
+                try:
+                    stock = resolved_market_data.get(symbol, force_refresh=True)
+                    if (
+                        stock.price is None
+                        or not math.isfinite(stock.price)
+                        or stock.price < 0
+                    ):
+                        raise MarketDataError(
+                            f"Cours indisponible ou invalide pour le symbole {symbol} : "
+                            f"{stock.price!r}."
+                        )
+                except (StockNotFoundError, MarketDataError) as exc:
+                    # Garde-fou anti-pollution : aucun appel Gemini ni écriture catalogue si yfinance échoue.
+                    errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
+                    logger.warning(
+                        "Données marché indisponibles pour %s lors du rafraîchissement (%s) : %s",
+                        symbol,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
+                except Exception as exc:
+                    errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
+                    logger.warning(
+                        "Erreur inattendue de données marché pour %s (%s) : %s",
+                        symbol,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
+
+                try:
+                    evaluation = resolved_evaluator.evaluate(stock)
+                except Exception as exc:
+                    errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
+                    logger.warning(
+                        "Échec d'évaluation Gemini pour %s lors du rafraîchissement (%s) : %s",
+                        symbol,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if is_gemini_auth_error(exc):
+                        break
+                    continue
+
+                try:
+                    entry = CatalogEntry(
+                        symbol=symbol,
+                        stock=stock,
+                        evaluation=evaluation,
+                        updated_at=datetime.now(UTC),
+                    )
+                    resolved_catalog_store.save_entry(entry)
+                    updated.append(symbol)
+                except Exception as exc:
+                    errors.append(f"{symbol}: {CATALOG_SAVE_ERROR_MESSAGE}")
+                    logger.warning(
+                        "Échec d'enregistrement catalogue pour %s (%s) : %s",
+                        symbol,
+                        type(exc).__name__,
+                        exc,
+                    )
+
+        all_active_failed = len(active_symbols) > 0 and len(updated) == 0
+        payload: dict[str, Any] = {
+            "status": "error" if all_active_failed else ("ok" if not errors else "partial_error"),
+            "active_count": len(active_symbols),
+            "updated": updated,
+            "deleted": deleted,
+            "errors": errors,
+        }
+        if all_active_failed:
+            return JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content=payload,
+            )
+        return payload
+
     @application.post("/jobs/monthly-run", response_model=None)
     def monthly_run(
         _auth: None = Depends(_verify_monthly_job_auth),
@@ -684,6 +946,8 @@ def create_app(
             ) from exc
 
         try:
+            resolved_catalog_store = _get_catalog_store()
+            resolved_catalog_max_age = _get_catalog_max_age()
             resolved_market_data = _get_market_data()
             resolved_evaluator = _get_evaluator()
             resolved_telegram_client = _get_telegram_client()
@@ -702,6 +966,7 @@ def create_app(
         errors: list[str] = []
         succeeded_count = 0
         failed_count = 0
+        run_entries: dict[str, CatalogEntry] = {}
 
         for profile in config.profiles:
             symbol_errors: dict[str, str] = {}
@@ -709,18 +974,128 @@ def create_app(
             fatal_eval_error: str | None = None
             evaluations: list[StockEvaluation] = []
             try:
-                valuation = valuate_portfolio(profile, resolved_market_data)
                 symbols = collect_profile_symbols(profile)
+                profile_entries: dict[str, CatalogEntry] = {}
+                profile_stocks: dict[str, StockData] = {}
 
                 for symbol in symbols:
+                    cached_entry = run_entries.get(symbol)
+                    if cached_entry is None:
+                        try:
+                            candidate_entry = resolved_catalog_store.get_entry(symbol)
+                        except Exception as exc:
+                            logger.warning(
+                                "Lecture catalogue impossible pour %s (%s) : %s",
+                                symbol,
+                                type(exc).__name__,
+                                exc,
+                            )
+                            candidate_entry = None
+                        if candidate_entry is not None:
+                            if is_catalog_entry_fresh(
+                                candidate_entry,
+                                now=datetime.now(UTC),
+                                max_age=resolved_catalog_max_age,
+                            ):
+                                cached_entry = candidate_entry
+                                run_entries[symbol] = cached_entry
+                            else:
+                                logger.info(
+                                    "Entrée catalogue expirée ou invalide pour %s (updated_at=%s) : "
+                                    "recalcul à la volée.",
+                                    symbol,
+                                    candidate_entry.updated_at.isoformat(),
+                                )
+                    if cached_entry is not None:
+                        profile_entries[symbol] = cached_entry
+                        profile_stocks[symbol] = cached_entry.stock
+
+                # Pré-résout les cours manquants par symbole afin qu'un ticker invalide
+                # n'empêche pas la valorisation ni l'envoi du bilan pour les autres titres.
+                for symbol in symbols:
+                    if symbol in profile_stocks:
+                        continue
                     try:
                         stock = resolved_market_data.get(symbol)
-                        context = build_portfolio_context(profile, valuation, symbol)
-                        evaluation = evaluate_stock_with_context(
-                            resolved_evaluator,
-                            stock,
-                            context,
+                        if (
+                            stock.price is None
+                            or not math.isfinite(stock.price)
+                            or stock.price < 0
+                        ):
+                            raise MarketDataError(
+                                f"Cours indisponible ou invalide pour le symbole {symbol} : "
+                                f"{stock.price!r}."
+                            )
+                    except Exception as exc:
+                        symbol_errors[symbol] = SYMBOL_EVALUATION_ERROR_MESSAGE
+                        errors.append(
+                            f"{profile.id}/{symbol}: {SYMBOL_EVALUATION_ERROR_MESSAGE}"
                         )
+                        logger.warning(
+                            "Données marché indisponibles pour %s (profil %s) (%s) : %s",
+                            symbol,
+                            profile.id,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        telegram_symbol_errors.append((symbol, format_safe_symbol_error(exc)))
+                        continue
+                    profile_stocks[symbol] = stock
+
+                valid_positions = [
+                    position
+                    for position in profile.snapshot.positions
+                    if position.symbol.strip().upper() in profile_stocks
+                ]
+                if profile.snapshot.positions and not valid_positions:
+                    raise PortfolioMathError("Aucun titre du profil n'a pu être valorisé.")
+
+                valuation_profile = (
+                    profile
+                    if len(valid_positions) == len(profile.snapshot.positions)
+                    else profile.model_copy(
+                        update={
+                            "snapshot": profile.snapshot.model_copy(
+                                update={"positions": valid_positions}
+                            )
+                        }
+                    )
+                )
+
+                # Réutilise les cours déjà résolus pour valoriser le profil sans rappel yfinance inutile.
+                valuation_provider = _CatalogBackedMarketDataProvider(
+                    profile_stocks,
+                    resolved_market_data,
+                )
+                valuation = valuate_portfolio(valuation_profile, valuation_provider)
+
+                for symbol in symbols:
+                    if symbol in symbol_errors:
+                        continue
+                    existing_entry = profile_entries.get(symbol)
+                    if existing_entry is not None:
+                        evaluations.append(existing_entry.evaluation)
+                        continue
+
+                    stock = profile_stocks[symbol]
+                    try:
+                        evaluation = resolved_evaluator.evaluate(stock)
+                        new_entry = CatalogEntry(
+                            symbol=symbol,
+                            stock=stock,
+                            evaluation=evaluation,
+                            updated_at=datetime.now(UTC),
+                        )
+                        run_entries[symbol] = new_entry
+                        try:
+                            resolved_catalog_store.save_entry(new_entry)
+                        except Exception as save_exc:
+                            logger.warning(
+                                "Impossible d'enregistrer %s dans le catalogue (%s) : %s",
+                                symbol,
+                                type(save_exc).__name__,
+                                save_exc,
+                            )
                         evaluations.append(evaluation)
                     except Exception as exc:
                         symbol_errors[symbol] = SYMBOL_EVALUATION_ERROR_MESSAGE

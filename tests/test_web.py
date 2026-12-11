@@ -4,7 +4,8 @@ import json
 import logging
 import threading
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,6 +14,7 @@ from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 
 from portfolio_tracker.contracts import (
+    CatalogEntry,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
@@ -22,9 +24,13 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
 )
 from portfolio_tracker.evaluator import EvaluationError
+from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
+from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.telegram_bot import TelegramError
 from portfolio_tracker.web import (
     _GOOGLE_OIDC_REQUEST,
+    CATALOG_REFRESH_IN_PROGRESS_MESSAGE,
+    CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR,
     CLOUD_RUN_SERVICE_ENV_VAR,
     ENABLE_DOCS_ENV_VAR,
     LOG_LEVEL_ENV_VAR,
@@ -34,6 +40,7 @@ from portfolio_tracker.web import (
     MONTHLY_JOB_SECRET_ENV_VAR,
     MONTHLY_JOB_SECRET_HEADER,
     MONTHLY_RUN_IN_PROGRESS_MESSAGE,
+    OIDC_CERTS_MAX_CACHE_ENTRIES,
     PROFILE_PROCESSING_ERROR_MESSAGE,
     SYMBOL_EVALUATION_ERROR_MESSAGE,
     TELEGRAM_SECRET_HEADER,
@@ -44,6 +51,12 @@ from portfolio_tracker.web import (
     configure_web_logging,
     create_app,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_catalog_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Isole le catalogue local par défaut dans tmp_path pour éviter tout effet de bord."""
+    monkeypatch.setenv(CATALOG_DIR_ENV_VAR, str(tmp_path / "catalog"))
 
 
 class _FakePortfolioStore:
@@ -82,12 +95,22 @@ class _FailingStore:
 
 
 class _FakeMarketDataProvider:
-    def __init__(self, stocks: dict[str, StockData]) -> None:
+    def __init__(
+        self,
+        stocks: dict[str, StockData],
+        *,
+        errors: dict[str, Exception] | None = None,
+    ) -> None:
         self._stocks = stocks
+        self._errors = errors or {}
         self.requested_symbols: list[str] = []
+        self.requested_calls: list[tuple[str, bool]] = []
 
     def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
         self.requested_symbols.append(symbol)
+        self.requested_calls.append((symbol, force_refresh))
+        if symbol in self._errors:
+            raise self._errors[symbol]
         if symbol not in self._stocks:
             raise RuntimeError(f"Symbole introuvable : {symbol}")
         return self._stocks[symbol]
@@ -500,21 +523,20 @@ def test_monthly_run_processes_multiple_profiles_with_context() -> None:
         ["JNJ"],
     ]
 
-    # Vérifie que le contexte portefeuille inclut stratégie, poids actuel et plafond.
-    aapl_context = next(ctx for sym, ctx in evaluator.calls if sym == "AAPL")
-    assert aapl_context is not None
-    assert "Croissance tech" in aapl_context
-    assert "50.0%" in aapl_context
-    assert "40.0%" in aapl_context
+    # Vérifie que l'évaluation est intrinsèque (sans contexte personnel) pour alimenter le catalogue.
+    assert [sym for sym, _ in evaluator.calls] == ["AAPL", "MSFT", "NVDA", "JNJ"]
+    assert all(ctx is None for _, ctx in evaluator.calls)
 
-    nvda_context = next(ctx for sym, ctx in evaluator.calls if sym == "NVDA")
-    assert nvda_context is not None
-    assert "0.0% (action suivie, position non détenue)" in nvda_context
-
-    # Vérifie l'envoi Telegram pour les deux profils.
+    # Vérifie l'envoi Telegram et la valorisation propre à chaque profil (poids et dépassement).
     assert len(telegram.sent_reports) == 2
     assert telegram.sent_reports[0][0] == "1001"
-    assert telegram.sent_reports[0][2].total_value == pytest.approx(1600.0)
+    alice_valuation = telegram.sent_reports[0][2]
+    assert alice_valuation.total_value == pytest.approx(1600.0)
+    aapl_line = next(line for line in alice_valuation.lines if line.symbol == "AAPL")
+    assert aapl_line.weight_pct == pytest.approx(50.0)
+    assert aapl_line.exceeds_max_weight is True
+    nvda_line = next(line for line in alice_valuation.lines if line.symbol == "NVDA")
+    assert nvda_line.weight_pct == pytest.approx(0.0)
     assert [e.symbol for e in telegram.sent_reports[0][3]] == ["AAPL", "MSFT", "NVDA"]
     assert telegram.sent_reports[1][0] == "2002"
     assert telegram.sent_reports[1][2].total_value == pytest.approx(400.0)
@@ -785,6 +807,7 @@ def test_docs_endpoints_disabled_by_default_and_enabled_via_env_or_arg(
 
 def test_webhook_eval_runs_synchronously_by_default_and_uses_background_tasks_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     original_add_task = BackgroundTasks.add_task
     scheduled_tasks: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
@@ -801,10 +824,14 @@ def test_webhook_eval_runs_synchronously_by_default_and_uses_background_tasks_wh
     monkeypatch.setattr(BackgroundTasks, "add_task", _spy_add_task)
     monkeypatch.delenv(WEBHOOK_BACKGROUND_EVAL_ENV_VAR, raising=False)
 
+    client_counter = 0
+
     def _build_client(
         *,
         webhook_background_eval: bool | None = None,
     ) -> tuple[TestClient, _FakeTelegramClient]:
+        nonlocal client_counter
+        client_counter += 1
         profile = _sample_profile()
         store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
         market_data = _FakeMarketDataProvider(
@@ -817,6 +844,7 @@ def test_webhook_eval_runs_synchronously_by_default_and_uses_background_tasks_wh
         telegram = _FakeTelegramClient()
         app = create_app(
             store=store,
+            catalog_store=JsonCatalogStore(tmp_path / f"catalog-bg-{client_counter}"),
             market_data=market_data,
             evaluator=_FakeContextEvaluator(),
             telegram_client=telegram,
@@ -1615,3 +1643,1056 @@ def test_verify_google_oidc_token_reuses_shared_cached_request(
     assert claims_1["iss"] == "https://accounts.google.com"
     assert claims_2["iss"] == "https://accounts.google.com"
     assert seen_requests == [_GOOGLE_OIDC_REQUEST, _GOOGLE_OIDC_REQUEST]
+
+
+def _sample_catalog_entry(
+    symbol: str,
+    *,
+    price: float = 200.0,
+    score: int = 80,
+    verdict: str = "ACHAT",
+    updated_at: datetime | None = None,
+) -> CatalogEntry:
+    return CatalogEntry(
+        symbol=symbol,
+        stock=StockData(symbol=symbol, name=f"{symbol} Corp.", price=price, currency="USD"),
+        evaluation=StockEvaluation(
+            symbol=symbol,
+            verdict=verdict,  # type: ignore[arg-type]
+            score=score,
+            comment=f"Entrée catalogue pour {symbol}.",
+            summary=f"Synthèse catalogue {symbol}.",
+            strengths=["Fondamentaux solides"],
+            risks=["Volatilité"],
+            model="gemini-catalog",
+        ),
+        updated_at=(
+            updated_at if updated_at is not None else datetime.now(UTC) - timedelta(hours=1)
+        ),
+    )
+
+
+def test_refresh_catalog_rejects_unauthenticated_with_403_and_accepts_oidc(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv(MONTHLY_JOB_SECRET_ENV_VAR, raising=False)
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-auth")
+    store = _FakePortfolioStore(
+        PreferencesConfig(
+            profiles=[_sample_profile(positions=[PortfolioPosition(symbol="AAPL", shares=1.0)])]
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
+    )
+    evaluator = _FakeContextEvaluator()
+
+    # Aucune méthode d'auth configurée -> 403.
+    unconfigured_app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+    )
+    assert TestClient(unconfigured_app).post("/jobs/refresh-catalog").status_code == 403
+
+    # Auth par secret partagé -> 403 sans ou avec mauvais secret.
+    secret = "refresh-secret-123"
+    secret_app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    secret_client = TestClient(secret_app)
+    assert secret_client.post("/jobs/refresh-catalog").status_code == 403
+    wrong = secret_client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: "wrong"},
+    )
+    assert wrong.status_code == 403
+    assert secret not in wrong.text
+    assert store.load_calls == 0
+
+    # Auth OIDC Google -> 403 si invalide, 200 si valide.
+    expected_audience = "https://portfolio.example.run.app/jobs/refresh-catalog"
+    expected_email = "scheduler@my-project.iam.gserviceaccount.com"
+
+    def _verifier(token: str, audience: str) -> dict[str, Any]:
+        assert audience == expected_audience
+        if token == "valid-oidc":
+            return {
+                "iss": "https://accounts.google.com",
+                "email": expected_email,
+                "email_verified": True,
+            }
+        raise ValueError("Token OIDC invalide")
+
+    oidc_app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_oidc_audience=expected_audience,
+        monthly_job_oidc_email=expected_email,
+        oidc_verifier=_verifier,
+    )
+    oidc_client = TestClient(oidc_app)
+    assert (
+        oidc_client.post(
+            "/jobs/refresh-catalog",
+            headers={"Authorization": "Bearer bad-oidc"},
+        ).status_code
+        == 403
+    )
+    ok_resp = oidc_client.post(
+        "/jobs/refresh-catalog",
+        headers={"Authorization": "Bearer valid-oidc"},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["updated"] == ["AAPL"]
+
+
+def test_refresh_catalog_rejects_concurrent_execution_with_409(tmp_path: Path) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    class _BlockingEvaluator(_FakeContextEvaluator):
+        def evaluate(
+            self,
+            stock: StockData,
+            *,
+            portfolio_context: str | None = None,
+        ) -> StockEvaluation:
+            started.set()
+            assert release.wait(timeout=5.0)
+            return super().evaluate(stock, portfolio_context=portfolio_context)
+
+    profile = _sample_profile(positions=[PortfolioPosition(symbol="AAPL", shares=1.0)])
+    secret = "refresh-secret-lock"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=JsonCatalogStore(tmp_path / "catalog-lock"),
+        market_data=_FakeMarketDataProvider(
+            {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
+        ),
+        evaluator=_BlockingEvaluator(),
+        monthly_job_secret=secret,
+    )
+    headers = {MONTHLY_JOB_SECRET_HEADER: secret}
+    first_result: list[int] = []
+
+    def _run_first() -> None:
+        with TestClient(app) as client_one:
+            resp = client_one.post("/jobs/refresh-catalog", headers=headers)
+            first_result.append(resp.status_code)
+
+    worker = threading.Thread(target=_run_first)
+    worker.start()
+    try:
+        assert started.wait(timeout=5.0)
+        with TestClient(app) as client_two:
+            conflict = client_two.post("/jobs/refresh-catalog", headers=headers)
+        assert conflict.status_code == 409
+        assert conflict.json() == {"detail": CATALOG_REFRESH_IN_PROGRESS_MESSAGE}
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+
+    assert first_result == [200]
+    with TestClient(app) as client_three:
+        after = client_three.post("/jobs/refresh-catalog", headers=headers)
+    assert after.status_code == 200
+
+
+def test_refresh_catalog_unions_profiles_and_purges_only_true_orphans(tmp_path: Path) -> None:
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-union")
+    # Pré-remplit le catalogue avec un vrai orphelin (ORPHAN) et un titre conservé chez Bob (SHARED).
+    catalog_store.save_entry(_sample_catalog_entry("ORPHAN", price=50.0))
+    catalog_store.save_entry(_sample_catalog_entry("SHARED", price=100.0))
+
+    # Alice a retiré ORPHAN et SHARED ; elle détient AAPL et suit NVDA (shares=0).
+    profile_alice = _sample_profile(
+        profile_id="alice",
+        chat_id="1001",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=3.0),
+            PortfolioPosition(symbol="NVDA", shares=0.0),
+        ],
+    )
+    # Bob détient encore SHARED et suit également NVDA (dédupliqué).
+    profile_bob = _sample_profile(
+        profile_id="bob",
+        chat_id="2002",
+        positions=[
+            PortfolioPosition(symbol="SHARED", shares=2.0),
+            PortfolioPosition(symbol="NVDA", shares=0.0),
+        ],
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=210.0),
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=130.0),
+            "SHARED": StockData(symbol="SHARED", name="Shared Corp", price=105.0),
+        }
+    )
+    evaluator = _FakeContextEvaluator()
+    secret = "refresh-secret-union"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile_alice, profile_bob])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["active_count"] == 3
+    assert body["updated"] == ["AAPL", "NVDA", "SHARED"]
+    assert body["deleted"] == ["ORPHAN"]
+    assert body["errors"] == []
+
+    # Vérifie que force_refresh=True a été utilisé et que chaque symbole n'a été évalué qu'une fois.
+    assert market_data.requested_calls == [
+        ("AAPL", True),
+        ("NVDA", True),
+        ("SHARED", True),
+    ]
+    assert evaluator.calls == [("AAPL", None), ("NVDA", None), ("SHARED", None)]
+
+    # Vérifie l'état exact du catalogue sur disque.
+    assert catalog_store.list_symbols() == {"AAPL", "NVDA", "SHARED"}
+    assert catalog_store.get_entry("ORPHAN") is None
+    shared_entry = catalog_store.get_entry("SHARED")
+    assert shared_entry is not None
+    assert shared_entry.stock.price == 105.0
+
+
+def test_refresh_catalog_zero_pollution_on_yfinance_errors_and_sanitizes_secrets(
+    tmp_path: Path,
+) -> None:
+    secret_yfinance = "YF_INTERNAL_SECRET_999"
+    secret_gemini = "AIza_GEMINI_SECRET_888"
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-zero-pollution")
+
+    class _SecretLeakingEvaluator(_FakeContextEvaluator):
+        def evaluate(
+            self,
+            stock: StockData,
+            *,
+            portfolio_context: str | None = None,
+        ) -> StockEvaluation:
+            if stock.symbol == "FAILAI":
+                self.calls.append((stock.symbol, portfolio_context))
+                raise EvaluationError(f"Erreur Gemini interne avec {secret_gemini}")
+            return super().evaluate(stock, portfolio_context=portfolio_context)
+
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="BADTICK", shares=0.0),
+            PortfolioPosition(symbol="DOWNYF", shares=0.0),
+            PortfolioPosition(symbol="FAILAI", shares=0.0),
+        ]
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0),
+            "FAILAI": StockData(symbol="FAILAI", name="Fail AI", price=50.0),
+        },
+        errors={
+            "BADTICK": StockNotFoundError(f"Ticker introuvable {secret_yfinance}"),
+            "DOWNYF": MarketDataError(f"Yahoo Finance KO {secret_yfinance}"),
+        },
+    )
+    evaluator = _SecretLeakingEvaluator()
+    secret = "refresh-secret-pollution"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    assert secret_yfinance not in response.text
+    assert secret_gemini not in response.text
+
+    body = response.json()
+    assert body["status"] == "partial_error"
+    assert body["active_count"] == 4
+    assert body["updated"] == ["AAPL"]
+    assert body["deleted"] == []
+    assert len(body["errors"]) == 3
+
+    # Aucun appel Gemini pour BADTICK ni DOWNYF ; uniquement AAPL et FAILAI.
+    assert [sym for sym, _ in evaluator.calls] == ["AAPL", "FAILAI"]
+    # Zéro pollution : seul AAPL est présent dans le catalogue.
+    assert catalog_store.list_symbols() == {"AAPL"}
+
+
+def test_refresh_catalog_rejects_invalid_or_missing_stock_price_without_gemini_or_catalog_write(
+    tmp_path: Path,
+) -> None:
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-invalid-price")
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="NOPRICE", shares=0.0),
+            PortfolioPosition(symbol="NEGPRICE", shares=0.0),
+            PortfolioPosition(symbol="NANPRICE", shares=0.0),
+        ]
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0),
+            "NOPRICE": StockData(symbol="NOPRICE", name="NoPrice Corp", price=None),
+            "NEGPRICE": StockData(symbol="NEGPRICE", name="NegPrice Corp", price=-12.5),
+            "NANPRICE": StockData.model_construct(
+                symbol="NANPRICE",
+                name="NaN Corp",
+                price=float("nan"),
+            ),
+        }
+    )
+    evaluator = _FakeContextEvaluator()
+    secret = "refresh-secret-invalid-price"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    assert "-12.5" not in response.text
+    assert "Cours indisponible" not in response.text
+
+    body = response.json()
+    assert body["status"] == "partial_error"
+    assert body["active_count"] == 4
+    assert body["updated"] == ["AAPL"]
+    assert body["deleted"] == []
+    assert body["errors"] == [
+        "NANPRICE: données marché indisponibles",
+        "NEGPRICE: données marché indisponibles",
+        "NOPRICE: données marché indisponibles",
+    ]
+
+    # Aucun appel Gemini ni écriture catalogue pour les titres au cours absent ou invalide.
+    assert evaluator.calls == [("AAPL", None)]
+    assert catalog_store.list_symbols() == {"AAPL"}
+
+
+def test_refresh_catalog_short_circuits_on_gemini_auth_error_and_returns_500_if_none_updated(
+    tmp_path: Path,
+) -> None:
+    class _AuthFailingEvaluator:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            self.calls.append(stock.symbol)
+            raise EvaluationError("Erreur HTTP 401 : API key not valid (AIza_LEAKED_KEY).")
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-auth-err")
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MSFT", shares=1.0),
+            PortfolioPosition(symbol="NVDA", shares=0.0),
+        ]
+    )
+    evaluator = _AuthFailingEvaluator()
+    secret = "refresh-secret-auth-err"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider(
+            {
+                "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0),
+                "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0),
+                "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0),
+            }
+        ),
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 500
+    assert "AIza_LEAKED_KEY" not in response.text
+    body = response.json()
+    assert body["status"] == "error"
+    assert body["active_count"] == 3
+    assert body["updated"] == []
+    # Court-circuit dès le premier titre (AAPL) : MSFT et NVDA ne sont pas évalués.
+    assert evaluator.calls == ["AAPL"]
+    assert catalog_store.list_symbols() == set()
+
+
+def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
+    tmp_path: Path,
+) -> None:
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-monthly-hit")
+    catalog_store.save_entry(_sample_catalog_entry("AAPL", price=200.0, score=85))
+    catalog_store.save_entry(_sample_catalog_entry("MSFT", price=400.0, score=72))
+
+    profile_alice = _sample_profile(
+        profile_id="alice",
+        chat_id="1001",
+        max_position_pct=45.0,
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=3.0),  # 600 (60% > 45%)
+            PortfolioPosition(symbol="MSFT", shares=0.5),  # 200 (20%)
+        ],
+        cash=200.0,  # total = 1000
+    )
+    profile_bob = _sample_profile(
+        profile_id="bob",
+        chat_id="2002",
+        max_position_pct=60.0,
+        positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],  # 200 (50% <= 60%)
+        cash=200.0,  # total = 400
+    )
+    market_data = _FakeMarketDataProvider({})
+    evaluator = _FakeContextEvaluator()
+    telegram = _FakeTelegramClient()
+    secret = "monthly-secret-cache-hit"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile_alice, profile_bob])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        telegram_client=telegram,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/monthly-run",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    # Cache hit complet : 0 appel yfinance et 0 appel Gemini.
+    assert market_data.requested_symbols == []
+    assert evaluator.calls == []
+
+    # Valorisation et poids calculés indépendamment pour chaque profil.
+    assert len(telegram.sent_reports) == 2
+    alice_val = telegram.sent_reports[0][2]
+    assert alice_val.total_value == pytest.approx(1000.0)
+    alice_aapl = next(line for line in alice_val.lines if line.symbol == "AAPL")
+    assert alice_aapl.weight_pct == pytest.approx(60.0)
+    assert alice_aapl.exceeds_max_weight is True
+
+    bob_val = telegram.sent_reports[1][2]
+    assert bob_val.total_value == pytest.approx(400.0)
+    bob_aapl = next(line for line in bob_val.lines if line.symbol == "AAPL")
+    assert bob_aapl.weight_pct == pytest.approx(50.0)
+    assert bob_aapl.exceeds_max_weight is False
+
+
+def test_monthly_run_cache_miss_populates_shared_catalog_and_never_pollutes_on_yfinance_error(
+    tmp_path: Path,
+) -> None:
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-monthly-miss")
+
+    # Alice et Bob détiennent tous les deux AAPL (cache miss initial) ; Charlie a un ticker invalide.
+    profile_alice = _sample_profile(
+        profile_id="alice",
+        chat_id="1001",
+        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+        cash=100.0,
+    )
+    profile_bob = _sample_profile(
+        profile_id="bob",
+        chat_id="2002",
+        positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+        cash=50.0,
+    )
+    profile_charlie = _sample_profile(
+        profile_id="charlie",
+        chat_id="3003",
+        positions=[PortfolioPosition(symbol="UNKNOWN", shares=1.0)],
+        cash=0.0,
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)},
+        errors={"UNKNOWN": StockNotFoundError("Ticker inconnu")},
+    )
+    evaluator = _FakeContextEvaluator()
+    telegram = _FakeTelegramClient()
+    secret = "monthly-secret-cache-miss"
+    app = create_app(
+        store=_FakePortfolioStore(
+            PreferencesConfig(profiles=[profile_alice, profile_bob, profile_charlie])
+        ),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        telegram_client=telegram,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/monthly-run",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "partial_error"
+    assert body["profiles_succeeded"] == 2
+    assert body["profiles_failed"] == 1
+
+    # AAPL n'est récupéré et évalué qu'une seule fois puis réutilisé pour Bob ;
+    # UNKNOWN échoue sur yfinance -> 0 appel Gemini et 0 écriture au catalogue.
+    assert market_data.requested_symbols == ["AAPL", "UNKNOWN"]
+    assert evaluator.calls == [("AAPL", None)]
+    assert catalog_store.list_symbols() == {"AAPL"}
+    assert len(telegram.sent_reports) == 2
+
+
+def test_monthly_run_partial_yfinance_error_still_sends_report_without_catalog_pollution(
+    tmp_path: Path,
+) -> None:
+    secret_not_found = "YF_SECRET_NOT_FOUND_111"
+    secret_market_err = "YF_SECRET_MARKET_ERR_222"
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-partial-yf")
+
+    class _ErrorCapturingTelegramClient(_FakeTelegramClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sent_report_errors: list[list[tuple[str, str]]] = []
+
+        def send_portfolio_report(
+            self,
+            chat_id: str,
+            profile: PortfolioProfile | None,
+            valuation: PortfolioValuation,
+            evaluations: Sequence[StockEvaluation],
+            *,
+            errors: Sequence[tuple[str, str]] = (),
+            fatal_error: str | None = None,
+        ) -> list[dict[str, Any]]:
+            _ = fatal_error
+            self.sent_report_errors.append(list(errors))
+            return super().send_portfolio_report(chat_id, profile, valuation, evaluations)
+
+    profile = _sample_profile(
+        profile_id="alice",
+        name="Alice",
+        chat_id="1001",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),  # 2 * 200 = 400
+            PortfolioPosition(symbol="BADTICK", shares=3.0),  # StockNotFoundError
+            PortfolioPosition(symbol="MSFT", shares=1.0),  # 1 * 400 = 400
+            PortfolioPosition(symbol="DOWNYF", shares=1.0),  # MarketDataError
+        ],
+        cash=200.0,  # total valorisé = 400 + 400 + 200 = 1000
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0),
+        },
+        errors={
+            "BADTICK": StockNotFoundError(f"Ticker introuvable {secret_not_found}"),
+            "DOWNYF": MarketDataError(f"Yahoo Finance indisponible {secret_market_err}"),
+        },
+    )
+    evaluator = _FakeContextEvaluator()
+    telegram = _ErrorCapturingTelegramClient()
+    secret = "monthly-secret-partial-yf"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        telegram_client=telegram,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/monthly-run",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    assert secret_not_found not in response.text
+    assert secret_market_err not in response.text
+
+    body = response.json()
+    assert body["status"] == "partial_error"
+    assert body["profiles_total"] == 1
+    assert body["profiles_succeeded"] == 1
+    assert body["profiles_failed"] == 0
+    assert len(body["errors"]) == 2
+    assert any(err.startswith("alice/BADTICK:") for err in body["errors"])
+    assert any(err.startswith("alice/DOWNYF:") for err in body["errors"])
+
+    profile_result = body["results"][0]
+    assert profile_result["profile_id"] == "alice"
+    assert profile_result["status"] == "ok"
+    assert profile_result["evaluated_symbols"] == ["AAPL", "MSFT"]
+    assert set(profile_result["symbol_errors"]) == {"BADTICK", "DOWNYF"}
+    assert profile_result["error"] is None
+
+    # Bilan Telegram envoyé avec les positions valides valorisées/évaluées et les erreurs sûres.
+    assert len(telegram.sent_reports) == 1
+    sent_chat_id, _sent_profile, sent_valuation, sent_evaluations = telegram.sent_reports[0]
+    assert sent_chat_id == "1001"
+    assert sent_valuation.total_value == pytest.approx(1000.0)
+    assert [line.symbol for line in sent_valuation.lines] == ["AAPL", "MSFT"]
+    assert [item.symbol for item in sent_evaluations] == ["AAPL", "MSFT"]
+
+    assert len(telegram.sent_report_errors) == 1
+    sent_errors = telegram.sent_report_errors[0]
+    assert [sym for sym, _ in sent_errors] == ["BADTICK", "DOWNYF"]
+    for _sym, msg in sent_errors:
+        assert secret_not_found not in msg
+        assert secret_market_err not in msg
+
+    # Aucun appel Gemini ni écriture catalogue pour les tickers en échec yfinance.
+    assert evaluator.calls == [("AAPL", None), ("MSFT", None)]
+    assert catalog_store.list_symbols() == {"AAPL", "MSFT"}
+
+
+def test_cached_google_auth_request_isolates_default_transport_per_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.auth.transport import requests as google_auth_requests
+
+    class _FakeResponse:
+        status = 200
+        headers = {"Cache-Control": "no-store"}
+        data = b"{}"
+
+    created_transports: list[_FakeThreadTransport] = []
+    creation_lock = threading.Lock()
+
+    class _FakeThreadTransport:
+        def __init__(self) -> None:
+            self.calling_thread_ids: list[int] = []
+            with creation_lock:
+                created_transports.append(self)
+
+        def __call__(self, *_args: Any, **_kwargs: Any) -> _FakeResponse:
+            self.calling_thread_ids.append(threading.get_ident())
+            return _FakeResponse()
+
+    monkeypatch.setattr(google_auth_requests, "Request", _FakeThreadTransport)
+
+    cached_request = _CachedGoogleAuthRequest(clock=lambda: 100.0)
+    worker_count = 3
+    barrier = threading.Barrier(worker_count)
+    thread_transports: dict[int, list[int]] = {}
+    results_lock = threading.Lock()
+    thread_errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            tid = threading.get_ident()
+            barrier.wait(timeout=5.0)
+            cached_request(f"https://example.test/certs/{idx}/a", method="GET")
+            first_transport = cached_request._get_transport()
+            cached_request(f"https://example.test/certs/{idx}/b", method="GET")
+            second_transport = cached_request._get_transport()
+            with results_lock:
+                thread_transports[tid] = [id(first_transport), id(second_transport)]
+        except BaseException as exc:  # pragma: no cover - remonte l'échec du thread
+            with results_lock:
+                thread_errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(worker_count)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+
+    assert thread_errors == []
+    assert len(created_transports) == worker_count
+    assert len(thread_transports) == worker_count
+
+    # Chaque thread réutilise son propre transport sans jamais le partager avec un autre thread.
+    unique_transport_ids: set[int] = set()
+    for tid, ids in thread_transports.items():
+        assert ids[0] == ids[1]
+        unique_transport_ids.add(ids[0])
+    assert len(unique_transport_ids) == worker_count
+    for transport in created_transports:
+        assert len(transport.calling_thread_ids) == 2
+        assert len(set(transport.calling_thread_ids)) == 1
+
+
+def test_cached_google_auth_request_bounds_cache_size_and_purges_expired_entries() -> None:
+    class _FakeResponse:
+        def __init__(self, max_age: int, body: bytes) -> None:
+            self.status = 200
+            self.headers = {"Cache-Control": f"public, max-age={max_age}"}
+            self.data = body
+
+    assert OIDC_CERTS_MAX_CACHE_ENTRIES >= 1
+
+    # 1. Éviction LRU au-delà du plafond max_cache_entries.
+    now = [100.0]
+    calls: list[str] = []
+
+    def _lru_transport(url: str, **_kwargs: Any) -> _FakeResponse:
+        calls.append(url)
+        return _FakeResponse(max_age=300, body=url.encode("ascii"))
+
+    lru_cache = _CachedGoogleAuthRequest(
+        transport=_lru_transport,
+        clock=lambda: now[0],
+        max_cache_entries=2,
+    )
+    url_1 = "https://example.test/certs/1"
+    url_2 = "https://example.test/certs/2"
+    url_3 = "https://example.test/certs/3"
+
+    r1 = lru_cache(url_1)
+    lru_cache(url_2)
+    # Lecture sur url_1 : la rend la plus récemment utilisée ; url_2 devient la cible d'éviction.
+    assert lru_cache(url_1) is r1
+    assert calls == [url_1, url_2]
+
+    r3 = lru_cache(url_3)
+    assert len(lru_cache._cache) == 2
+    assert list(lru_cache._cache.keys()) == [url_1, url_3]
+
+    # url_1 et url_3 restent en cache ; url_2 a été évincée et déclenche un nouvel appel réseau.
+    assert lru_cache(url_1) is r1
+    assert lru_cache(url_3) is r3
+    assert calls == [url_1, url_2, url_3]
+
+    lru_cache(url_2)
+    assert calls == [url_1, url_2, url_3, url_2]
+    assert len(lru_cache._cache) == 2
+
+    # 2. Purge des entrées expirées lors d'une nouvelle écriture.
+    purge_now = [500.0]
+    ttls = {
+        "https://example.test/certs/short-a": 10,
+        "https://example.test/certs/short-b": 10,
+        "https://example.test/certs/fresh": 300,
+    }
+
+    def _purge_transport(url: str, **_kwargs: Any) -> _FakeResponse:
+        return _FakeResponse(max_age=ttls[url], body=url.encode("ascii"))
+
+    purge_cache = _CachedGoogleAuthRequest(
+        transport=_purge_transport,
+        clock=lambda: purge_now[0],
+        max_cache_entries=4,
+    )
+    purge_cache("https://example.test/certs/short-a")
+    purge_cache("https://example.test/certs/short-b")
+    assert len(purge_cache._cache) == 2
+
+    purge_now[0] += 15.0
+    purge_cache("https://example.test/certs/fresh")
+    assert list(purge_cache._cache.keys()) == ["https://example.test/certs/fresh"]
+
+
+def test_refresh_catalog_uses_dedicated_oidc_audience_and_logs_actual_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv(MONTHLY_JOB_SECRET_ENV_VAR, raising=False)
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
+
+    monthly_audience = "https://portfolio.example.run.app/jobs/monthly-run"
+    refresh_audience = "https://portfolio.example.run.app/jobs/refresh-catalog"
+    expected_email = "scheduler@my-project.iam.gserviceaccount.com"
+    seen_audiences: list[str] = []
+
+    def _verifier(token: str, audience: str) -> dict[str, Any]:
+        seen_audiences.append(audience)
+        if token == "token-for-refresh" and audience == refresh_audience:
+            return {
+                "iss": "https://accounts.google.com",
+                "email": expected_email,
+                "email_verified": True,
+            }
+        if token == "token-wrong-email" and audience == refresh_audience:
+            return {
+                "iss": "https://accounts.google.com",
+                "email": "attacker@evil.example.com",
+                "email_verified": True,
+            }
+        raise ValueError(f"Audience invalide : {audience}")
+
+    store = _FakePortfolioStore(
+        PreferencesConfig(
+            profiles=[_sample_profile(positions=[PortfolioPosition(symbol="AAPL", shares=1.0)])]
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
+    )
+
+    # 1. Via argument explicite catalog_refresh_oidc_audience.
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(tmp_path / "catalog-dedicated-arg"),
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        monthly_job_oidc_audience=monthly_audience,
+        catalog_refresh_oidc_audience=refresh_audience,
+        monthly_job_oidc_email=expected_email,
+        oidc_verifier=_verifier,
+    )
+    client = TestClient(app)
+
+    # Rejet 403 si le jeton porte l'audience de /jobs/monthly-run + log mentionnant /jobs/refresh-catalog.
+    with caplog.at_level(logging.WARNING, logger="portfolio_tracker.web"):
+        caplog.clear()
+        rejected = client.post(
+            "/jobs/refresh-catalog",
+            headers={"Authorization": "Bearer token-for-monthly"},
+        )
+    assert rejected.status_code == 403
+    assert seen_audiences[-1] == refresh_audience
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("/jobs/refresh-catalog" in msg for msg in warning_messages)
+    assert all("/jobs/monthly-run" not in msg for msg in warning_messages)
+
+    # Rejet 403 sur claims non autorisés + log mentionnant /jobs/refresh-catalog.
+    with caplog.at_level(logging.WARNING, logger="portfolio_tracker.web"):
+        caplog.clear()
+        unauthorized = client.post(
+            "/jobs/refresh-catalog",
+            headers={"Authorization": "Bearer token-wrong-email"},
+        )
+    assert unauthorized.status_code == 403
+    claims_warnings = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("/jobs/refresh-catalog" in msg for msg in claims_warnings)
+    assert all("/jobs/monthly-run" not in msg for msg in claims_warnings)
+
+    # Acceptation 200 avec un jeton valide pour l'audience dédiée.
+    accepted = client.post(
+        "/jobs/refresh-catalog",
+        headers={"Authorization": "Bearer token-for-refresh"},
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["updated"] == ["AAPL"]
+
+    # 2. Via variable d'environnement CATALOG_REFRESH_OIDC_AUDIENCE.
+    monkeypatch.setenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, monthly_audience)
+    monkeypatch.setenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, refresh_audience)
+    monkeypatch.setenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, expected_email)
+    env_app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(tmp_path / "catalog-dedicated-env"),
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        oidc_verifier=_verifier,
+    )
+    env_client = TestClient(env_app)
+    assert (
+        env_client.post(
+            "/jobs/refresh-catalog",
+            headers={"Authorization": "Bearer token-for-monthly"},
+        ).status_code
+        == 403
+    )
+    env_ok = env_client.post(
+        "/jobs/refresh-catalog",
+        headers={"Authorization": "Bearer token-for-refresh"},
+    )
+    assert env_ok.status_code == 200
+    assert seen_audiences[-1] == refresh_audience
+
+
+def test_refresh_catalog_falls_back_to_monthly_oidc_audience_and_fails_closed_without_email(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.delenv(MONTHLY_JOB_SECRET_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
+
+    monthly_audience = "https://portfolio.example.run.app/jobs/monthly-run"
+    expected_email = "scheduler@my-project.iam.gserviceaccount.com"
+    seen_audiences: list[str] = []
+
+    def _verifier(token: str, audience: str) -> dict[str, Any]:
+        seen_audiences.append(audience)
+        if token == "valid-fallback" and audience == monthly_audience:
+            return {
+                "iss": "https://accounts.google.com",
+                "email": expected_email,
+                "email_verified": True,
+            }
+        raise ValueError("Token invalide")
+
+    store = _FakePortfolioStore(
+        PreferencesConfig(
+            profiles=[_sample_profile(positions=[PortfolioPosition(symbol="AAPL", shares=1.0)])]
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
+    )
+
+    # Repli sur MONTHLY_JOB_OIDC_AUDIENCE quand CATALOG_REFRESH_OIDC_AUDIENCE est absent/blanc.
+    monkeypatch.setenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, "   ")
+    monkeypatch.setenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, monthly_audience)
+    monkeypatch.setenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, expected_email)
+    fallback_app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(tmp_path / "catalog-fallback"),
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        oidc_verifier=_verifier,
+    )
+    fallback_resp = TestClient(fallback_app).post(
+        "/jobs/refresh-catalog",
+        headers={"Authorization": "Bearer valid-fallback"},
+    )
+    assert fallback_resp.status_code == 200
+    assert seen_audiences == [monthly_audience]
+
+    # Fail-closed (403) si CATALOG_REFRESH_OIDC_AUDIENCE est défini sans MONTHLY_JOB_OIDC_EMAIL.
+    monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
+    monkeypatch.setenv(
+        CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR,
+        "https://portfolio.example.run.app/jobs/refresh-catalog",
+    )
+    fail_closed_app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(tmp_path / "catalog-fail-closed"),
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        oidc_verifier=_verifier,
+    )
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        caplog.clear()
+        denied = TestClient(fail_closed_app).post(
+            "/jobs/refresh-catalog",
+            headers={"Authorization": "Bearer valid-fallback"},
+        )
+    assert denied.status_code == 403
+    assert any(
+        CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR in rec.getMessage()
+        and MONTHLY_JOB_OIDC_EMAIL_ENV_VAR in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+def test_monthly_run_ignores_expired_catalog_entry_and_recomputes_on_the_fly(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-monthly-ttl")
+    # AAPL est expiré (> 7 jours) : doit être ignoré et recalculé à la volée.
+    catalog_store.save_entry(
+        _sample_catalog_entry(
+            "AAPL",
+            price=100.0,
+            score=35,
+            verdict="VENDRE",
+            updated_at=now - timedelta(days=10),
+        )
+    )
+    # MSFT est frais (< 7 jours) : doit être servi depuis le catalogue sans appel externe.
+    catalog_store.save_entry(
+        _sample_catalog_entry(
+            "MSFT",
+            price=400.0,
+            score=82,
+            verdict="ACHAT",
+            updated_at=now - timedelta(hours=2),
+        )
+    )
+
+    profile = _sample_profile(
+        profile_id="alice",
+        chat_id="1001",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),  # 2 * 250 = 500 (recalculé)
+            PortfolioPosition(symbol="MSFT", shares=1.0),  # 1 * 400 = 400 (cache frais)
+        ],
+        cash=100.0,  # total = 1000
+    )
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple", price=250.0, currency="USD")}
+    )
+    evaluator = _FakeContextEvaluator()
+    telegram = _FakeTelegramClient()
+    secret = "monthly-secret-ttl"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        telegram_client=telegram,
+        monthly_job_secret=secret,
+        catalog_max_age=timedelta(days=7),
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/monthly-run",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    # Seul AAPL (expiré) déclenche market_data + Gemini ; MSFT reste sur cache hit.
+    assert market_data.requested_symbols == ["AAPL"]
+    assert evaluator.calls == [("AAPL", None)]
+
+    # L'entrée AAPL du catalogue a été réécrite avec le nouveau cours et une date fraîche.
+    refreshed_aapl = catalog_store.get_entry("AAPL")
+    assert refreshed_aapl is not None
+    assert refreshed_aapl.stock.price == 250.0
+    assert refreshed_aapl.updated_at >= now
+
+    # La valorisation envoyée sur Telegram utilise bien le cours recalculé pour AAPL (250) et le cache pour MSFT (400).
+    assert len(telegram.sent_reports) == 1
+    sent_valuation = telegram.sent_reports[0][2]
+    assert sent_valuation.total_value == pytest.approx(1000.0)

@@ -29,8 +29,13 @@ if __name__ == "__main__":
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from portfolio_tracker.contracts import PortfolioStore, StockEvaluator  # noqa: E402
+from portfolio_tracker.contracts import (  # noqa: E402
+    PortfolioStore,
+    StockCatalogStore,
+    StockEvaluator,
+)
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator  # noqa: E402
+from portfolio_tracker.gcs_catalog import create_catalog_store  # noqa: E402
 from portfolio_tracker.gcs_store import create_portfolio_store  # noqa: E402
 from portfolio_tracker.market_data import YFinanceMarketDataProvider  # noqa: E402
 from portfolio_tracker.telegram_bot import (  # noqa: E402
@@ -166,9 +171,11 @@ def create_command_handler(
     store: PortfolioStore,
     *,
     env_path: Path | None = None,
+    catalog_store: StockCatalogStore | None = None,
 ) -> TelegramCommandHandler:
-    """Construit le routeur Telegram avec fournisseur marché et évaluateur Gemini (mode dégradé si absent)."""
+    """Construit le routeur Telegram avec fournisseur marché, catalogue et évaluateur Gemini (mode dégradé si absent)."""
     market_data = YFinanceMarketDataProvider()
+    resolved_catalog = catalog_store if catalog_store is not None else create_catalog_store()
     evaluator: StockEvaluator | None = None
     try:
         evaluator = GeminiStockEvaluator(env_path=env_path)
@@ -181,6 +188,7 @@ def create_command_handler(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
+        catalog_store=resolved_catalog,
     )
 
 
@@ -195,12 +203,17 @@ def main(argv: list[str] | None = None) -> int:
             object_name=args.object_name,
             json_path=args.json_path,
         )
+        catalog_store = create_catalog_store(bucket_name=args.bucket)
         client = TelegramClient(env_path=args.env_file)
     except Exception as exc:
         print(f"[ERREUR] Initialisation du bot impossible : {exc}", file=sys.stderr)
         return 1
 
-    handler = create_command_handler(store, env_path=args.env_file)
+    handler = create_command_handler(
+        store,
+        env_path=args.env_file,
+        catalog_store=catalog_store,
+    )
 
     print(
         "Bot Telegram démarré en mode polling (Ctrl+C pour arrêter)...",

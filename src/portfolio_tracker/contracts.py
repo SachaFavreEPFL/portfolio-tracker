@@ -357,6 +357,22 @@ class PreferencesConfig(BaseModel):
         return self
 
 
+class CatalogEntry(BaseModel):
+    """Entrée précalculée du catalogue global pour un symbole validé."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    stock: StockData
+    evaluation: StockEvaluation
+    updated_at: datetime
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+
 class MarketDataProvider(Protocol):
     """Contrat d'interface pour tout fournisseur de données boursières."""
 
@@ -380,3 +396,15 @@ class PortfolioStore(Protocol):
         *,
         version_token: str | int | None = None,
     ) -> None: ...
+
+
+class StockCatalogStore(Protocol):
+    """Contrat de lecture/écriture/purge du catalogue global d'actions."""
+
+    def get_entry(self, symbol: str) -> CatalogEntry | None: ...
+
+    def save_entry(self, entry: CatalogEntry) -> None: ...
+
+    def delete_entry(self, symbol: str) -> None: ...
+
+    def list_symbols(self) -> set[str]: ...

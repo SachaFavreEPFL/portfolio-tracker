@@ -6,7 +6,7 @@ import io
 import logging
 import traceback
 import urllib.error
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,7 @@ import pytest
 
 from portfolio_tracker.contracts import (
     AllocationLine,
+    CatalogEntry,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
@@ -24,6 +25,7 @@ from portfolio_tracker.contracts import (
     expected_verdict_for_score,
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
+from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.market_data import (
     MarketDataError,
     StockNotFoundError,
@@ -606,10 +608,15 @@ def test_handler_help_and_start_without_slash_and_with_slash_fallback() -> None:
         assert "• buy <SYMBOL> <QTY>" in reply
         assert "• sell <SYMBOL> <QTY>" in reply
         assert "• eval [SYMBOL]" in reply
+        assert (
+            "• seval [SYMBOL] — Évaluation directe en temps réel avec contexte profil (temporaire)"
+            in reply
+        )
         assert "/display" not in reply
         assert "/buy" not in reply
         assert "/sell" not in reply
         assert "/eval" not in reply
+        assert "/seval" not in reply
 
 
 def test_handler_display_returns_raw_snapshot_without_market_calls() -> None:
@@ -1198,6 +1205,8 @@ def test_run_bot_degraded_mode_when_gemini_key_missing(
     env_file.write_text("TELEGRAM_BOT_TOKEN=12345:TEST_TOKEN\n", encoding="utf-8")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv(TELEGRAM_BOT_TOKEN_ENV_VAR, raising=False)
+    monkeypatch.delenv("PORTFOLIO_GCS_BUCKET", raising=False)
+    monkeypatch.setenv(CATALOG_DIR_ENV_VAR, str(tmp_path / "catalog"))
 
     profile = _make_profile(
         chat_id="123456",
@@ -1210,6 +1219,7 @@ def test_run_bot_degraded_mode_when_gemini_key_missing(
 
     assert "Gemini" in caplog.text
     assert isinstance(handler._market_data, YFinanceMarketDataProvider)
+    assert isinstance(handler._catalog_store, JsonCatalogStore)
     assert handler._evaluator is None
 
     # display et help fonctionnent normalement sans appel réseau ; eval retourne un message explicite.
@@ -1236,6 +1246,8 @@ def test_run_bot_main_starts_in_degraded_mode_and_wires_evaluator_when_key_prese
     )
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv(TELEGRAM_BOT_TOKEN_ENV_VAR, raising=False)
+    monkeypatch.delenv("PORTFOLIO_GCS_BUCKET", raising=False)
+    monkeypatch.setenv(CATALOG_DIR_ENV_VAR, str(tmp_path / "catalog"))
 
     captured_handlers: list[TelegramCommandHandler] = []
 
@@ -1258,6 +1270,7 @@ def test_run_bot_main_starts_in_degraded_mode_and_wires_evaluator_when_key_prese
     assert exit_code == 0
     assert len(captured_handlers) == 1
     assert isinstance(captured_handlers[0]._market_data, YFinanceMarketDataProvider)
+    assert isinstance(captured_handlers[0]._catalog_store, JsonCatalogStore)
     assert captured_handlers[0]._evaluator is None
     assert "Gemini" in caplog.text
 
@@ -1462,3 +1475,622 @@ def test_handler_rejects_invalid_symbols_for_buy_sell_eval_and_ack(bad_symbol: s
     assert store.saved_calls == []
     assert market_data.calls == []
     assert evaluator.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Catalogue partagé (Étape 7) : eval sur cache hit/miss, zéro pollution, seval
+# ---------------------------------------------------------------------------
+
+
+class _InMemoryCatalogStore:
+    """Faux StockCatalogStore en mémoire avec traçabilité complète des appels."""
+
+    def __init__(self, entries: dict[str, CatalogEntry] | None = None) -> None:
+        self.entries: dict[str, CatalogEntry] = dict(entries or {})
+        self.get_calls: list[str] = []
+        self.save_calls: list[CatalogEntry] = []
+        self.delete_calls: list[str] = []
+        self.list_calls: int = 0
+
+    def get_entry(self, symbol: str) -> CatalogEntry | None:
+        normalized = symbol.strip().upper()
+        self.get_calls.append(normalized)
+        return self.entries.get(normalized)
+
+    def save_entry(self, entry: CatalogEntry) -> None:
+        self.save_calls.append(entry)
+        self.entries[entry.symbol] = entry
+
+    def delete_entry(self, symbol: str) -> None:
+        normalized = symbol.strip().upper()
+        self.delete_calls.append(normalized)
+        self.entries.pop(normalized, None)
+
+    def list_symbols(self) -> set[str]:
+        self.list_calls += 1
+        return set(self.entries.keys())
+
+
+def _make_catalog_entry(
+    symbol: str,
+    *,
+    price: float = 100.0,
+    score: int = 80,
+    currency: str = "USD",
+    updated_at: datetime | None = None,
+) -> CatalogEntry:
+    return CatalogEntry(
+        symbol=symbol,
+        stock=StockData(symbol=symbol, name=f"{symbol} Corp", price=price, currency=currency),
+        evaluation=_make_evaluation(symbol, score),
+        updated_at=(
+            updated_at if updated_at is not None else datetime.now(UTC) - timedelta(hours=1)
+        ),
+    )
+
+
+def test_handler_eval_catalog_hit_full_portfolio_and_single_symbol_zero_gemini_zero_stock_market_calls() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        max_position_pct=25.0,
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=4.0),  # 400 / 1000 = 40.0% (> 25% -> ⚠️)
+            PortfolioPosition(symbol="MSFT", shares=1.0),  # 100 / 1000 = 10.0%
+            PortfolioPosition(symbol="AAPL", shares=0.0),  # 0.0% (watchlist, ACHAT 85 -> #1)
+        ],
+        cash=500.0,
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "NVDA": _make_catalog_entry("NVDA", price=100.0, score=90),
+            "MSFT": _make_catalog_entry("MSFT", price=100.0, score=80),
+            "AAPL": _make_catalog_entry("AAPL", price=150.0, score=85),
+        }
+    )
+    market_data = _FakeMarketDataProvider()
+    evaluator = _FakeContextualEvaluator()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+    )
+
+    # Pas d'accusé de réception quand tous les symboles sont déjà dans le catalogue.
+    assert handler.get_ack_message(_make_update("123456", "eval")) is None
+    assert handler.get_ack_message(_make_update("123456", "eval nvda")) is None
+
+    reply = handler.handle_update(_make_update("123456", "eval"))
+    assert reply is not None
+    assert "Valeur totale : 1000.00" in reply
+    assert "NVDA — 4 actions | 100.00 | 400.00 (40.0%) ⚠️" in reply
+    assert "NVDA — ACHAT (90/100)" in reply
+    assert "AAPL — ACHAT (85/100)" in reply
+    assert "MSFT — ACHAT (80/100)" in reply
+    assert "🏆 Top 5 priorités (note × répartition) :" in reply
+    top_section = reply.split("🏆 Top 5 priorités (note × répartition) :\n", 1)[1]
+    assert top_section.splitlines() == [
+        "1. AAPL — 85/100 | poids 0.0% / 25.0%",
+        "2. MSFT — 80/100 | poids 10.0% / 25.0%",
+    ]
+    assert evaluator.calls == []
+    assert market_data.calls == []
+    assert catalog.save_calls == []
+
+    # eval <SYMBOL> sur cache hit : 0 appel Gemini, 0 appel market_data.
+    reply_single = handler.handle_update(_make_update("123456", "eval NVDA"))
+    assert reply_single is not None
+    assert "NVDA — ACHAT (90/100)" in reply_single
+    analyses_section = reply_single.split("🧠 Analyses Gemini :", 1)[1]
+    assert "MSFT —" not in analyses_section
+    assert evaluator.calls == []
+    assert market_data.calls == []
+
+
+def test_handler_eval_catalog_hit_multi_currency_only_fetches_fx_from_market_data() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=2.0),  # 2 * 100 USD = 200 USD
+            PortfolioPosition(symbol="MC.PA", shares=1.0),  # 1 * 500 EUR = 500 EUR
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "NVDA": _make_catalog_entry("NVDA", price=100.0, score=85, currency="USD"),
+            "MC.PA": _make_catalog_entry("MC.PA", price=500.0, score=75, currency="EUR"),
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={"USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.9, currency="EUR")}
+    )
+    evaluator = _FakeContextualEvaluator()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+    )
+
+    reply = handler.handle_update(_make_update("123456", "eval"))
+    assert reply is not None
+    assert "Valeur totale : 680.00" in reply
+    assert evaluator.calls == []
+    assert market_data.calls == ["USDEUR=X"]
+
+
+def test_handler_eval_catalog_cache_miss_evaluates_intrinsically_saves_and_reuses_cache() -> None:
+    fixed_now = datetime(2026, 4, 20, 12, 0, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "NVDA": _make_catalog_entry(
+                "NVDA",
+                price=120.0,
+                score=82,
+                updated_at=fixed_now - timedelta(hours=1),
+            )
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={"TSLA": _make_stock("TSLA", price=250.0)}
+    )
+    evaluator = _FakeContextualEvaluator(
+        evaluations={"TSLA": _make_evaluation("TSLA", 76)}
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+        clock=lambda: fixed_now,
+    )
+
+    # Cache miss sur TSLA : get_ack_message retourne bien l'accusé d'attente.
+    assert (
+        handler.get_ack_message(_make_update("123456", "eval TSLA"))
+        == "⏳ Évaluation en cours pour TSLA..."
+    )
+
+    reply_first = handler.handle_update(_make_update("123456", "eval tsla"))
+    assert reply_first is not None
+    assert "TSLA — ACHAT (76/100)" in reply_first
+    # Évaluation strictement intrinsèque (portfolio_context=None).
+    assert evaluator.calls == [("TSLA", None)]
+    assert market_data.calls == ["TSLA"]
+    assert len(catalog.save_calls) == 1
+    saved = catalog.save_calls[0]
+    assert saved.symbol == "TSLA"
+    assert saved.stock.price == 250.0
+    assert saved.evaluation.score == 76
+    assert saved.updated_at == fixed_now
+
+    # Second eval sur TSLA : cache hit, 0 nouvel appel Gemini ni yfinance, pas d'accusé.
+    assert handler.get_ack_message(_make_update("123456", "eval TSLA")) is None
+    reply_second = handler.handle_update(_make_update("123456", "eval TSLA"))
+    assert reply_second is not None
+    assert "TSLA — ACHAT (76/100)" in reply_second
+    assert len(evaluator.calls) == 1
+    assert market_data.calls == ["TSLA"]
+    assert len(catalog.save_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("symbol", "error", "expected_fragment"),
+    [
+        ("BADSYM", StockNotFoundError("Symbole introuvable"), "symbole introuvable"),
+        ("ERRSYM", MarketDataError("Timeout Yahoo Finance"), "données marché indisponibles"),
+    ],
+)
+def test_handler_eval_catalog_zero_pollution_on_market_errors(
+    symbol: str,
+    error: Exception,
+    expected_fragment: str,
+) -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={"NVDA": _make_catalog_entry("NVDA", price=120.0, score=82)}
+    )
+    market_data = _FakeMarketDataProvider(errors={symbol: error})
+    evaluator = _FakeContextualEvaluator()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+    )
+
+    reply = handler.handle_update(_make_update("123456", f"eval {symbol}"))
+    assert reply is not None
+    assert "⚠️ Symboles en erreur :" in reply
+    assert f"• {symbol} — {expected_fragment}" in reply
+    assert evaluator.calls == []
+    assert catalog.save_calls == []
+    assert symbol not in catalog.entries
+
+
+def test_handler_seval_bypasses_catalog_uses_portfolio_context_and_returns_ack() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        max_position_pct=25.0,
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0),
+            PortfolioPosition(symbol="AAPL", shares=0.0),
+        ],
+        cash=500.0,
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "NVDA": _make_catalog_entry("NVDA", price=100.0, score=99),
+            "AAPL": _make_catalog_entry("AAPL", price=150.0, score=99),
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "NVDA": _make_stock("NVDA", price=100.0),
+            "AAPL": _make_stock("AAPL", price=150.0),
+        }
+    )
+    evaluator = _FakeContextualEvaluator(
+        evaluations={
+            "NVDA": _make_evaluation("NVDA", 81),
+            "AAPL": _make_evaluation("AAPL", 62),
+        }
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+    )
+
+    # get_ack_message retourne toujours l'accusé pour seval sans lire le catalogue.
+    assert (
+        handler.get_ack_message(_make_update("123456", "seval"))
+        == "⏳ Évaluation en cours (2 titres)..."
+    )
+    assert (
+        handler.get_ack_message(_make_update("123456", "seval nvda"))
+        == "⏳ Évaluation en cours pour NVDA..."
+    )
+    assert catalog.get_calls == []
+
+    # seval (portefeuille complet) : direct avec portfolio_context, 0 lecture/écriture catalogue.
+    reply_all = handler.handle_update(_make_update("123456", "seval"))
+    assert reply_all is not None
+    assert "NVDA — ACHAT (81/100)" in reply_all
+    assert "AAPL — CONSERVER (62/100)" in reply_all
+    assert [sym for sym, _ in evaluator.calls] == ["NVDA", "AAPL"]
+    assert evaluator.calls[0][1] is not None
+    assert "Croissance tech long terme" in evaluator.calls[0][1]
+    assert "50.0%" in evaluator.calls[0][1]
+    assert evaluator.calls[1][1] is not None
+    assert "0.0% (action suivie, position non détenue)" in evaluator.calls[1][1]
+    assert catalog.get_calls == []
+    assert catalog.save_calls == []
+
+    # seval <SYMBOL> : direct sur un titre précis, 0 lecture/écriture catalogue.
+    reply_one = handler.handle_update(_make_update("123456", "seval nvda"))
+    assert reply_one is not None
+    assert "NVDA — ACHAT (81/100)" in reply_one
+    assert len(evaluator.calls) == 3
+    assert evaluator.calls[2][0] == "NVDA"
+    assert evaluator.calls[2][1] is not None
+    assert catalog.get_calls == []
+    assert catalog.save_calls == []
+
+    # Syntaxe invalide sur seval
+    bad_syntax = handler.handle_update(_make_update("123456", "seval NVDA AAPL"))
+    assert bad_syntax is not None
+    assert "seval [SYMBOL]" in bad_syntax
+
+
+@pytest.mark.parametrize(
+    ("symbol", "stock"),
+    [
+        ("NOPRICE", StockData(symbol="NOPRICE", name="NoPrice Corp", price=None, currency="USD")),
+        ("NEGPRICE", StockData(symbol="NEGPRICE", name="NegPrice Corp", price=-5.0, currency="USD")),
+    ],
+)
+def test_handler_eval_catalog_cache_miss_invalid_price_skips_gemini_and_catalog(
+    symbol: str,
+    stock: StockData,
+) -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={"NVDA": _make_catalog_entry("NVDA", price=120.0, score=82)}
+    )
+    market_data = _FakeMarketDataProvider(stocks={symbol: stock})
+    evaluator = _FakeContextualEvaluator()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+    )
+
+    reply = handler.handle_update(_make_update("123456", f"eval {symbol}"))
+    assert reply is not None
+    assert "⚠️ Symboles en erreur :" in reply
+    assert f"• {symbol} — données marché indisponibles" in reply
+    assert reply.count(f"• {symbol} —") == 1
+    assert evaluator.calls == []
+    assert catalog.save_calls == []
+    assert symbol not in catalog.entries
+
+
+def test_handler_eval_catalog_partial_market_data_error_preserves_valid_positions_without_duplicates() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        max_position_pct=50.0,
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=2.0),  # 2 * 100 = 200 (catalogue)
+            PortfolioPosition(symbol="AAPL", shares=1.0),  # 1 * 200 = 200 (cache miss valide)
+            PortfolioPosition(symbol="BADTICK", shares=3.0),  # StockNotFoundError
+            PortfolioPosition(symbol="DOWNYF", shares=2.0),  # MarketDataError
+            PortfolioPosition(symbol="NOPRICE", shares=1.0),  # price=None
+        ],
+        cash=100.0,  # total valorisé = 200 + 200 + 100 = 500
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={"NVDA": _make_catalog_entry("NVDA", price=100.0, score=85)}
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "AAPL": _make_stock("AAPL", price=200.0),
+            "NOPRICE": StockData(symbol="NOPRICE", name="NoPrice Corp", price=None, currency="USD"),
+        },
+        errors={
+            "BADTICK": StockNotFoundError("Ticker inconnu : BADTICK"),
+            "DOWNYF": MarketDataError("Timeout Yahoo Finance"),
+        },
+    )
+    evaluator = _FakeContextualEvaluator(
+        evaluations={"AAPL": _make_evaluation("AAPL", 78)}
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+    )
+
+    reply = handler.handle_update(_make_update("123456", "eval"))
+    assert reply is not None
+    assert "Valeur totale : 500.00" in reply
+    assert "NVDA — ACHAT (85/100)" in reply
+    assert "AAPL — ACHAT (78/100)" in reply
+    assert "⚠️ Symboles en erreur :" in reply
+    assert "• BADTICK — symbole introuvable" in reply
+    assert "• DOWNYF — données marché indisponibles" in reply
+    assert "• NOPRICE — données marché indisponibles" in reply
+    # Aucun doublon d'erreur entre la pré-résolution de valorisation et la boucle target_symbols.
+    assert reply.count("• BADTICK —") == 1
+    assert reply.count("• DOWNYF —") == 1
+    assert reply.count("• NOPRICE —") == 1
+
+    # Seul AAPL (cache miss valide) déclenche Gemini et une écriture catalogue.
+    assert evaluator.calls == [("AAPL", None)]
+    assert [entry.symbol for entry in catalog.save_calls] == ["AAPL"]
+    assert "BADTICK" not in catalog.entries
+    assert "DOWNYF" not in catalog.entries
+    assert "NOPRICE" not in catalog.entries
+
+
+def test_handler_eval_catalog_all_positions_fail_market_data_returns_clean_valuation_error() -> None:
+    # Cas 1 : plusieurs positions, toutes en échec sur market_data.
+    multi_profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="BADTICK", shares=2.0),
+            PortfolioPosition(symbol="NOPRICE", shares=1.0),
+        ],
+    )
+    multi_catalog = _InMemoryCatalogStore()
+    multi_evaluator = _FakeContextualEvaluator()
+    multi_handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[multi_profile])),
+        market_data=_FakeMarketDataProvider(
+            stocks={
+                "NOPRICE": StockData(
+                    symbol="NOPRICE", name="NoPrice Corp", price=None, currency="USD"
+                )
+            },
+            errors={"BADTICK": StockNotFoundError("Ticker introuvable : BADTICK")},
+        ),
+        evaluator=multi_evaluator,
+        catalog_store=multi_catalog,
+    )
+
+    multi_reply = multi_handler.handle_update(_make_update("123456", "eval"))
+    assert multi_reply is not None
+    assert "❌ Impossible de valoriser le portefeuille" in multi_reply
+    assert multi_evaluator.calls == []
+    assert multi_catalog.save_calls == []
+    assert multi_catalog.entries == {}
+
+    # Cas 2 : une seule position en échec StockNotFoundError -> message actionnable avec commande sell.
+    single_profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="BADTICK", shares=2.0)],
+    )
+    single_catalog = _InMemoryCatalogStore()
+    single_evaluator = _FakeContextualEvaluator()
+    single_handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[single_profile])),
+        market_data=_FakeMarketDataProvider(
+            errors={"BADTICK": StockNotFoundError("Ticker introuvable : BADTICK")}
+        ),
+        evaluator=single_evaluator,
+        catalog_store=single_catalog,
+    )
+
+    single_reply = single_handler.handle_update(_make_update("123456", "eval"))
+    assert single_reply is not None
+    assert "❌ Impossible de valoriser le portefeuille" in single_reply
+    assert "BADTICK" in single_reply
+    assert "sell BADTICK 2" in single_reply
+    assert single_evaluator.calls == []
+    assert single_catalog.save_calls == []
+    assert single_catalog.entries == {}
+
+
+def test_handler_eval_and_ack_treat_expired_catalog_entry_as_cache_miss_and_serve_fresh() -> None:
+    fixed_now = datetime(2026, 4, 20, 12, 0, tzinfo=UTC)
+    max_age = timedelta(days=7)
+    profile = _make_profile(
+        chat_id="123456",
+        max_position_pct=50.0,
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=2.0),  # expirée -> recalculée à 150.0 (300)
+            PortfolioPosition(symbol="AAPL", shares=1.0),  # fraîche -> servie à 200.0 (200)
+        ],
+        cash=100.0,
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            # Borne exacte (age == max_age) : expirée -> cache-miss.
+            "NVDA": _make_catalog_entry(
+                "NVDA",
+                price=90.0,
+                score=45,
+                updated_at=fixed_now - max_age,
+            ),
+            # Fraîche (age < max_age) : servie sans appel Gemini ni market_data.
+            "AAPL": _make_catalog_entry(
+                "AAPL",
+                price=200.0,
+                score=85,
+                updated_at=fixed_now - timedelta(hours=6),
+            ),
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={"NVDA": _make_stock("NVDA", price=150.0)}
+    )
+    evaluator = _FakeContextualEvaluator(
+        evaluations={"NVDA": _make_evaluation("NVDA", 88)}
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+        clock=lambda: fixed_now,
+        catalog_max_age=max_age,
+    )
+
+    # Entrée fraîche : aucun accusé ; entrée expirée : accusé d'attente.
+    assert handler.get_ack_message(_make_update("123456", "eval AAPL")) is None
+    assert (
+        handler.get_ack_message(_make_update("123456", "eval NVDA"))
+        == "⏳ Évaluation en cours pour NVDA..."
+    )
+    assert (
+        handler.get_ack_message(_make_update("123456", "eval"))
+        == "⏳ Évaluation en cours (2 titres)..."
+    )
+
+    # eval portefeuille : seul NVDA (expiré) est recalculé et réécrit dans le catalogue.
+    reply = handler.handle_update(_make_update("123456", "eval"))
+    assert reply is not None
+    assert "Valeur totale : 600.00" in reply  # 2*150 + 1*200 + 100
+    assert "NVDA — ACHAT (88/100)" in reply
+    assert "AAPL — ACHAT (85/100)" in reply
+    assert market_data.calls == ["NVDA"]
+    assert evaluator.calls == [("NVDA", None)]
+    assert len(catalog.save_calls) == 1
+    refreshed = catalog.save_calls[0]
+    assert refreshed.symbol == "NVDA"
+    assert refreshed.stock.price == 150.0
+    assert refreshed.evaluation.score == 88
+    assert refreshed.updated_at == fixed_now
+
+    # Après réécriture : NVDA est désormais frais -> pas d'accusé ni de nouvel appel Gemini.
+    assert handler.get_ack_message(_make_update("123456", "eval NVDA")) is None
+    assert handler.get_ack_message(_make_update("123456", "eval")) is None
+    reply_second = handler.handle_update(_make_update("123456", "eval NVDA"))
+    assert reply_second is not None
+    assert "NVDA — ACHAT (88/100)" in reply_second
+    assert market_data.calls == ["NVDA"]
+    assert evaluator.calls == [("NVDA", None)]
+    assert len(catalog.save_calls) == 1
+
+
+def test_handler_eval_single_symbol_recomputes_future_entry_and_valuation_ignores_expired_peer() -> None:
+    fixed_now = datetime(2026, 4, 20, 12, 0, tzinfo=UTC)
+    max_age = timedelta(hours=24)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="MSFT", shares=2.0),  # expirée -> valorisée via fallback
+            PortfolioPosition(symbol="AAPL", shares=1.0),  # date future -> recalculée
+        ],
+        cash=0.0,
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "MSFT": _make_catalog_entry(
+                "MSFT",
+                price=100.0,
+                score=70,
+                updated_at=fixed_now - timedelta(days=3),
+            ),
+            "AAPL": _make_catalog_entry(
+                "AAPL",
+                price=50.0,
+                score=40,
+                updated_at=fixed_now + timedelta(minutes=10),
+            ),
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "MSFT": _make_stock("MSFT", price=300.0),
+            "AAPL": _make_stock("AAPL", price=200.0),
+        }
+    )
+    evaluator = _FakeContextualEvaluator(
+        evaluations={"AAPL": _make_evaluation("AAPL", 81)}
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+        clock=lambda: fixed_now,
+        catalog_max_age=max_age,
+    )
+
+    assert (
+        handler.get_ack_message(_make_update("123456", "eval AAPL"))
+        == "⏳ Évaluation en cours pour AAPL..."
+    )
+    reply = handler.handle_update(_make_update("123456", "eval AAPL"))
+    assert reply is not None
+    # Valorisation : 2*300 (MSFT rafraîchi via fallback) + 1*200 (AAPL recalculé) = 800.00.
+    assert "Valeur totale : 800.00" in reply
+    assert "AAPL — ACHAT (81/100)" in reply
+    assert set(market_data.calls) == {"AAPL", "MSFT"}
+    assert evaluator.calls == [("AAPL", None)]
+    assert len(catalog.save_calls) == 1
+    assert catalog.save_calls[0].symbol == "AAPL"
+    assert catalog.save_calls[0].updated_at == fixed_now
