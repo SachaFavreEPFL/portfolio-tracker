@@ -27,6 +27,7 @@ from portfolio_tracker.contracts import (
 logger = logging.getLogger(__name__)
 
 ENV_PATH_ENV_VAR = "PORTFOLIO_TRACKER_ENV_PATH"
+GEMINI_MODEL_ENV_VAR = "GEMINI_MODEL"
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_TIMEOUT_SECONDS = 60
@@ -137,6 +138,17 @@ def resolve_gemini_api_key(
     return resolved
 
 
+def resolve_gemini_model(model: str | None = None) -> str:
+    """Résout le modèle Gemini depuis l'argument explicite, GEMINI_MODEL ou DEFAULT_GEMINI_MODEL."""
+    if model is not None:
+        cleaned = model.strip()
+        if not cleaned:
+            raise EvaluationError("Le nom du modèle Gemini ne peut pas être vide.")
+        return cleaned
+    env_value = os.environ.get(GEMINI_MODEL_ENV_VAR, "").strip()
+    return env_value or DEFAULT_GEMINI_MODEL
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -147,7 +159,12 @@ def _build_evaluation_prompt(
     analysis_date: str | None = None,
     portfolio_context: str | None = None,
 ) -> str:
-    stock_json = json.dumps(stock.model_dump(mode="json"), indent=2, ensure_ascii=False)
+    # Exclut le consensus sell-side pour préserver l'indépendance de l'analyse Gemini.
+    stock_json = json.dumps(
+        stock.model_dump(mode="json", exclude={"recommendation_key"}),
+        indent=2,
+        ensure_ascii=False,
+    )
     date_line = f"Date d'analyse : {analysis_date}\n" if analysis_date else ""
     cleaned_context = portfolio_context.strip() if portfolio_context is not None else ""
     context_block = (
@@ -167,13 +184,30 @@ def _build_evaluation_prompt(
         "pondère ton verdict et ton score si l'actualité récente remet en cause la dynamique historique.\n"
         f"{date_line}"
         "- verdict : exactement une valeur parmi ACHAT, CONSERVER ou VENDRE.\n"
-        "- score : entier compris entre 0 (très défavorable) et 100 (très favorable). "
-        "Utilise toute l'étendue de l'échelle pour différencier nettement les dossiers "
-        "(évite de concentrer les notes par prudence autour de 55-65).\n"
+        "- score : entier compris entre 0 (très défavorable) et 100 (très favorable), "
+        "calibré selon la grille suivante :\n"
+        "  * 85-100 (ACHAT forte conviction) : fondamentaux exceptionnels, valorisation nettement "
+        "décotée, catalyseurs clairs et risques maîtrisés.\n"
+        "  * 75-84 (ACHAT) : dossier solide à valorisation attractive et rapport rendement/risque "
+        "favorable.\n"
+        "  * 70-74 (ACHAT opportuniste) : profil positif mais marge de sécurité plus étroite ou "
+        "risques notables à surveiller.\n"
+        "  * 55-69 (CONSERVER sain / valorisation exigeante) : entreprise de qualité mais multiple "
+        "tendu ou potentiel limité à court terme.\n"
+        "  * 40-54 (CONSERVER sous surveillance) : risques majeurs non résolus (gouvernance, "
+        "contrôle interne, enquêtes réglementaires, dégradation du FCF ou de l'exécution) "
+        "justifiant la prudence malgré de bons fondamentaux historiques.\n"
+        "  * 0-39 (VENDRE) : thèse dégradée, valorisation excessive sans relais ou risque "
+        "structurel critique.\n"
+        "  Évite d'empiler les dossiers CONSERVER autour de 67-68 : distingue nettement un dossier "
+        "cher mais sain (55-69) d'un dossier fragilisé par un risque majeur (40-54).\n"
         "- Cohérence stricte entre score et verdict : 0-39 => VENDRE, 40-69 => CONSERVER, 70-100 => ACHAT.\n"
         f"- comment : avis concis et purement analytique en français ({MAX_COMMENT_LENGTH} caractères maximum) "
         "résumant la thèse (valorisation, catalyseurs, risques) pour un tableur, sans répéter "
-        "la note ni la décision (Achat/Conserver/Vendre) qui figurent déjà dans d'autres colonnes.\n"
+        "la note ni la décision (Achat/Conserver/Vendre) qui figurent déjà dans d'autres colonnes. "
+        "Pour citer le multiple de valorisation, utilise systématiquement la notation « PER fwd » "
+        "pour le P/E prospectif (et « PER trailing » uniquement si pertinent), sans variantes "
+        "(évite « P/E », « PE estimé », etc.).\n"
         "- summary : synthèse concise et factuelle intégrant fondamentaux et actualité récente.\n"
         "- strengths : liste des principaux points forts observables.\n"
         "- risks : liste des principaux risques ou points de vigilance.\n\n"
@@ -279,7 +313,7 @@ class GeminiStockEvaluator(StockEvaluator):
         self,
         *,
         api_key: str | None = None,
-        model: str = DEFAULT_GEMINI_MODEL,
+        model: str | None = None,
         http_client: HttpJsonClient = http_post_json,
         env_path: Path | None = None,
         api_base_url: str = DEFAULT_GEMINI_API_BASE_URL,
@@ -288,9 +322,7 @@ class GeminiStockEvaluator(StockEvaluator):
         max_validation_retries: int = DEFAULT_MAX_VALIDATION_RETRIES,
     ) -> None:
         self._api_key = resolve_gemini_api_key(api_key=api_key, env_path=env_path)
-        cleaned_model = model.strip()
-        if not cleaned_model:
-            raise EvaluationError("Le nom du modèle Gemini ne peut pas être vide.")
+        cleaned_model = resolve_gemini_model(model)
         cleaned_base_url = api_base_url.strip().rstrip("/")
         if not cleaned_base_url:
             raise EvaluationError("L'URL de base de l'API Gemini ne peut pas être vide.")

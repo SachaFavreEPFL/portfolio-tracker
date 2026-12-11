@@ -7,6 +7,7 @@ import math
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -23,6 +24,60 @@ SENSITIVE_HEADER_NAMES = frozenset(
 )
 
 _default_logger = logging.getLogger(__name__)
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Bloque toute redirection HTTP afin d'éviter la fuite d'en-têtes ou de jetons."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirection HTTP refusée ({code})",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _validate_request_url(
+    url: str,
+    *,
+    allow_http: bool = False,
+    error_cls: type[Exception] = RuntimeError,
+) -> str:
+    """Vérifie que l'URL utilise HTTPS (ou HTTP si explicitement autorisé) avec un hôte valide."""
+    if not isinstance(url, str) or not url.strip():
+        raise error_cls("URL HTTP invalide : valeur vide.")
+    cleaned = url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    allowed_schemes = {"https", "http"} if allow_http else {"https"}
+    if scheme not in allowed_schemes:
+        raise error_cls(
+            f"Schéma d'URL non autorisé : {scheme or '<absent>'} (HTTPS requis)."
+        )
+    if not parsed.hostname:
+        raise error_cls("URL HTTP invalide : nom d'hôte manquant.")
+    return cleaned
+
+
+def _open_request(req: urllib.request.Request, *, timeout: int) -> Any:
+    """Ouvre la requête sans suivre de redirection, tout en respectant un monkeypatch de urlopen."""
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
 
 def _extract_sensitive_values(headers: dict[str, str]) -> tuple[str, ...]:
@@ -48,7 +103,7 @@ def _exception_contains_secret(exc: BaseException, secrets: tuple[str, ...]) -> 
     if not secrets:
         return False
     candidates = [str(exc)]
-    for attr in ("reason", "msg"):
+    for attr in ("reason", "msg", "url", "filename"):
         value = getattr(exc, attr, None)
         if value is not None:
             candidates.append(str(value))
@@ -142,10 +197,16 @@ def request_json(
     max_retries: int = DEFAULT_MAX_RETRIES,
     backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     max_response_bytes: int = MAX_RESPONSE_BYTES,
+    allow_http: bool = False,
     sleep: Callable[[float], None] = time.sleep,
     logger_instance: logging.Logger | None = None,
 ) -> dict[str, Any]:
     """Envoie une requête HTTP GET ou POST JSON avec retry sur erreurs transitoires."""
+    validated_url = _validate_request_url(
+        url,
+        allow_http=allow_http,
+        error_cls=error_cls,
+    )
     if isinstance(timeout, bool) or timeout <= 0:
         raise error_cls("timeout doit être un entier strictement positif.")
     if isinstance(max_retries, bool) or max_retries < 0:
@@ -174,13 +235,13 @@ def request_json(
     raw_response = ""
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(
-            url,
+            validated_url,
             data=data,
             headers=headers,
             method="POST" if data is not None else "GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_request(req, timeout=timeout) as resp:
                 raw_bytes, truncated = _read_stream_bounded(resp, max_response_bytes)
                 if truncated:
                     raise error_cls(

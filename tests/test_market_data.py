@@ -1080,3 +1080,77 @@ def test_extract_http_status_code_maps_yfinance_rate_limit_and_ignores_curl_code
     assert _extract_http_status_code(YFRateLimitError()) == 429
     assert _extract_http_status_code(CurlError("operation timed out", code=28)) is None
     assert _extract_http_status_code(CurlError("ok", code=0)) is None
+
+
+@pytest.mark.parametrize("bad_value", [0, -1, -50, True, False])
+def test_provider_rejects_invalid_max_cache_entries(tmp_path: Path, bad_value: int) -> None:
+    with pytest.raises(MarketDataError, match="max_cache_entries"):
+        YFinanceMarketDataProvider(
+            cache_path=tmp_path / "cache.json",
+            max_cache_entries=bad_value,
+        )
+
+
+def test_cache_save_prunes_expired_and_invalid_entries(tmp_path: Path) -> None:
+    cache_file = tmp_path / "prune_expired.json"
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+    initial_cache = {
+        "EXPIRED": {
+            "fetched_at": (now - timedelta(hours=25)).isoformat(),
+            "data": {"symbol": "EXPIRED", "name": "Expired Corp", "price": 10.0},
+        },
+        "INVALID_TS": {
+            "fetched_at": "not-a-date",
+            "data": {"symbol": "INVALID_TS", "name": "Bad Date", "price": 10.0},
+        },
+        "MALFORMED": "not-a-dict",
+        "FRESH": {
+            "fetched_at": (now - timedelta(hours=2)).isoformat(),
+            "data": {"symbol": "FRESH", "name": "Fresh Corp", "price": 99.0},
+        },
+    }
+    cache_file.write_text(json.dumps(initial_cache), encoding="utf-8")
+
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=lambda sym: _make_mock_ticker({"shortName": f"{sym} Corp", "currentPrice": 150.0}),
+        cache_ttl=timedelta(hours=24),
+        clock=lambda: now,
+    )
+
+    stock = provider.get("NVDA")
+    assert stock.symbol == "NVDA"
+
+    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert set(saved) == {"FRESH", "NVDA"}
+
+
+def test_cache_save_enforces_max_cache_entries_by_evicting_oldest(tmp_path: Path) -> None:
+    cache_file = tmp_path / "bounded_cache.json"
+    current_time = [datetime(2026, 12, 11, 10, 0, tzinfo=UTC)]
+
+    def tick_clock() -> datetime:
+        value = current_time[0]
+        current_time[0] = value + timedelta(minutes=1)
+        return value
+
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=lambda sym: _make_mock_ticker({"shortName": f"{sym} Corp", "currentPrice": 50.0}),
+        cache_ttl=timedelta(hours=24),
+        clock=tick_clock,
+        max_cache_entries=3,
+    )
+
+    for sym in ("S1", "S2", "S3", "S4", "S5"):
+        provider.get(sym)
+
+    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert set(saved) == {"S3", "S4", "S5"}
+
+    # Rafraîchir S3 le rend plus récent que S4 et S5 : l'ajout de S6 doit évincer S4.
+    provider.get("S3", force_refresh=True)
+    provider.get("S6")
+
+    saved_after_refresh = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert set(saved_after_refresh) == {"S3", "S5", "S6"}

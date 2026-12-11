@@ -25,6 +25,7 @@ DEFAULT_RETRY_BACKOFF_SECONDS = 1.0
 # Légèrement supérieur au timeout interne de yfinance (30s) pour laisser les sockets se fermer proprement.
 DEFAULT_TIMEOUT_SECONDS = 35.0
 DEFAULT_MAX_STALLED_WORKERS = 6
+DEFAULT_MAX_CACHE_ENTRIES = 200
 MAX_TIMEOUT_RETRIES_PER_SYMBOL = 1
 
 
@@ -70,6 +71,7 @@ class YFinanceMarketDataProvider:
         backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         max_stalled_workers: int = DEFAULT_MAX_STALLED_WORKERS,
+        max_cache_entries: int = DEFAULT_MAX_CACHE_ENTRIES,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not isinstance(cache_ttl, timedelta) or cache_ttl < timedelta(0):
@@ -88,6 +90,8 @@ class YFinanceMarketDataProvider:
             raise MarketDataError("timeout doit être un nombre fini strictement positif.")
         if isinstance(max_stalled_workers, bool) or max_stalled_workers < 1:
             raise MarketDataError("max_stalled_workers doit être un entier supérieur ou égal à 1.")
+        if isinstance(max_cache_entries, bool) or max_cache_entries < 1:
+            raise MarketDataError("max_cache_entries doit être un entier supérieur ou égal à 1.")
         self._cache_path = cache_path if cache_path is not None else _resolve_default_cache_path()
         self._ticker_factory = ticker_factory
         self._cache_ttl = cache_ttl
@@ -96,6 +100,7 @@ class YFinanceMarketDataProvider:
         self._backoff_seconds = backoff_seconds
         self._timeout = float(timeout)
         self._max_stalled_workers = max_stalled_workers
+        self._max_cache_entries = max_cache_entries
         self._stalled_threads: list[threading.Thread] = []
         self._stalled_lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -126,14 +131,16 @@ class YFinanceMarketDataProvider:
         with self._cache_lock:
             latest_cache, can_save = self._read_cache()
             if can_save:
+                # Replace la clé en fin de dictionnaire pour que le titre le plus récent prime à horodatage égal.
+                latest_cache.pop(normalized, None)
                 latest_cache[normalized] = {
                     "fetched_at": now.isoformat(),
                     "data": stock.model_dump(mode="json"),
                 }
-                self._save_cache(latest_cache)
+                self._save_cache(latest_cache, now=now)
         return stock
 
-    def _read_fresh_entry(self, entry: Any, now: datetime) -> StockData | None:
+    def _parse_entry_fetched_at(self, entry: Any) -> datetime | None:
         if not isinstance(entry, dict):
             return None
         fetched_at_raw = entry.get("fetched_at")
@@ -146,14 +153,41 @@ class YFinanceMarketDataProvider:
             return None
         if fetched_at.tzinfo is None:
             fetched_at = fetched_at.replace(tzinfo=UTC)
+        return fetched_at
+
+    def _read_fresh_entry(self, entry: Any, now: datetime) -> StockData | None:
+        fetched_at = self._parse_entry_fetched_at(entry)
+        if fetched_at is None:
+            return None
         age = now - fetched_at
         # Rejette les dates futures (dérive d'horloge) autant que les entrées expirées.
         if age < timedelta(0) or age >= self._cache_ttl:
             return None
         try:
-            return StockData.model_validate(data)
+            return StockData.model_validate(entry["data"])
         except ValidationError:
             return None
+
+    def _prune_cache(self, cache: dict[str, Any], now: datetime) -> dict[str, Any]:
+        """Purge les entrées expirées/invalides et évince les plus anciennes au-delà du plafond."""
+        fresh_entries: list[tuple[datetime, int, str, Any]] = []
+        for idx, (symbol, entry) in enumerate(cache.items()):
+            fetched_at = self._parse_entry_fetched_at(entry)
+            if fetched_at is None:
+                continue
+            # Ne purge pas les entrées plus récentes que `now` : un thread concurrent ayant démarré
+            # légèrement plus tard peut avoir enregistré son entrée avant l'acquisition du verrou.
+            if now - fetched_at >= self._cache_ttl:
+                continue
+            fresh_entries.append((fetched_at, idx, symbol, entry))
+
+        if len(fresh_entries) > self._max_cache_entries:
+            # Conserve les entrées les plus récentes (puis ordre d'insertion en cas d'horodatage identique).
+            fresh_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            fresh_entries = fresh_entries[: self._max_cache_entries]
+            fresh_entries.sort(key=lambda item: item[1])
+
+        return {symbol: entry for _, _, symbol, entry in fresh_entries}
 
     def _active_stalled_count(self) -> int:
         with self._stalled_lock:
@@ -305,9 +339,13 @@ class YFinanceMarketDataProvider:
         cache, _ = self._read_cache()
         return cache
 
-    def _save_cache(self, cache: dict[str, Any]) -> None:
+    def _save_cache(self, cache: dict[str, Any], *, now: datetime | None = None) -> None:
+        effective_now = now if now is not None else self._clock()
+        if effective_now.tzinfo is None:
+            effective_now = effective_now.replace(tzinfo=UTC)
+        bounded_cache = self._prune_cache(cache, effective_now)
         try:
-            payload = json.dumps(cache, indent=2, ensure_ascii=False, allow_nan=False)
+            payload = json.dumps(bounded_cache, indent=2, ensure_ascii=False, allow_nan=False)
         except ValueError as exc:
             logger.warning("Impossible d'enregistrer le cache %s : %s", self._cache_path, exc)
             return

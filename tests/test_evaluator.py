@@ -25,11 +25,13 @@ from portfolio_tracker.evaluator import (
     DEFAULT_GEMINI_API_BASE_URL,
     DEFAULT_GEMINI_MODEL,
     ENV_PATH_ENV_VAR,
+    GEMINI_MODEL_ENV_VAR,
     EvaluationError,
     GeminiStockEvaluator,
     _build_evaluation_prompt,
     http_post_json,
     resolve_gemini_api_key,
+    resolve_gemini_model,
 )
 
 
@@ -1485,3 +1487,201 @@ def test_evaluate_without_portfolio_context_preserves_historical_prompt() -> Non
     assert captured_prompts[0] == _build_evaluation_prompt(
         stock, analysis_date=evaluator._clock().date().isoformat()
     )
+
+
+def test_evaluate_excludes_recommendation_key_from_prompt() -> None:
+    captured_prompts: list[str] = []
+    stock = _sample_stock().model_copy(update={"recommendation_key": "strong_buy"})
+    response = _gemini_response_from_text(json.dumps(_valid_evaluation_payload()))
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return response
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    evaluator.evaluate(stock)
+
+    assert len(captured_prompts) == 1
+    sent_prompt = captured_prompts[0]
+    assert "recommendation_key" not in sent_prompt
+    assert "strong_buy" not in sent_prompt
+    assert "NVDA" in sent_prompt
+    assert "35.1" in sent_prompt
+
+
+def test_evaluation_prompt_includes_calibrated_score_rubric_and_per_convention() -> None:
+    prompt = _build_evaluation_prompt(_sample_stock(), analysis_date="2026-12-10")
+
+    for tier in ("85-100", "75-84", "70-74", "55-69", "40-54", "0-39"):
+        assert tier in prompt
+
+    assert "67-68" in prompt
+    assert "empiler" in prompt
+    assert "PER fwd" in prompt
+    assert "PER trailing" in prompt
+
+
+def test_gemini_model_resolution_from_env_default_and_explicit_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_urls: list[str] = []
+    stock = _sample_stock()
+    response = _gemini_response_from_text(json.dumps(_valid_evaluation_payload()))
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured_urls.append(url)
+        return response
+
+    # 1. Absente -> repli sur DEFAULT_GEMINI_MODEL.
+    monkeypatch.delenv(GEMINI_MODEL_ENV_VAR, raising=False)
+    assert resolve_gemini_model() == DEFAULT_GEMINI_MODEL
+    eval_default = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    res_default = eval_default.evaluate(stock)
+    assert res_default.model == DEFAULT_GEMINI_MODEL
+    assert captured_urls[-1].endswith(f"/models/{DEFAULT_GEMINI_MODEL}:generateContent")
+
+    # 2. Vide / espaces -> repli sur DEFAULT_GEMINI_MODEL.
+    monkeypatch.setenv(GEMINI_MODEL_ENV_VAR, "   ")
+    assert resolve_gemini_model() == DEFAULT_GEMINI_MODEL
+    eval_blank = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    res_blank = eval_blank.evaluate(stock)
+    assert res_blank.model == DEFAULT_GEMINI_MODEL
+    assert captured_urls[-1].endswith(f"/models/{DEFAULT_GEMINI_MODEL}:generateContent")
+
+    # 3. Définie dans GEMINI_MODEL -> utilisée (après strip).
+    monkeypatch.setenv(GEMINI_MODEL_ENV_VAR, "  gemini-2.5-pro  ")
+    assert resolve_gemini_model() == "gemini-2.5-pro"
+    eval_env = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    res_env = eval_env.evaluate(stock)
+    assert res_env.model == "gemini-2.5-pro"
+    assert captured_urls[-1].endswith("/models/gemini-2.5-pro:generateContent")
+
+    # 4. Argument explicite -> prioritaire sur GEMINI_MODEL.
+    assert resolve_gemini_model("  gemini-2.5-flash ") == "gemini-2.5-flash"
+    eval_explicit = GeminiStockEvaluator(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        http_client=fake_http_client,
+    )
+    res_explicit = eval_explicit.evaluate(stock)
+    assert res_explicit.model == "gemini-2.5-flash"
+    assert captured_urls[-1].endswith("/models/gemini-2.5-flash:generateContent")
+
+    # 5. Argument explicite vide -> erreur même si GEMINI_MODEL est défini.
+    with pytest.raises(EvaluationError, match="modèle Gemini"):
+        GeminiStockEvaluator(api_key="test-key", model="   ", http_client=fake_http_client)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "",
+        "   ",
+        "http://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent",
+        "file:///etc/passwd",
+        "ftp://example.com/resource",
+        "https:///missing-host",
+    ],
+)
+def test_request_json_rejects_non_https_or_invalid_url(
+    bad_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker._http import request_json
+
+    called = False
+
+    def fail_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("Aucun appel réseau ne doit être effectué pour une URL invalide.")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_urlopen)
+
+    with pytest.raises(EvaluationError, match="(HTTPS requis|URL HTTP invalide)"):
+        request_json(bad_url, payload={"hello": "world"}, error_cls=EvaluationError)
+
+    assert called is False
+
+
+def test_request_json_allows_http_only_when_explicitly_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker._http import request_json
+
+    def fake_urlopen(request: urllib.request.Request, timeout: int) -> _FakeHTTPResponse:
+        assert request.full_url == "http://127.0.0.1:8080/test"
+        return _FakeHTTPResponse(b'{"ok": true}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    result = request_json(
+        "http://127.0.0.1:8080/test",
+        payload={"ping": 1},
+        allow_http=True,
+        error_cls=EvaluationError,
+    )
+    assert result == {"ok": True}
+
+    with pytest.raises(EvaluationError, match="HTTPS requis"):
+        request_json("file:///etc/passwd", allow_http=True, error_cls=EvaluationError)
+
+
+@pytest.mark.parametrize("redirect_code", [301, 302, 307, 308])
+def test_request_json_blocks_http_redirects_without_leaking_headers(
+    redirect_code: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from email.message import Message
+
+    from portfolio_tracker import _http
+
+    calls: list[tuple[str, dict[str, str]]] = []
+    secret_key = "SUPER-SECRET-GEMINI-KEY"
+
+    class _FakeRedirectHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            calls.append((req.full_url, dict(req.header_items())))
+            headers = Message()
+            headers["Location"] = "https://attacker.example.com/steal"
+            resp: Any = urllib.response.addinfourl(
+                io.BytesIO(b"moved"),
+                headers,
+                req.full_url,
+                code=redirect_code,
+            )
+            resp.msg = "Redirect"
+            return resp
+
+    test_opener = urllib.request.build_opener(
+        _FakeRedirectHTTPSHandler(),
+        _http._NoRedirectHandler(),
+    )
+    monkeypatch.setattr(_http, "_NO_REDIRECT_OPENER", test_opener)
+
+    with pytest.raises(EvaluationError) as exc_info:
+        _http.request_json(
+            "https://generativelanguage.googleapis.com/v1beta/models/test:generateContent",
+            payload={"contents": []},
+            extra_headers={"x-goog-api-key": secret_key},
+            error_cls=EvaluationError,
+            max_retries=2,
+        )
+
+    # Aucune seconde requête vers attacker.example.com et aucun retry sur 3xx.
+    assert len(calls) == 1
+    assert calls[0][0].startswith("https://generativelanguage.googleapis.com/")
+    assert f"Erreur HTTP {redirect_code}" in str(exc_info.value)
+    assert secret_key not in str(exc_info.value)
+    assert "attacker.example.com" not in str(exc_info.value)
