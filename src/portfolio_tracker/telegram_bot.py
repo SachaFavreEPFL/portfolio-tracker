@@ -319,6 +319,52 @@ VERDICT_EMOJIS: dict[str, str] = {
 }
 
 
+def compute_target_weight_pct(held_count: int, max_pct: float) -> float:
+    """Calcule le poids cible d'équipondération plafonné à max_pct."""
+    if max_pct <= 0:
+        return 0.0
+    if held_count <= 0:
+        return max_pct
+    return min(100.0 / held_count, max_pct)
+
+
+def select_buy_priorities(
+    evaluations: Sequence[StockEvaluation],
+    valuation: PortfolioValuation,
+    *,
+    max_pct: float,
+    limit: int = 5,
+) -> tuple[list[tuple[StockEvaluation, float]], float, bool]:
+    """Sélectionne les priorités d'achat par conviction sous le poids cible, avec repli sous max_pct."""
+    held_count = sum(1 for line in valuation.lines if line.shares > 0)
+    target_pct = compute_target_weight_pct(held_count, max_pct)
+    lines_by_symbol = {line.symbol: line for line in valuation.lines}
+
+    primary_eligible: list[tuple[StockEvaluation, float]] = []
+    fallback_eligible: list[tuple[StockEvaluation, float]] = []
+    for evaluation in evaluations:
+        if evaluation.verdict != "ACHAT":
+            continue
+        valuation_line = lines_by_symbol.get(evaluation.symbol)
+        weight_pct = valuation_line.weight_pct if valuation_line is not None else 0.0
+        exceeds_max_weight = (
+            valuation_line.exceeds_max_weight if valuation_line is not None else False
+        )
+        if exceeds_max_weight:
+            continue
+        if weight_pct < target_pct:
+            primary_eligible.append((evaluation, weight_pct))
+        if weight_pct < max_pct:
+            fallback_eligible.append((evaluation, weight_pct))
+
+    if primary_eligible:
+        primary_eligible.sort(key=lambda item: (-item[0].score, item[1], item[0].symbol))
+        return primary_eligible[:limit], target_pct, False
+
+    fallback_eligible.sort(key=lambda item: (-item[0].score, item[1], item[0].symbol))
+    return fallback_eligible[:limit], target_pct, bool(fallback_eligible)
+
+
 def format_portfolio_report(
     profile: PortfolioProfile | None,
     valuation: PortfolioValuation,
@@ -367,31 +413,31 @@ def format_portfolio_report(
 
     if fatal_error is None and len(evaluations) > 1:
         max_pct = profile.max_position_pct if profile is not None else 25.0
-        lines_by_symbol = {line.symbol: line for line in valuation.lines}
-        eligible: list[tuple[float, StockEvaluation, float]] = []
-        for evaluation in evaluations:
-            valuation_line = lines_by_symbol.get(evaluation.symbol)
-            weight_pct = valuation_line.weight_pct if valuation_line is not None else 0.0
-            exceeds_max_weight = (
-                valuation_line.exceeds_max_weight if valuation_line is not None else False
-            )
-            if evaluation.verdict == "ACHAT" and not exceeds_max_weight and weight_pct < max_pct:
-                margin = max(0.0, 1.0 - (weight_pct / max_pct))
-                priority = evaluation.score * margin
-                eligible.append((priority, evaluation, weight_pct))
+        top_priorities, target_pct, used_fallback = select_buy_priorities(
+            evaluations,
+            valuation,
+            max_pct=max_pct,
+        )
 
-        eligible.sort(key=lambda item: (-item[0], -item[1].score, item[2], item[1].symbol))
-        top_priorities = eligible[:5]
-
-        priority_lines = ["🏆 Top 5 priorités (note × répartition) :"]
-        if top_priorities:
-            for rank, (_, evaluation, weight_pct) in enumerate(top_priorities, start=1):
+        if top_priorities and not used_fallback:
+            priority_lines = [f"🏆 Top 5 priorités (rééquilibrage < {target_pct:.1f}%) :"]
+            for rank, (evaluation, weight_pct) in enumerate(top_priorities, start=1):
+                priority_lines.append(
+                    f"{rank}. {evaluation.symbol} — {evaluation.score}/100 | "
+                    f"poids {weight_pct:.1f}% / cible {target_pct:.1f}%"
+                )
+        elif top_priorities and used_fallback:
+            priority_lines = [f"🏆 Top 5 priorités (sous limite {max_pct:.1f}%) :"]
+            for rank, (evaluation, weight_pct) in enumerate(top_priorities, start=1):
                 priority_lines.append(
                     f"{rank}. {evaluation.symbol} — {evaluation.score}/100 | "
                     f"poids {weight_pct:.1f}% / {max_pct:.1f}%"
                 )
         else:
-            priority_lines.append("Aucune priorité d'achat sous la limite d'exposition.")
+            priority_lines = [
+                "🏆 Top 5 priorités :",
+                "Aucune priorité d'achat sous la limite d'exposition.",
+            ]
         sections.append("\n".join(priority_lines))
 
     if errors:

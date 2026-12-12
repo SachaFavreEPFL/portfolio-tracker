@@ -1,4 +1,4 @@
-# Étape 10 — Alertes passives d'évolution (`alerts`)
+# Étape 11 — Alertes passives d'évolution (`alerts`)
 
 ## 1. Objectif
 Surveiller passivement l'évolution des actions lors du rafraîchissement périodique du catalogue global (`POST /jobs/refresh-catalog`, étape 7) — **sans aucun appel Gemini ni `yfinance` supplémentaire** — et envoyer automatiquement sur Telegram des alertes ciblées et non intrusives aux **possesseurs** (`shares > 0`) et aux ***watchers*** (`shares == 0`).

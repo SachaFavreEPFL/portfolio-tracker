@@ -1526,6 +1526,26 @@ def test_evaluation_prompt_includes_calibrated_score_rubric_and_per_convention()
     assert "PER trailing" in prompt
 
 
+def test_evaluation_prompt_includes_calibration_arbitration_rules() -> None:
+    prompt = _build_evaluation_prompt(_sample_stock(), analysis_date="2026-12-10")
+
+    # 1. CapEx d'infrastructure volontaires vs détérioration structurelle + barème homogène entre pairs.
+    assert "CapEx d'infrastructure" in prompt
+    assert "détérioration structurelle" in prompt
+    assert "barème homogène entre pairs" in prompt
+    assert "Réserve 40-54 aux risques critiques non maîtrisés" in prompt
+
+    # 2. Encadrement et signalement des PER fwd atypiques dans risks.
+    assert "PER fwd atypiques" in prompt
+    assert "< 10x" in prompt
+    assert "anomalie de consensus dans risks" in prompt
+
+    # 3. Cohérence ACHAT opportuniste (70-74) et bascule vers CONSERVER (55-69).
+    assert "ACHAT opportuniste (70-74)" in prompt
+    assert "asymétrie rendement/risque positive" in prompt
+    assert "CONSERVER (55-69)" in prompt
+
+
 def test_gemini_model_resolution_from_env_default_and_explicit_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1,4 +1,4 @@
-# Étape 8 — Gestion de la watchlist via Telegram (`watch`, `remove` et évolution de `sell`)
+# Étape 9 — Gestion de la watchlist via Telegram (`watch`, `remove` et évolution de `sell`)
 
 ## 1. Objectif
 Permettre de gérer intégralement la watchlist depuis Telegram sans éditer `preferences.json` manuellement, tout en conservant le modèle unifié dans `PortfolioSnapshot.positions` :

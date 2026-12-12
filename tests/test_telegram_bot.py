@@ -38,11 +38,13 @@ from portfolio_tracker.telegram_bot import (
     TelegramClient,
     TelegramCommandHandler,
     TelegramError,
+    compute_target_weight_pct,
     extract_chat_id,
     format_portfolio_display,
     format_portfolio_report,
     format_portfolio_snapshot,
     resolve_telegram_bot_token,
+    select_buy_priorities,
     split_telegram_message,
 )
 from scripts import run_bot
@@ -319,12 +321,12 @@ def test_format_portfolio_report_with_and_without_profile() -> None:
     assert "NVDA — ACHAT (82/100)" in report
     assert "Croissance solide" in report
     # Avec une seule évaluation, la section Top 5 priorités n'est pas affichée.
-    assert "🏆 Top 5 priorités (note × répartition) :" not in report
+    assert "🏆 Top 5 priorités" not in report
 
     report_no_profile = format_portfolio_report(None, valuation, [])
     assert "sacha" in report_no_profile
     assert "Aucune évaluation disponible." in report_no_profile
-    assert "🏆 Top 5 priorités (note × répartition) :" not in report_no_profile
+    assert "🏆 Top 5 priorités" not in report_no_profile
 
 
 def test_format_portfolio_report_sorts_evaluations_by_score_then_symbol() -> None:
@@ -508,19 +510,20 @@ def test_format_portfolio_report_top_5_priorities_ranking_exclusions_and_limit()
         _make_evaluation("SELL", 25),
     ]
 
+    # 6 positions détenues (shares > 0) -> cible = min(100 / 6, 25.0) = 16.7%
     report = format_portfolio_report(profile, valuation, evaluations)
-    assert "🏆 Top 5 priorités (note × répartition) :" in report
-    top_section = report.split("🏆 Top 5 priorités (note × répartition) :\n", 1)[1]
+    assert "🏆 Top 5 priorités (rééquilibrage < 16.7%) :" in report
+    top_section = report.split("🏆 Top 5 priorités (rééquilibrage < 16.7%) :\n", 1)[1]
     top_lines = top_section.splitlines()
 
     assert top_lines == [
-        "1. LIGHT — 75/100 | poids 0.0% / 25.0%",
-        "2. SMALL1 — 72/100 | poids 0.0% / 25.0%",
-        "3. SMALL2 — 70/100 | poids 0.0% / 25.0%",
-        "4. MID — 80/100 | poids 5.0% / 25.0%",
-        "5. SIXTH — 70/100 | poids 10.0% / 25.0%",
+        "1. HEAVY — 90/100 | poids 15.0% / cible 16.7%",
+        "2. MID — 80/100 | poids 5.0% / cible 16.7%",
+        "3. LIGHT — 75/100 | poids 0.0% / cible 16.7%",
+        "4. SMALL1 — 72/100 | poids 0.0% / cible 16.7%",
+        "5. SMALL2 — 70/100 | poids 0.0% / cible 16.7%",
     ]
-    assert "HEAVY" not in top_section
+    assert "SIXTH" not in top_section
     assert "OVER" not in top_section
     assert "ATMAX" not in top_section
     assert "HOLD" not in top_section
@@ -558,9 +561,210 @@ def test_format_portfolio_report_top_5_priorities_empty_eligible_case() -> None:
         _make_evaluation("MSFT", 60),  # CONSERVER
     ]
 
+    priorities, target_pct, used_fallback = select_buy_priorities(
+        evaluations,
+        valuation,
+        max_pct=25.0,
+    )
+    assert priorities == []
+    assert target_pct == pytest.approx(25.0)
+    assert used_fallback is False
+
     report = format_portfolio_report(profile, valuation, evaluations)
-    assert "🏆 Top 5 priorités (note × répartition) :" in report
-    assert "Aucune priorité d'achat sous la limite d'exposition." in report
+    assert "🏆 Top 5 priorités :\nAucune priorité d'achat sous la limite d'exposition." in report
+
+
+@pytest.mark.parametrize(
+    ("held_count", "max_pct", "expected"),
+    [
+        (20, 25.0, 5.0),
+        (10, 25.0, 10.0),
+        (10, 8.0, 8.0),
+        (2, 25.0, 25.0),
+        (4, 25.0, 25.0),
+        (0, 25.0, 25.0),
+        (-3, 25.0, 25.0),
+        (20, 0.0, 0.0),
+        (0, 0.0, 0.0),
+        (10, -5.0, 0.0),
+    ],
+)
+def test_compute_target_weight_pct(held_count: int, max_pct: float, expected: float) -> None:
+    assert compute_target_weight_pct(held_count, max_pct) == pytest.approx(expected)
+
+
+def test_select_buy_priorities_and_report_nominal_rebalancing_20_positions() -> None:
+    profile = _make_profile(max_position_pct=25.0)
+    named_lines = [
+        AllocationLine(
+            symbol="ASML",
+            shares=1.0,
+            price=61.0,
+            market_value=61.0,
+            weight_pct=6.1,
+            exceeds_max_weight=False,
+        ),
+        AllocationLine(
+            symbol="AVGO",
+            shares=1.0,
+            price=41.0,
+            market_value=41.0,
+            weight_pct=4.1,
+            exceeds_max_weight=False,
+        ),
+        AllocationLine(
+            symbol="SAP.DE",
+            shares=1.0,
+            price=32.0,
+            market_value=32.0,
+            weight_pct=3.2,
+            exceeds_max_weight=False,
+        ),
+        AllocationLine(
+            symbol="SAN.PA",
+            shares=1.0,
+            price=35.0,
+            market_value=35.0,
+            weight_pct=3.5,
+            exceeds_max_weight=False,
+        ),
+    ]
+    filler_lines = [
+        AllocationLine(
+            symbol=f"HOLD{i:02d}",
+            shares=1.0,
+            price=51.9375,
+            market_value=51.9375,
+            weight_pct=5.2,
+            exceeds_max_weight=False,
+        )
+        for i in range(1, 17)
+    ]
+    valuation = PortfolioValuation(
+        profile_id=profile.id,
+        total_equity_value=1000.0,
+        cash=0.0,
+        total_value=1000.0,
+        lines=[*named_lines, *filler_lines],
+    )
+    evaluations = [
+        _make_evaluation("ASML", 81),
+        _make_evaluation("AVGO", 76),
+        _make_evaluation("SAP.DE", 73),
+        _make_evaluation("SAN.PA", 72),
+    ]
+
+    priorities, target_pct, used_fallback = select_buy_priorities(
+        evaluations,
+        valuation,
+        max_pct=25.0,
+    )
+    assert target_pct == pytest.approx(5.0)
+    assert used_fallback is False
+    assert [(item.symbol, item.score, weight) for item, weight in priorities] == [
+        ("AVGO", 76, 4.1),
+        ("SAP.DE", 73, 3.2),
+        ("SAN.PA", 72, 3.5),
+    ]
+
+    report = format_portfolio_report(profile, valuation, evaluations)
+    header = "🏆 Top 5 priorités (rééquilibrage < 5.0%) :"
+    assert header in report
+    top_section = report.split(f"{header}\n", 1)[1]
+    assert top_section.splitlines() == [
+        "1. AVGO — 76/100 | poids 4.1% / cible 5.0%",
+        "2. SAP.DE — 73/100 | poids 3.2% / cible 5.0%",
+        "3. SAN.PA — 72/100 | poids 3.5% / cible 5.0%",
+    ]
+    assert "ASML" not in top_section
+
+
+def test_select_buy_priorities_and_report_fallback_under_max_limit() -> None:
+    profile = _make_profile(max_position_pct=25.0)
+    named_lines = [
+        AllocationLine(
+            symbol="OVER",
+            shares=3.0,
+            price=100.0,
+            market_value=300.0,
+            weight_pct=30.0,
+            exceeds_max_weight=True,
+        ),
+        AllocationLine(
+            symbol="ASML",
+            shares=1.0,
+            price=61.0,
+            market_value=61.0,
+            weight_pct=6.1,
+            exceeds_max_weight=False,
+        ),
+        AllocationLine(
+            symbol="MSFT",
+            shares=1.0,
+            price=80.0,
+            market_value=80.0,
+            weight_pct=8.0,
+            exceeds_max_weight=False,
+        ),
+        AllocationLine(
+            symbol="NVDA",
+            shares=1.0,
+            price=70.0,
+            market_value=70.0,
+            weight_pct=7.0,
+            exceeds_max_weight=False,
+        ),
+    ]
+    filler_lines = [
+        AllocationLine(
+            symbol=f"POS{i:02d}",
+            shares=1.0,
+            price=30.5625,
+            market_value=30.5625,
+            weight_pct=3.1,
+            exceeds_max_weight=False,
+        )
+        for i in range(1, 17)
+    ]
+    valuation = PortfolioValuation(
+        profile_id=profile.id,
+        total_equity_value=1000.0,
+        cash=0.0,
+        total_value=1000.0,
+        lines=[*named_lines, *filler_lines],
+    )
+    evaluations = [
+        _make_evaluation("OVER", 95),  # ACHAT mais surpondérée -> exclue
+        _make_evaluation("ASML", 81),  # >= cible 5.0% mais < max 25.0%
+        _make_evaluation("MSFT", 78),  # égalité de score avec NVDA, poids supérieur
+        _make_evaluation("NVDA", 78),  # égalité de score avec MSFT, poids inférieur -> devant
+        _make_evaluation("POS01", 60),  # CONSERVER -> exclue même si < 5.0%
+    ]
+
+    priorities, target_pct, used_fallback = select_buy_priorities(
+        evaluations,
+        valuation,
+        max_pct=25.0,
+    )
+    assert target_pct == pytest.approx(5.0)
+    assert used_fallback is True
+    assert [(item.symbol, item.score, weight) for item, weight in priorities] == [
+        ("ASML", 81, 6.1),
+        ("NVDA", 78, 7.0),
+        ("MSFT", 78, 8.0),
+    ]
+
+    report = format_portfolio_report(profile, valuation, evaluations)
+    header = "🏆 Top 5 priorités (sous limite 25.0%) :"
+    assert header in report
+    top_section = report.split(f"{header}\n", 1)[1]
+    assert top_section.splitlines() == [
+        "1. ASML — 81/100 | poids 6.1% / 25.0%",
+        "2. NVDA — 78/100 | poids 7.0% / 25.0%",
+        "3. MSFT — 78/100 | poids 8.0% / 25.0%",
+    ]
+    assert "OVER" not in top_section
+    assert "POS01" not in top_section
 
 
 # ---------------------------------------------------------------------------
@@ -1568,11 +1772,11 @@ def test_handler_eval_catalog_hit_full_portfolio_and_single_symbol_zero_gemini_z
     assert "NVDA — ACHAT (90/100)" in reply
     assert "AAPL — ACHAT (85/100)" in reply
     assert "MSFT — ACHAT (80/100)" in reply
-    assert "🏆 Top 5 priorités (note × répartition) :" in reply
-    top_section = reply.split("🏆 Top 5 priorités (note × répartition) :\n", 1)[1]
+    assert "🏆 Top 5 priorités (rééquilibrage < 25.0%) :" in reply
+    top_section = reply.split("🏆 Top 5 priorités (rééquilibrage < 25.0%) :\n", 1)[1]
     assert top_section.splitlines() == [
-        "1. AAPL — 85/100 | poids 0.0% / 25.0%",
-        "2. MSFT — 80/100 | poids 10.0% / 25.0%",
+        "1. AAPL — 85/100 | poids 0.0% / cible 25.0%",
+        "2. MSFT — 80/100 | poids 10.0% / cible 25.0%",
     ]
     assert evaluator.calls == []
     assert market_data.calls == []

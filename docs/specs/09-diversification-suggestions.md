@@ -1,4 +1,4 @@
-# Étape 9 — Propositions de diversification via Gemini (`suggest`)
+# Étape 10 — Propositions de diversification via Gemini (`suggest`)
 
 ## 1. Objectif
 Ajouter une commande Telegram (`suggest`) qui interroge **Gemini** (avec *Google Search grounding*) pour proposer **3 nouvelles actions** absentes du portefeuille et de la watchlist, dans une logique de **diversification** cohérente avec la stratégie du profil.
