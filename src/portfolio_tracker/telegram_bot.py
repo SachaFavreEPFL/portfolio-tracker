@@ -28,6 +28,7 @@ from portfolio_tracker._http import (
 )
 from portfolio_tracker.contracts import (
     CatalogEntry,
+    DiversificationSuggestions,
     MarketDataProvider,
     PortfolioPosition,
     PortfolioProfile,
@@ -39,6 +40,8 @@ from portfolio_tracker.contracts import (
     StockData,
     StockEvaluation,
     StockEvaluator,
+    StockSuggester,
+    SuggestPositionContext,
     normalize_symbol,
 )
 from portfolio_tracker.gcs_catalog import (
@@ -563,6 +566,27 @@ def _format_valuation_error(profile: PortfolioProfile, exc: Exception) -> str:
     )
 
 
+def format_diversification_suggestions(
+    profile: PortfolioProfile,
+    suggestions: DiversificationSuggestions,
+) -> str:
+    """Formate les 3 propositions de diversification pour Telegram."""
+    lines: list[str] = [
+        f"💡 Idées de diversification — {profile.name}",
+        f"Modèle : {suggestions.model}",
+        "",
+    ]
+    for idx, idea in enumerate(suggestions.ideas, start=1):
+        lines.append(f"{idx}. {idea.symbol} — {idea.name} ({idea.sector})")
+        lines.append(f"   {idea.rationale}")
+        lines.append("")
+    if suggestions.sources:
+        lines.append(f"Sources : {', '.join(suggestions.sources[:3])}")
+        lines.append("")
+    lines.append("Pour suivre : watch <SYMBOL> | Pour acheter : buy <SYMBOL> <QTY>")
+    return "\n".join(lines)
+
+
 class _CatalogBackedMarketDataProvider:
     """Adapte le catalogue précalculé en MarketDataProvider pour éviter les appels marché redondants."""
 
@@ -632,6 +656,7 @@ class TelegramCommandHandler:
         *,
         market_data: MarketDataProvider | None = None,
         evaluator: StockEvaluator | None = None,
+        suggester: StockSuggester | None = None,
         catalog_store: StockCatalogStore | None = None,
         clock: Callable[[], datetime] = _utc_now,
         catalog_max_age: timedelta | None = None,
@@ -639,6 +664,7 @@ class TelegramCommandHandler:
         self._store = store
         self._market_data = market_data
         self._evaluator = evaluator
+        self._suggester = suggester
         self._catalog_store = catalog_store
         self._clock = clock
         self._catalog_max_age = resolve_catalog_max_age(catalog_max_age)
@@ -678,6 +704,26 @@ class TelegramCommandHandler:
         parts = text.split()
         command = parts[0].lstrip("/").split("@", 1)[0].lower()
         args = parts[1:]
+        if command == "suggest":
+            if args or self._suggester is None:
+                return None, None
+            try:
+                config, version_token = self._store.load_preferences()
+            except Exception:
+                return None, None
+            profile = next(
+                (item for item in config.profiles if item.telegram_chat_id == chat_id),
+                None,
+            )
+            context = PreparedUpdateContext(
+                config=config,
+                version_token=version_token,
+                catalog_entries={},
+            )
+            if profile is None:
+                return None, context
+            return "⏳ Recherche de 3 idées de diversification en cours...", context
+
         if command not in {"eval", "seval"} or len(args) > 1:
             return None, None
         if self._market_data is None or self._evaluator is None:
@@ -742,7 +788,7 @@ class TelegramCommandHandler:
         return f"⏳ Évaluation en cours ({label})...", context
 
     def get_ack_message(self, update: dict[str, Any]) -> str | None:
-        """Retourne un accusé de réception immédiat pour les commandes longues (eval/seval), ou None."""
+        """Retourne un accusé de réception immédiat pour les commandes longues (eval/seval/suggest), ou None."""
         ack_message, _ = self.prepare_update(update)
         return ack_message
 
@@ -821,6 +867,14 @@ class TelegramCommandHandler:
             )
         if command == "seval":
             return self._handle_direct_eval(profile, args, command_name="seval")
+        if command == "suggest":
+            return self._handle_suggest(
+                profile,
+                args,
+                preloaded_catalog_entries=(
+                    prepared_context.catalog_entries if prepared_context is not None else None
+                ),
+            )
         return "Commande inconnue. Envoyez help pour afficher les commandes disponibles."
 
     def _handle_help(self) -> str:
@@ -834,12 +888,132 @@ class TelegramCommandHandler:
                 "• remove <SYMBOL> — Retirer une action de la watchlist (ex. remove NVDA)",
                 "• eval [SYMBOL] — Évaluer le portefeuille ou une action précise (ex. eval NVDA)",
                 "• seval [SYMBOL] — Évaluation directe en temps réel avec contexte profil (temporaire)",
+                "• suggest — Proposer 3 nouvelles actions pour diversifier le portefeuille",
                 "• help — Afficher cette aide",
             ]
         )
 
     def _handle_display(self, profile: PortfolioProfile) -> str:
         return format_portfolio_snapshot(profile)
+
+    def _handle_suggest(
+        self,
+        profile: PortfolioProfile,
+        args: list[str],
+        *,
+        preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
+    ) -> str:
+        if args:
+            return "Syntaxe attendue : suggest"
+        if self._suggester is None:
+            return (
+                "Suggestions indisponibles : fournisseur Gemini non configuré "
+                "(vérifiez GEMINI_API_KEY)."
+            )
+
+        held_positions = [
+            pos for pos in profile.snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON
+        ]
+        watchlist_positions = [
+            pos for pos in profile.snapshot.positions if pos.shares < ZERO_SHARES_EPSILON
+        ]
+
+        catalog_entries: dict[str, CatalogEntry | None] = {}
+        for pos in profile.snapshot.positions:
+            symbol = pos.symbol.strip().upper()
+            if preloaded_catalog_entries is not None and symbol in preloaded_catalog_entries:
+                catalog_entries[symbol] = preloaded_catalog_entries[symbol]
+            else:
+                catalog_entries[symbol] = self._get_catalog_entry_safe(symbol)
+
+        cached_stocks: dict[str, StockData] = {}
+        for pos in held_positions:
+            symbol = pos.symbol.strip().upper()
+            entry = catalog_entries.get(symbol)
+            if entry is not None:
+                cached_stocks[symbol] = entry.stock
+
+        weights_by_symbol: dict[str, float] = {}
+        if held_positions:
+            valuation_provider: MarketDataProvider | None
+            if self._catalog_store is not None:
+                valuation_provider = _CatalogBackedMarketDataProvider(
+                    cached_stocks,
+                    catalog_store=self._catalog_store,
+                    fallback=self._market_data,
+                    clock=self._clock,
+                    catalog_max_age=self._catalog_max_age,
+                )
+            else:
+                valuation_provider = self._market_data
+
+            if valuation_provider is not None:
+                held_profile = profile.model_copy(
+                    update={
+                        "snapshot": profile.snapshot.model_copy(
+                            update={"positions": held_positions}
+                        )
+                    }
+                )
+                try:
+                    valuation = valuate_portfolio(held_profile, valuation_provider)
+                except Exception as exc:
+                    # Dégradation gracieuse : l'absence de cours ne doit pas bloquer suggest.
+                    logger.warning(
+                        "Valorisation impossible pour suggest (%s), dégradation vers weight_pct=None : %s",
+                        profile.id,
+                        exc,
+                    )
+                else:
+                    weights_by_symbol = {
+                        line.symbol.strip().upper(): line.weight_pct for line in valuation.lines
+                    }
+
+        def _build_context(
+            position: PortfolioPosition,
+            *,
+            weight_pct: float | None,
+        ) -> SuggestPositionContext:
+            symbol = position.symbol.strip().upper()
+            entry = catalog_entries.get(symbol)
+            stock = entry.stock if entry is not None else cached_stocks.get(symbol)
+            return SuggestPositionContext(
+                symbol=symbol,
+                weight_pct=weight_pct,
+                sector=stock.sector if stock is not None else None,
+                country=stock.country if stock is not None else None,
+                currency=stock.currency if stock is not None else None,
+                score=entry.evaluation.score if entry is not None else None,
+            )
+
+        held_contexts = [
+            _build_context(pos, weight_pct=weights_by_symbol.get(pos.symbol.strip().upper()))
+            for pos in held_positions
+        ]
+        watchlist_contexts = [
+            _build_context(pos, weight_pct=None) for pos in watchlist_positions
+        ]
+
+        try:
+            suggestions = self._suggester.suggest_diversification(
+                held_positions=held_contexts,
+                watchlist_positions=watchlist_contexts,
+                strategy=profile.strategy,
+                max_position_pct=profile.max_position_pct,
+            )
+        except Exception as exc:
+            logger.warning("Échec des suggestions de diversification : %s", exc)
+            if is_gemini_auth_error(exc):
+                return (
+                    "Suggestions indisponibles : clé API Gemini invalide ou non autorisée "
+                    "(vérifiez GEMINI_API_KEY)."
+                )
+            return (
+                "❌ Impossible de générer des suggestions pour le moment "
+                f"({format_safe_symbol_error(exc)})."
+            )
+
+        return format_diversification_suggestions(profile, suggestions)
 
     def _handle_eval(
         self,

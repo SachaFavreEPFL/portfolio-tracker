@@ -308,6 +308,7 @@ class YFinanceMarketDataProvider:
                 revenue_growth=_to_float(info.get("revenueGrowth")),
                 recommendation_key=info.get("recommendationKey"),
                 sector=_extract_optional_text(info.get("sector")),
+                country=_extract_optional_text(info.get("country")),
                 free_cash_flow=_to_float(info.get("freeCashflow")),
                 operating_cash_flow=_to_float(info.get("operatingCashflow")),
                 return_on_equity=_to_float(info.get("returnOnEquity")),

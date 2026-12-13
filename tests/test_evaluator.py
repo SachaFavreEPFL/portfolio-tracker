@@ -2011,3 +2011,269 @@ def test_evaluation_prompt_includes_four_pillars_news_priority_and_enriched_stoc
 
     minimal_prompt = _build_evaluation_prompt(_sample_stock(), analysis_date="2026-12-13")
     assert "Repères sectoriels et cash-flow disponibles" not in minimal_prompt
+
+
+# --- Suggestions de diversification (suggest_diversification) ---
+
+
+def _valid_suggest_payload(
+    symbols: tuple[str, str, str] = ("JNJ", "ASML.AS", "SAP.DE"),
+) -> dict[str, Any]:
+    return {
+        "ideas": [
+            {
+                "symbol": sym,
+                "name": f"{sym} Group",
+                "sector": "Diversifié",
+                "rationale": f"Diversification pertinente apportée par {sym}.",
+            }
+            for sym in symbols
+        ]
+    }
+
+
+def test_suggest_diversification_success_checks_schema_grounding_and_context() -> None:
+    from portfolio_tracker.contracts import DiversificationSuggestions, SuggestPositionContext
+
+    captured: dict[str, Any] = {}
+    api_response: dict[str, Any] = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": json.dumps(_valid_suggest_payload())}],
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        {"web": {"title": "Yahoo Finance", "uri": "https://finance.yahoo.com"}}
+                    ]
+                },
+            }
+        ]
+    }
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured["url"] = url
+        captured["payload"] = payload
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return api_response
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-secret-key",
+        model="gemini-2.5-flash",
+        http_client=fake_http_client,
+    )
+
+    result = evaluator.suggest_diversification(
+        held_positions=[
+            SuggestPositionContext(
+                symbol="NVDA",
+                weight_pct=42.5,
+                sector="Technology",
+                country="United States",
+                currency="USD",
+                score=84,
+            )
+        ],
+        watchlist_positions=[
+            SuggestPositionContext(
+                symbol="AAPL",
+                sector="Technology",
+                country="United States",
+                currency="USD",
+                score=78,
+            )
+        ],
+        strategy="Croissance durable internationale",
+        max_position_pct=25.0,
+    )
+
+    assert isinstance(result, DiversificationSuggestions)
+    assert [idea.symbol for idea in result.ideas] == ["JNJ", "ASML.AS", "SAP.DE"]
+    assert result.model == "gemini-2.5-flash"
+    assert result.sources == ["Yahoo Finance (https://finance.yahoo.com)"]
+
+    sent_payload = captured["payload"]
+    assert sent_payload["tools"] == [{"google_search": {}}]
+    gen_config = sent_payload["generationConfig"]
+    assert gen_config["responseMimeType"] == "application/json"
+    schema = gen_config["responseSchema"]
+    assert schema["properties"]["ideas"]["minItems"] == 3
+    assert schema["properties"]["ideas"]["maxItems"] == 3
+
+    prompt_text = sent_payload["contents"][0]["parts"][0]["text"]
+    assert "NVDA" in prompt_text
+    assert "42.5%" in prompt_text
+    assert "AAPL" in prompt_text
+    assert "Croissance durable internationale" in prompt_text
+    assert "25.0%" in prompt_text
+
+
+@pytest.mark.parametrize("excluded_sym", ["NVDA", "AAPL"])
+def test_suggest_diversification_rejects_excluded_symbol_and_retries(excluded_sym: str) -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    prompts: list[str] = []
+    responses = [
+        _gemini_response_from_text(json.dumps(_valid_suggest_payload((excluded_sym, "JNJ", "SAP.DE")))),
+        _gemini_response_from_text(json.dumps(_valid_suggest_payload(("JNJ", "ASML.AS", "SAP.DE")))),
+    ]
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return responses[len(prompts) - 1]
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+        max_validation_retries=1,
+    )
+
+    result = evaluator.suggest_diversification(
+        held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=60.0)],
+        watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+        strategy="Croissance diversifiée",
+        max_position_pct=25.0,
+    )
+
+    assert len(prompts) == 2
+    assert "ATTENTION : ta réponse précédente a échoué à la validation" in prompts[1]
+    assert excluded_sym in prompts[1]
+    assert [idea.symbol for idea in result.ideas] == ["JNJ", "ASML.AS", "SAP.DE"]
+
+
+def test_suggest_diversification_raises_after_exhausting_validation_retries() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    calls = 0
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        nonlocal calls
+        _ = (url, payload, headers, timeout)
+        calls += 1
+        return _gemini_response_from_text(
+            json.dumps(_valid_suggest_payload(("NVDA", "JNJ", "SAP.DE")))
+        )
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+        max_validation_retries=1,
+    )
+
+    with pytest.raises(EvaluationError, match="déjà présent"):
+        evaluator.suggest_diversification(
+            held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=100.0)],
+            watchlist_positions=[],
+            strategy="Tech",
+            max_position_pct=25.0,
+        )
+    assert calls == 2
+
+
+def test_suggest_diversification_handles_empty_portfolio_and_market_data_checks() -> None:
+    from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
+
+    class _FakeMarketData:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            _ = force_refresh
+            self.calls.append(symbol)
+            if symbol == "FAKE1":
+                raise StockNotFoundError("Ticker inconnu")
+            if symbol == "SAP.DE":
+                raise MarketDataError("Timeout temporaire yfinance")
+            return StockData(symbol=symbol, name=f"{symbol} Corp", price=100.0)
+
+    market_data = _FakeMarketData()
+    responses = [
+        _gemini_response_from_text(json.dumps(_valid_suggest_payload(("FAKE1", "JNJ", "SAP.DE")))),
+        _gemini_response_from_text(json.dumps(_valid_suggest_payload(("MC.PA", "JNJ", "SAP.DE")))),
+    ]
+    call_idx = 0
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        nonlocal call_idx
+        _ = (url, payload, headers, timeout)
+        resp = responses[call_idx]
+        call_idx += 1
+        return resp
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+        market_data=market_data,
+        max_validation_retries=1,
+    )
+
+    result = evaluator.suggest_diversification(
+        held_positions=[],
+        watchlist_positions=[],
+        strategy="Dividendes européens défensifs",
+        max_position_pct=20.0,
+    )
+
+    assert call_idx == 2
+    assert [idea.symbol for idea in result.ideas] == ["MC.PA", "JNJ", "SAP.DE"]
+    assert "FAKE1" in market_data.calls
+    assert "SAP.DE" in market_data.calls
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "HTTP 401 Unauthorized ?key=AIza_TOP_SECRET",
+        "HTTP 403 Forbidden key=AIza_TOP_SECRET",
+        "HTTP 429 Too Many Requests AIza_TOP_SECRET",
+        "Timeout lors de la requête vers Gemini AIza_TOP_SECRET",
+    ],
+)
+def test_suggest_diversification_sanitizes_gemini_errors(error_message: str) -> None:
+    def failing_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, payload, headers, timeout)
+        raise RuntimeError(error_message)
+
+    evaluator = GeminiStockEvaluator(
+        api_key="AIza_TOP_SECRET",
+        http_client=failing_http_client,
+    )
+
+    with pytest.raises(EvaluationError) as exc_info:
+        evaluator.suggest_diversification(
+            held_positions=[],
+            watchlist_positions=[],
+            strategy="Croissance",
+            max_position_pct=25.0,
+        )
+
+    assert "AIza_TOP_SECRET" not in str(exc_info.value)
+    assert "***" in str(exc_info.value)

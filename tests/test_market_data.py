@@ -1235,7 +1235,51 @@ def test_get_defensively_handles_missing_or_invalid_enriched_fields(
     stock = provider.get("DEF")
 
     assert stock.sector is None
+    assert stock.country is None
     assert stock.free_cash_flow is None
     assert stock.operating_cash_flow is None
     assert stock.return_on_equity is None
     assert stock.earnings_growth is None
+
+
+def test_get_extracts_country_and_handles_legacy_cache_without_country(tmp_path: Path) -> None:
+    cache_file = tmp_path / "stocks.json"
+    mock_ticker = _make_mock_ticker(
+        {
+            "shortName": "LVMH",
+            "currency": "EUR",
+            "currentPrice": 680.0,
+            "country": "  France  ",
+        }
+    )
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=MagicMock(return_value=mock_ticker),
+    )
+
+    stock = provider.get("MC.PA")
+    assert stock.country == "France"
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["MC.PA"]["data"]["country"] == "France"
+
+    # Rétrocompatibilité : une entrée de cache JSON sans la clé "country" se charge avec country=None.
+    legacy_cache = tmp_path / "legacy_stocks.json"
+    now = datetime(2026, 11, 17, 12, 0, tzinfo=UTC)
+    legacy_cache.write_text(
+        json.dumps(
+            {
+                "AAPL": {
+                    "fetched_at": now.isoformat(),
+                    "data": {"symbol": "AAPL", "name": "Apple Inc.", "price": 225.0},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    legacy_provider = YFinanceMarketDataProvider(
+        cache_path=legacy_cache,
+        ticker_factory=MagicMock(),
+        clock=lambda: now,
+    )
+    cached_apple = legacy_provider.get("AAPL")
+    assert cached_apple.country is None

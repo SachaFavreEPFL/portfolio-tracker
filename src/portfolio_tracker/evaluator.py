@@ -3,7 +3,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,12 +20,20 @@ from portfolio_tracker._http import (
 )
 from portfolio_tracker.contracts import (
     MAX_COMMENT_LENGTH,
+    MAX_RATIONALE_LENGTH,
+    DiversificationIdea,
+    DiversificationSuggestions,
     EvaluationBreakdown,
+    MarketDataProvider,
     StockData,
     StockEvaluation,
     StockEvaluator,
+    StockSuggester,
+    SuggestPositionContext,
     expected_verdict_for_score,
+    normalize_symbol,
 )
+from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +124,28 @@ _EVALUATION_RESPONSE_SCHEMA: dict[str, Any] = {
         "strengths",
         "risks",
     ],
+}
+
+_SUGGEST_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "ideas": {
+            "type": "ARRAY",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "symbol": {"type": "STRING"},
+                    "name": {"type": "STRING"},
+                    "sector": {"type": "STRING"},
+                    "rationale": {"type": "STRING"},
+                },
+                "required": ["symbol", "name", "sector", "rationale"],
+            },
+        },
+    },
+    "required": ["ideas"],
 }
 
 
@@ -298,6 +328,79 @@ def _build_evaluation_prompt(
     )
 
 
+def _format_suggest_position(position: SuggestPositionContext, *, include_weight: bool) -> str:
+    """Formate une ligne de contexte non confidentiel pour le prompt de diversification."""
+    details: list[str] = []
+    if include_weight and position.weight_pct is not None:
+        details.append(f"poids={position.weight_pct:.1f}%")
+    if position.sector:
+        details.append(f"secteur={position.sector}")
+    if position.country:
+        details.append(f"pays={position.country}")
+    if position.currency:
+        details.append(f"devise={position.currency}")
+    if position.score is not None:
+        details.append(f"note={position.score}/100")
+    if not details:
+        return f"- {position.symbol}"
+    return f"- {position.symbol} ({', '.join(details)})"
+
+
+def _build_suggest_prompt(
+    *,
+    held_positions: Sequence[SuggestPositionContext],
+    watchlist_positions: Sequence[SuggestPositionContext],
+    strategy: str,
+    max_position_pct: float,
+    excluded_symbols: set[str],
+    analysis_date: str | None = None,
+) -> str:
+    """Construit un prompt strictement anonymisé pour suggérer 3 actions de diversification."""
+    date_line = f"Date d'analyse : {analysis_date}\n" if analysis_date else ""
+    cleaned_strategy = strategy.strip() or "Diversification équilibrée long terme."
+    held_block = (
+        "\n".join(
+            _format_suggest_position(position, include_weight=True)
+            for position in held_positions
+        )
+        if held_positions
+        else "- Aucune position détenue actuellement."
+    )
+    watchlist_block = (
+        "\n".join(
+            _format_suggest_position(position, include_weight=False)
+            for position in watchlist_positions
+        )
+        if watchlist_positions
+        else "- Aucune action en watchlist."
+    )
+    excluded_list = ", ".join(sorted(excluded_symbols)) if excluded_symbols else "aucun"
+
+    return (
+        "Tu es un analyste financier rigoureux. À partir du profil d'exposition ci-dessous "
+        "et d'une recherche Google sur l'actualité boursière récente, propose exactement "
+        "3 nouvelles actions distinctes pour diversifier ce portefeuille.\n"
+        f"{date_line}"
+        f"Stratégie du portefeuille : {cleaned_strategy}\n"
+        f"Exposition maximale cible par position : {max_position_pct:.1f}%\n\n"
+        f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
+        f"Actions déjà suivies en watchlist :\n{watchlist_block}\n\n"
+        f"Symboles STRICTEMENT EXCLUS (déjà détenus ou en watchlist) : {excluded_list}\n\n"
+        "Contraintes impératives :\n"
+        "- Réponds en français au format JSON strict conforme au schéma : "
+        '{"ideas": [{"symbol", "name", "sector", "rationale"}]}.\n'
+        "- Propose EXACTEMENT 3 idées distinctes (3 symboles différents).\n"
+        "- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules "
+        "(ex. MSFT, ASML.AS, MC.PA) et ne doit JAMAIS figurer dans la liste des symboles exclus.\n"
+        "- Chaque `name` est le nom de l'entreprise, `sector` le secteur ou l'axe de "
+        "diversification apporté (géographie, secteur, devise ou facteur).\n"
+        f"- Chaque `rationale` explique en français pourquoi l'action diversifie le portefeuille "
+        f"et reste cohérente avec la stratégie ({MAX_RATIONALE_LENGTH} caractères maximum).\n"
+        "- Utilise Google Search pour vérifier les fondamentaux et l'actualité récente des "
+        "entreprises proposées."
+    )
+
+
 def _extract_grounding_sources(response: dict[str, Any]) -> list[str]:
     """Extrait et déduplique les sources web citées dans groundingMetadata."""
     candidates = response.get("candidates")
@@ -389,8 +492,8 @@ def _extract_candidate_text(
     return combined
 
 
-class GeminiStockEvaluator(StockEvaluator):
-    """Évalue une action en interrogeant l'API Gemini generateContent."""
+class GeminiStockEvaluator(StockEvaluator, StockSuggester):
+    """Évalue une action et propose des idées de diversification via l'API Gemini generateContent."""
 
     def __init__(
         self,
@@ -404,6 +507,7 @@ class GeminiStockEvaluator(StockEvaluator):
         clock: Callable[[], datetime] = _utc_now,
         max_validation_retries: int = DEFAULT_MAX_VALIDATION_RETRIES,
         temperature: float = DEFAULT_TEMPERATURE,
+        market_data: MarketDataProvider | None = None,
     ) -> None:
         self._api_key = resolve_gemini_api_key(api_key=api_key, env_path=env_path)
         cleaned_model = resolve_gemini_model(model)
@@ -433,6 +537,197 @@ class GeminiStockEvaluator(StockEvaluator):
         self._clock = clock
         self._max_validation_retries = max_validation_retries
         self._temperature = float(temperature)
+        self._market_data = market_data
+
+    def _request_gemini_json(
+        self,
+        *,
+        prompt: str,
+        response_schema: dict[str, Any],
+        target_label: str,
+    ) -> tuple[str, list[str]]:
+        """Envoie un prompt structuré à Gemini et retourne le texte candidat et les sources."""
+        url = f"{self._api_base_url}/models/{self._model}:generateContent"
+        headers = {"x-goog-api-key": self._api_key}
+        payload: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": prompt}],
+                }
+            ],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {
+                "temperature": self._temperature,
+                "responseMimeType": "application/json",
+                "responseSchema": response_schema,
+            },
+        }
+        try:
+            response = self._http_client(url, payload, headers, self._timeout)
+        except EvaluationError:
+            raise
+        except Exception as exc:
+            raw_detail = str(exc)
+            detail = sanitize_error_message(raw_detail, self._api_key)
+            cause = None if self._api_key in raw_detail else exc
+            raise EvaluationError(
+                f"Erreur lors de l'appel à l'API Gemini pour {target_label} : {detail}"
+            ) from cause
+
+        if not isinstance(response, dict):
+            raise EvaluationError(
+                f"Format de réponse inattendu pour {target_label} : {type(response).__name__}."
+            )
+
+        raw_text = _extract_candidate_text(response, target_label, secret=self._api_key)
+        sources = _extract_grounding_sources(response)
+        if not sources:
+            logger.warning(
+                "Aucune source Google Search retournée par Gemini pour %s.", target_label
+            )
+        return raw_text, sources
+
+    def _validate_suggested_ideas(
+        self,
+        parsed: Any,
+        *,
+        excluded_symbols: set[str],
+    ) -> list[DiversificationIdea]:
+        """Valide le lot de 3 propositions contre le schéma, l'unicité, les exclusions et Yahoo Finance."""
+        if not isinstance(parsed, dict):
+            raise ValueError(f"objet JSON attendu, reçu {type(parsed).__name__}")
+
+        raw_ideas = parsed.get("ideas")
+        if not isinstance(raw_ideas, list):
+            raise ValueError("champ 'ideas' absent ou non-liste dans la réponse JSON")
+        if len(raw_ideas) != 3:
+            raise ValueError(
+                f"nombre d'idées invalide : {len(raw_ideas)} reçue(s), exactement 3 attendues"
+            )
+
+        ideas: list[DiversificationIdea] = []
+        seen_symbols: set[str] = set()
+        for raw_idea in raw_ideas:
+            idea = DiversificationIdea.model_validate(raw_idea)
+            if idea.symbol in seen_symbols:
+                raise ValueError(f"symbole en doublon dans les propositions : '{idea.symbol}'")
+            if idea.symbol in excluded_symbols:
+                raise ValueError(
+                    f"symbole '{idea.symbol}' déjà présent dans le portefeuille ou la watchlist"
+                )
+            seen_symbols.add(idea.symbol)
+            ideas.append(idea)
+
+        if self._market_data is not None:
+            for idea in ideas:
+                try:
+                    self._market_data.get(idea.symbol)
+                except StockNotFoundError as exc:
+                    raise ValueError(
+                        f"ticker introuvable sur Yahoo Finance : '{idea.symbol}'"
+                    ) from exc
+                except MarketDataError as exc:
+                    logger.warning(
+                        "Vérification marché ignorée pour %s (%s).", idea.symbol, exc
+                    )
+
+        return ideas
+
+    def suggest_diversification(
+        self,
+        *,
+        held_positions: Sequence[SuggestPositionContext],
+        watchlist_positions: Sequence[SuggestPositionContext],
+        strategy: str,
+        max_position_pct: float,
+    ) -> DiversificationSuggestions:
+        """Propose 3 nouvelles actions de diversification sans transmettre de données confidentielles."""
+        excluded_symbols = {
+            normalize_symbol(position.symbol, field_name="symbol")
+            for position in (*held_positions, *watchlist_positions)
+        }
+        analysis_date = self._clock().date().isoformat()
+        base_prompt = _build_suggest_prompt(
+            held_positions=held_positions,
+            watchlist_positions=watchlist_positions,
+            strategy=strategy,
+            max_position_pct=max_position_pct,
+            excluded_symbols=excluded_symbols,
+            analysis_date=analysis_date,
+        )
+        excluded_note = ", ".join(sorted(excluded_symbols)) if excluded_symbols else "aucun"
+
+        last_validation_note: str | None = None
+        for attempt in range(self._max_validation_retries + 1):
+            prompt = base_prompt
+            if last_validation_note is not None:
+                prompt = (
+                    f"{base_prompt}\n\n"
+                    "ATTENTION : ta réponse précédente a échoué à la validation "
+                    f"({last_validation_note}). Respecte strictement le schéma JSON "
+                    '{"ideas": [{"symbol", "name", "sector", "rationale"}]}, '
+                    "fournis exactement 3 symboles Yahoo Finance valides et distincts, "
+                    f"et exclus impérativement : {excluded_note}."
+                )
+
+            logger.info(
+                "Suggestions de diversification Gemini via %s (tentative %d/%d).",
+                self._model,
+                attempt + 1,
+                self._max_validation_retries + 1,
+            )
+            raw_text, sources = self._request_gemini_json(
+                prompt=prompt,
+                response_schema=_SUGGEST_RESPONSE_SCHEMA,
+                target_label="la suggestion de diversification",
+            )
+
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                if attempt < self._max_validation_retries:
+                    last_validation_note = f"JSON invalide : {exc}"
+                    logger.warning(
+                        "Réponse JSON Gemini invalide pour les suggestions (tentative %d/%d), nouvelle tentative.",
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Réponse JSON invalide reçue de Gemini pour les suggestions : {exc}"
+                ) from exc
+
+            try:
+                ideas = self._validate_suggested_ideas(
+                    parsed,
+                    excluded_symbols=excluded_symbols,
+                )
+                return DiversificationSuggestions(
+                    ideas=ideas,
+                    model=self._model,
+                    sources=sources,
+                )
+            except (ValidationError, ValueError) as exc:
+                if isinstance(exc, ValidationError):
+                    first_err = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
+                    detail = first_err
+                else:
+                    detail = str(exc)
+                if attempt < self._max_validation_retries:
+                    last_validation_note = detail
+                    logger.warning(
+                        "Suggestions Gemini invalides (tentative %d/%d) : %s — nouvelle tentative.",
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                        detail,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Suggestions de diversification invalides reçues de Gemini : {detail}."
+                ) from exc
+
+        raise EvaluationError("Échec inattendu lors de la génération des suggestions Gemini.")
 
     def evaluate(
         self,

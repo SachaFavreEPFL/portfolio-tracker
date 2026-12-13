@@ -34,6 +34,7 @@ from portfolio_tracker.contracts import (
     StockData,
     StockEvaluation,
     StockEvaluator,
+    StockSuggester,
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
 from portfolio_tracker.gcs_catalog import (
@@ -379,6 +380,7 @@ def create_app(
     catalog_store: StockCatalogStore | None = None,
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
+    suggester: StockSuggester | None = None,
     telegram_client: TelegramMessenger | None = None,
     webhook_secret: str | None = None,
     monthly_job_secret: str | None = None,
@@ -411,9 +413,11 @@ def create_app(
     cached_catalog_store: StockCatalogStore | None = catalog_store
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
+    cached_suggester: StockSuggester | None = suggester
     cached_telegram_client: TelegramMessenger | None = telegram_client
     cached_command_handler: TelegramUpdateHandler | None = command_handler
     command_handler_has_evaluator = command_handler is not None or evaluator is not None
+    command_handler_has_suggester = command_handler is not None or suggester is not None
     deps_lock = threading.RLock()
     monthly_run_lock = threading.Lock()
     catalog_refresh_lock = threading.Lock()
@@ -445,8 +449,20 @@ def create_app(
         nonlocal cached_evaluator
         with deps_lock:
             if cached_evaluator is None:
-                cached_evaluator = GeminiStockEvaluator()
+                cached_evaluator = GeminiStockEvaluator(market_data=_get_market_data())
             return cached_evaluator
+
+    def _get_suggester() -> StockSuggester:
+        nonlocal cached_suggester
+        with deps_lock:
+            if cached_suggester is None:
+                if cached_evaluator is not None and callable(
+                    getattr(cached_evaluator, "suggest_diversification", None)
+                ):
+                    cached_suggester = cast(StockSuggester, cached_evaluator)
+                else:
+                    cached_suggester = GeminiStockEvaluator(market_data=_get_market_data())
+            return cached_suggester
 
     def _get_telegram_client() -> TelegramMessenger:
         nonlocal cached_telegram_client
@@ -635,10 +651,11 @@ def create_app(
     )
 
     def _get_command_handler() -> TelegramUpdateHandler:
-        nonlocal cached_command_handler, command_handler_has_evaluator
+        nonlocal cached_command_handler, command_handler_has_evaluator, command_handler_has_suggester
         with deps_lock:
             if cached_command_handler is not None and (
-                command_handler is not None or command_handler_has_evaluator
+                command_handler is not None
+                or (command_handler_has_evaluator and command_handler_has_suggester)
             ):
                 return cached_command_handler
 
@@ -652,7 +669,23 @@ def create_app(
                 except EvaluationError:
                     resolved_evaluator = None
 
-            if cached_command_handler is not None and resolved_evaluator is None:
+            resolved_suggester = cached_suggester
+            if "suggester" in init_params and resolved_suggester is None:
+                if resolved_evaluator is not None and callable(
+                    getattr(resolved_evaluator, "suggest_diversification", None)
+                ):
+                    resolved_suggester = cast(StockSuggester, resolved_evaluator)
+                else:
+                    try:
+                        resolved_suggester = _get_suggester()
+                    except EvaluationError:
+                        resolved_suggester = None
+
+            if (
+                cached_command_handler is not None
+                and resolved_evaluator is None
+                and resolved_suggester is None
+            ):
                 return cached_command_handler
 
             kwargs: dict[str, Any] = {}
@@ -660,6 +693,8 @@ def create_app(
                 kwargs["market_data"] = _get_market_data()
             if "evaluator" in init_params:
                 kwargs["evaluator"] = resolved_evaluator
+            if "suggester" in init_params:
+                kwargs["suggester"] = resolved_suggester
             if "catalog_store" in init_params:
                 kwargs["catalog_store"] = _get_catalog_store()
             if "catalog_max_age" in init_params:
@@ -667,6 +702,9 @@ def create_app(
             cached_command_handler = TelegramCommandHandler(_get_store(), **kwargs)
             command_handler_has_evaluator = (
                 "evaluator" not in init_params or resolved_evaluator is not None
+            )
+            command_handler_has_suggester = (
+                "suggester" not in init_params or resolved_suggester is not None
             )
             return cached_command_handler
 

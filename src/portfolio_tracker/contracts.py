@@ -1,10 +1,12 @@
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 MAX_COMMENT_LENGTH = 200
+MAX_RATIONALE_LENGTH = 280
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
@@ -49,6 +51,7 @@ class StockData(BaseModel):
     revenue_growth: float | None = None
     recommendation_key: str | None = None
     sector: str | None = None
+    country: str | None = None
     free_cash_flow: float | None = None
     operating_cash_flow: float | None = None
     return_on_equity: float | None = None
@@ -123,21 +126,11 @@ class StockEvaluation(BaseModel):
     @field_validator("comment", mode="before")
     @classmethod
     def _normalize_comment(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("Le commentaire doit être une chaîne de caractères.")
-        normalized = " ".join(value.split())
-        if not normalized:
-            raise ValueError("Le commentaire ne peut pas être vide.")
-        if len(normalized) <= MAX_COMMENT_LENGTH:
-            return normalized
-        limit = MAX_COMMENT_LENGTH - 1
-        truncated = normalized[:limit]
-        # Évite de couper un mot au milieu lorsqu'un espace est disponible avant la limite.
-        if normalized[limit] != " " and " " in truncated:
-            candidate = truncated.rsplit(" ", 1)[0].rstrip(" ,;:-")
-            if candidate:
-                return f"{candidate}…"
-        return f"{truncated.rstrip()}…"
+        return _normalize_bounded_text(
+            value,
+            max_length=MAX_COMMENT_LENGTH,
+            field_name="Le commentaire",
+        )
 
     @model_validator(mode="after")
     def _validate_score_verdict_coherence(self) -> Self:
@@ -168,6 +161,24 @@ class StockEvaluation(BaseModel):
     @property
     def decision_label(self) -> str:
         return format_verdict(self.verdict)
+
+
+def _normalize_bounded_text(value: Any, *, max_length: int, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} doit être une chaîne de caractères.")
+    normalized = " ".join(value.split())
+    if not normalized:
+        raise ValueError(f"{field_name} ne peut pas être vide.")
+    if len(normalized) <= max_length:
+        return normalized
+    limit = max_length - 1
+    truncated = normalized[:limit]
+    # Évite de couper un mot au milieu lorsqu'un espace est disponible avant la limite.
+    if normalized[limit] != " " and " " in truncated:
+        candidate = truncated.rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if candidate:
+            return f"{candidate}…"
+    return f"{truncated.rstrip()}…"
 
 
 def _require_non_empty_str(value: Any, *, field_name: str = "Ce champ") -> str:
@@ -453,3 +464,100 @@ class StockCatalogStore(Protocol):
     def delete_entry(self, symbol: str) -> None: ...
 
     def list_symbols(self) -> set[str]: ...
+
+
+class SuggestPositionContext(BaseModel):
+    """Contexte non confidentiel transmis pour chaque titre détenu ou en watchlist."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    weight_pct: float | None = None
+    sector: str | None = None
+    country: str | None = None
+    currency: str | None = None
+    score: int | None = None
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("weight_pct", "score", mode="before")
+    @classmethod
+    def _reject_bool_values(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="La valeur numérique")
+
+
+class DiversificationIdea(BaseModel):
+    """Proposition d'action pour diversifier le portefeuille."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str
+    name: str
+    sector: str
+    rationale: str
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("name", "sector", mode="before")
+    @classmethod
+    def _validate_non_empty_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _normalize_rationale(cls, value: Any) -> str:
+        return _normalize_bounded_text(
+            value,
+            max_length=MAX_RATIONALE_LENGTH,
+            field_name="La justification",
+        )
+
+
+class DiversificationSuggestions(BaseModel):
+    """Lot de exactement 3 propositions distinctes de diversification."""
+
+    model_config = ConfigDict(frozen=True)
+
+    ideas: list[DiversificationIdea]
+    model: str
+    sources: list[str] = Field(default_factory=list)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, value: Any) -> str:
+        return _require_non_empty_str(value, field_name="model")
+
+    @model_validator(mode="after")
+    def _validate_ideas(self) -> Self:
+        if len(self.ideas) != 3:
+            raise ValueError(
+                "Exactement 3 propositions de diversification sont attendues "
+                f"(reçu : {len(self.ideas)})."
+            )
+        seen: set[str] = set()
+        for idea in self.ideas:
+            if idea.symbol in seen:
+                raise ValueError(
+                    f"Symbole en doublon dans les propositions de diversification : '{idea.symbol}'."
+                )
+            seen.add(idea.symbol)
+        return self
+
+
+class StockSuggester(Protocol):
+    """Contrat d'interface pour tout fournisseur de suggestions de diversification."""
+
+    def suggest_diversification(
+        self,
+        *,
+        held_positions: Sequence[SuggestPositionContext],
+        watchlist_positions: Sequence[SuggestPositionContext],
+        strategy: str,
+        max_position_pct: float,
+    ) -> DiversificationSuggestions: ...

@@ -1337,7 +1337,8 @@ def test_webhook_recovers_evaluator_after_initial_degraded_mode(
     fake_evaluator = _FakeContextEvaluator()
     evaluator_available = False
 
-    def _dynamic_evaluator() -> Any:
+    def _dynamic_evaluator(*args: Any, **kwargs: Any) -> Any:
+        _ = (args, kwargs)
         if not evaluator_available:
             raise EvaluationError("Clé API Gemini absente")
         return fake_evaluator
@@ -2810,3 +2811,284 @@ def test_webhook_eval_avoids_duplicate_gcs_reads_and_skips_fx_catalog_lookup(
     assert len(telegram.sent_messages) == 2
     assert telegram.sent_messages[0][1] == "⏳ Évaluation en cours pour NVDA..."
     assert "NVDA" in telegram.sent_messages[1][1]
+
+
+@pytest.mark.parametrize("background_eval", [False, True])
+def test_webhook_suggest_sends_ack_typing_and_suggestions_read_only(
+    monkeypatch: pytest.MonkeyPatch,
+    background_eval: bool,
+) -> None:
+    from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
+
+    class _FakeSuggester:
+        def __init__(self) -> None:
+            self.calls: int = 0
+
+        def suggest_diversification(
+            self,
+            *,
+            held_positions: Sequence[Any],
+            watchlist_positions: Sequence[Any],
+            strategy: str,
+            max_position_pct: float,
+        ) -> DiversificationSuggestions:
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            self.calls += 1
+            return DiversificationSuggestions(
+                ideas=[
+                    DiversificationIdea(
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        rationale="Exposition défensive.",
+                    ),
+                    DiversificationIdea(
+                        symbol="ASML.AS",
+                        name="ASML",
+                        sector="Tech EU",
+                        rationale="Leader lithographie.",
+                    ),
+                    DiversificationIdea(
+                        symbol="MC.PA",
+                        name="LVMH",
+                        sector="Luxe",
+                        rationale="Luxe mondial.",
+                    ),
+                ],
+                model="gemini-2.5-flash",
+            )
+
+    monkeypatch.setenv(
+        WEBHOOK_BACKGROUND_EVAL_ENV_VAR,
+        "true" if background_eval else "false",
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+        }
+    )
+    suggester = _FakeSuggester()
+    telegram = _FakeTelegramClient()
+    secret = "suggest-webhook-secret"
+
+    app = create_app(
+        store=store,
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        suggester=suggester,
+        telegram_client=telegram,
+        webhook_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/telegram/webhook",
+        headers={TELEGRAM_SECRET_HEADER: secret},
+        json=_telegram_update("1001", "suggest", update_id=7701),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert suggester.calls == 1
+    assert store.save_calls == []
+    assert ("1001", "typing") in telegram.sent_actions
+    assert len(telegram.sent_messages) == 2
+    assert telegram.sent_messages[0] == (
+        "1001",
+        "⏳ Recherche de 3 idées de diversification en cours...",
+    )
+    assert "JNJ" in telegram.sent_messages[1][1]
+    assert "Pour suivre : watch <SYMBOL> | Pour acheter : buy <SYMBOL> <QTY>" in telegram.sent_messages[1][1]
+
+
+def test_lazy_gemini_evaluator_receives_market_data_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
+
+    class _FakeGeminiEvaluatorAndSuggester(_FakeContextEvaluator):
+        def __init__(self, *, market_data: Any = None) -> None:
+            super().__init__()
+            self.market_data = market_data
+            self.suggest_calls: int = 0
+
+        def suggest_diversification(
+            self,
+            *,
+            held_positions: Sequence[Any],
+            watchlist_positions: Sequence[Any],
+            strategy: str,
+            max_position_pct: float,
+        ) -> DiversificationSuggestions:
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            self.suggest_calls += 1
+            return DiversificationSuggestions(
+                ideas=[
+                    DiversificationIdea(
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        rationale="Exposition défensive.",
+                    ),
+                    DiversificationIdea(
+                        symbol="ASML.AS",
+                        name="ASML",
+                        sector="Tech EU",
+                        rationale="Leader lithographie.",
+                    ),
+                    DiversificationIdea(
+                        symbol="MC.PA",
+                        name="LVMH",
+                        sector="Luxe",
+                        rationale="Luxe mondial.",
+                    ),
+                ],
+                model="gemini-test",
+            )
+
+    init_kwargs: list[dict[str, Any]] = []
+    created_instances: list[_FakeGeminiEvaluatorAndSuggester] = []
+
+    def _fake_gemini_factory(*args: Any, **kwargs: Any) -> _FakeGeminiEvaluatorAndSuggester:
+        assert args == ()
+        init_kwargs.append(kwargs)
+        instance = _FakeGeminiEvaluatorAndSuggester(market_data=kwargs.get("market_data"))
+        created_instances.append(instance)
+        return instance
+
+    monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _fake_gemini_factory)
+
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
+    fake_market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
+        }
+    )
+    telegram = _FakeTelegramClient()
+    secret = "lazy-gemini-market-data-secret"
+
+    app = create_app(
+        store=store,
+        market_data=fake_market_data,
+        telegram_client=telegram,
+        webhook_secret=secret,
+    )
+    client = TestClient(app)
+    headers = {TELEGRAM_SECRET_HEADER: secret}
+
+    resp_eval = client.post(
+        "/telegram/webhook",
+        headers=headers,
+        json=_telegram_update("1001", "eval NVDA", update_id=7801),
+    )
+    assert resp_eval.status_code == 200
+    assert len(init_kwargs) == 1
+    assert init_kwargs[0].get("market_data") is fake_market_data
+    assert created_instances[0].market_data is fake_market_data
+    assert [sym for sym, _ in created_instances[0].calls] == ["NVDA"]
+
+    # L'instance exposant suggest_diversification doit être réutilisée sans nouvelle instanciation.
+    resp_suggest = client.post(
+        "/telegram/webhook",
+        headers=headers,
+        json=_telegram_update("1001", "suggest", update_id=7802),
+    )
+    assert resp_suggest.status_code == 200
+    assert len(init_kwargs) == 1
+    assert created_instances[0].suggest_calls == 1
+    assert any("JNJ" in msg for _, msg in telegram.sent_messages)
+
+
+def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
+
+    class _FakeGeminiSuggester:
+        def __init__(self, *, market_data: Any = None) -> None:
+            self.market_data = market_data
+            self.suggest_calls: int = 0
+
+        def suggest_diversification(
+            self,
+            *,
+            held_positions: Sequence[Any],
+            watchlist_positions: Sequence[Any],
+            strategy: str,
+            max_position_pct: float,
+        ) -> DiversificationSuggestions:
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            self.suggest_calls += 1
+            return DiversificationSuggestions(
+                ideas=[
+                    DiversificationIdea(
+                        symbol="ASML.AS",
+                        name="ASML",
+                        sector="Tech EU",
+                        rationale="Leader lithographie.",
+                    ),
+                    DiversificationIdea(
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        rationale="Exposition défensive.",
+                    ),
+                    DiversificationIdea(
+                        symbol="MC.PA",
+                        name="LVMH",
+                        sector="Luxe",
+                        rationale="Luxe mondial.",
+                    ),
+                ],
+                model="gemini-test",
+            )
+
+    init_kwargs: list[dict[str, Any]] = []
+    created_instances: list[_FakeGeminiSuggester] = []
+
+    def _fake_gemini_factory(*args: Any, **kwargs: Any) -> _FakeGeminiSuggester:
+        assert args == ()
+        init_kwargs.append(kwargs)
+        instance = _FakeGeminiSuggester(market_data=kwargs.get("market_data"))
+        created_instances.append(instance)
+        return instance
+
+    monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _fake_gemini_factory)
+
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
+    fake_market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+        }
+    )
+    # _FakeContextEvaluator n'expose pas suggest_diversification : _get_suggester() doit
+    # instancier GeminiStockEvaluator(market_data=fake_market_data).
+    custom_evaluator = _FakeContextEvaluator()
+    telegram = _FakeTelegramClient()
+    secret = "lazy-suggester-market-data-secret"
+
+    app = create_app(
+        store=store,
+        market_data=fake_market_data,
+        evaluator=custom_evaluator,
+        telegram_client=telegram,
+        webhook_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/telegram/webhook",
+        headers={TELEGRAM_SECRET_HEADER: secret},
+        json=_telegram_update("1001", "suggest", update_id=7803),
+    )
+    assert response.status_code == 200
+    assert len(init_kwargs) == 1
+    assert init_kwargs[0].get("market_data") is fake_market_data
+    assert created_instances[0].market_data is fake_market_data
+    assert created_instances[0].suggest_calls == 1
+    assert any("ASML.AS" in msg for _, msg in telegram.sent_messages)

@@ -9,13 +9,23 @@ La commande est strictement **en lecture seule** : elle ne modifie jamais `prefe
 Pour protéger la confidentialité patrimoniale, **aucune donnée absolue ou personnelle n'est transmise à Gemini** :
 - **Interdit dans le prompt** : nombre d'actions (`shares`), PRU (`avg_cost`), liquidités (`cash`), valeur totale en devise, nom du profil (`name`), `telegram_chat_id`.
 - **Autorisé dans le prompt** (strictement suffisant pour diversifier) :
-  - La liste des symboles détenus avec leur **poids relatif en `%`** (ex. `NVDA (28.5%)`, `AAPL (19.2%)`), ou la simple liste des symboles si la valorisation est indisponible.
-  - La liste des symboles déjà suivis en **watchlist** (`shares == 0`) afin de les exclure des propositions.
+  - La liste des symboles détenus avec leur **poids relatif en `%`** (ex. `NVDA (28.5%)`, `AAPL (19.2%)`), enrichie si disponible depuis le **catalogue GCS** (`CatalogEntry`) / `StockData` avec `sector`, `country`, `currency` et la dernière note globale (`score`), ou la simple liste des symboles si la valorisation/catalogue est indisponible.
+  - La liste des symboles déjà suivis en **watchlist** (`shares == 0`) afin de les exclure des propositions (avec `sector` / `country` / `score` si présents dans le catalogue).
   - La stratégie textuelle du profil (`profile.strategy`) et la limite `max_position_pct`.
 
-## 3. Contrats métier (`src/portfolio_tracker/contracts.py`)
-Modèles Pydantic immuables (`ConfigDict(frozen=True)`) :
+## 3. Contrats métier (`src/portfolio_tracker/contracts.py` & `market_data.py`)
+- **Enrichissement `StockData` (`contracts.py` & `market_data.py`)** :
+  - Ajouter `country: str | None = None` sur `StockData` (rétrocompatible avec les entrées déjà en cache JSON / catalogue GCS).
+  - Extraire `country=_extract_optional_text(info.get("country"))` depuis `yfinance` dans `market_data.py`.
+- Modèles Pydantic immuables (`ConfigDict(frozen=True)`) :
 
+- **`SuggestPositionContext`** (contexte non confidentiel transmis pour chaque titre détenu ou en watchlist) :
+  - `symbol: str` — validé via `normalize_symbol`.
+  - `weight_pct: float | None = None` — poids relatif dans le portefeuille (`None` pour la watchlist ou si valorisation indisponible).
+  - `sector: str | None = None` — secteur issu du catalogue / `StockData`.
+  - `country: str | None = None` — pays issu du catalogue / `StockData`.
+  - `currency: str | None = None` — devise de cotation.
+  - `score: int | None = None` — dernière note globale issue du catalogue GCS (`StockEvaluation.score`), si disponible.
 - **`DiversificationIdea`** :
   - `symbol: str` — validé et normalisé via `normalize_symbol` (`SYMBOL_PATTERN`).
   - `name: str` — nom de l'entreprise (chaîne non vide).
@@ -31,8 +41,8 @@ Modèles Pydantic immuables (`ConfigDict(frozen=True)`) :
       def suggest_diversification(
           self,
           *,
-          held_positions: Sequence[tuple[str, float | None]],
-          watchlist_symbols: Sequence[str],
+          held_positions: Sequence[SuggestPositionContext],
+          watchlist_positions: Sequence[SuggestPositionContext],
           strategy: str,
           max_position_pct: float,
       ) -> DiversificationSuggestions: ...
@@ -57,7 +67,7 @@ Réutilise la couche HTTP sécurisée (`http_post_json`), la résolution de clé
 - **Comportement** :
   1. Vérifie que `suggester` est configuré (sinon message clair invitant à vérifier `GEMINI_API_KEY`).
   2. Sépare les positions détenues (`shares > 0`) et la watchlist (`shares == 0`).
-  3. Si des positions sont détenues, calcule les poids `%` en s'appuyant d'abord sur les cours `StockData` déjà présents dans le catalogue GCS (étape 7), avec repli sur `market_data` si un titre manque ; en cas d'erreur marché, **dégradation gracieuse** vers `(symbol, None)` sans bloquer la commande.
+  3. Enrichit les positions détenues et la watchlist avec les entrées disponibles dans le **catalogue GCS** (`sector`, `country`, `currency`, `score`). Si des positions sont détenues, calcule les poids `%` en s'appuyant d'abord sur les cours `StockData` déjà présents dans le catalogue GCS (étape 7), avec repli sur `market_data` si un titre manque ; en cas d'erreur marché, **dégradation gracieuse** vers `weight_pct=None` sans bloquer la commande.
   4. Appelle `suggester.suggest_diversification(...)` sans transmettre aucune quantité ni montant.
   5. Formate et renvoie un message Telegram lisible listant les 3 idées :
      - Symbole, nom, secteur et justification.
@@ -65,8 +75,9 @@ Réutilise la couche HTTP sécurisée (`http_post_json`), la résolution de clé
 - **`help`** : ajoute `• suggest — Proposer 3 nouvelles actions pour diversifier le portefeuille`.
 
 ## 6. Critères d'acceptation
-- Tests unitaires isolés (`tests/test_evaluator.py`, `tests/test_telegram_bot.py`, `tests/test_web.py`) vérifiant :
-  - **Confidentialité** : le prompt envoyé à Gemini ne contient jamais `shares`, `avg_cost`, `cash`, `name` du profil ni `telegram_chat_id` (uniquement symboles, poids `%`, stratégie et `max_position_pct`).
+- Tests unitaires isolés (`tests/test_contracts.py`, `tests/test_market_data.py`, `tests/test_evaluator.py`, `tests/test_telegram_bot.py`, `tests/test_web.py`) vérifiant :
+  - **`StockData.country`** : extraction depuis `yfinance` (`info.get("country")`) et rétrocompatibilité (`None` par défaut si absent du JSON).
+  - **Confidentialité** : le prompt envoyé à Gemini ne contient jamais `shares`, `avg_cost`, `cash`, `name` du profil ni `telegram_chat_id` (uniquement symboles, poids `%`, métadonnées catalogue `sector`/`country`/`currency`/`score`, stratégie et `max_position_pct`).
   - **Exclusion stricte** : toute proposition déjà dans le portefeuille ou la watchlist est rejetée et déclenche le retry de validation.
   - **Robustesse** : gestion d'un portefeuille vide (propositions basées sur `strategy`), dégradation gracieuse si `yfinance` échoue sur les poids, erreurs Gemini sanitisées (`401`/`403`/`429`/timeout).
   - **Lecture seule** : `suggest` n'appelle jamais `store.save_preferences(...)`.

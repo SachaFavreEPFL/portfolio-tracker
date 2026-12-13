@@ -2398,3 +2398,298 @@ def test_handler_eval_valuation_not_found_suggests_remove_for_watchlist_symbol()
     assert "BADWL" in reply
     assert "remove BADWL" in reply
     assert "sell BADWL" not in reply
+
+
+# ---------------------------------------------------------------------------
+# Commande suggest (propositions de diversification via Gemini)
+# ---------------------------------------------------------------------------
+
+
+class _FakeSuggester:
+    """Faux StockSuggester enregistrant exactement les arguments reçus."""
+
+    def __init__(
+        self,
+        suggestions: Any = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
+
+        self.calls: list[dict[str, Any]] = []
+        self._error = error
+        self._suggestions = suggestions or DiversificationSuggestions(
+            ideas=[
+                DiversificationIdea(
+                    symbol="JNJ",
+                    name="Johnson & Johnson",
+                    sector="Santé",
+                    rationale="Exposition défensive peu corrélée aux semi-conducteurs.",
+                ),
+                DiversificationIdea(
+                    symbol="ASML.AS",
+                    name="ASML Holding",
+                    sector="Équipement semi-conducteurs",
+                    rationale="Leader européen sur la lithographie EUV.",
+                ),
+                DiversificationIdea(
+                    symbol="MC.PA",
+                    name="LVMH",
+                    sector="Consommation discrétionnaire",
+                    rationale="Diversification européenne sur le luxe mondial.",
+                ),
+            ],
+            model="gemini-2.5-flash",
+            sources=["Reuters (https://reuters.com/markets)"],
+        )
+
+    def suggest_diversification(
+        self,
+        *,
+        held_positions: Any,
+        watchlist_positions: Any,
+        strategy: str,
+        max_position_pct: float,
+    ) -> Any:
+        self.calls.append(
+            {
+                "held_positions": list(held_positions),
+                "watchlist_positions": list(watchlist_positions),
+                "strategy": strategy,
+                "max_position_pct": max_position_pct,
+            }
+        )
+        if self._error is not None:
+            raise self._error
+        return self._suggestions
+
+
+def test_handler_help_includes_suggest_and_rejects_suggest_arguments() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    suggester = _FakeSuggester()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=suggester,
+    )
+
+    help_reply = handler.handle_update(_make_update("123456", "help"))
+    assert help_reply is not None
+    assert "• suggest — Proposer 3 nouvelles actions pour diversifier le portefeuille" in help_reply
+
+    bad_reply = handler.handle_update(_make_update("123456", "suggest NVDA"))
+    assert bad_reply == "Syntaxe attendue : suggest"
+    assert handler.get_ack_message(_make_update("123456", "suggest NVDA")) is None
+    assert suggester.calls == []
+    assert store.saved_calls == []
+
+
+def test_handler_suggest_unconfigured_and_ack_message() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    handler_without = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=None,
+    )
+    assert handler_without.get_ack_message(_make_update("123456", "suggest")) is None
+    reply_without = handler_without.handle_update(_make_update("123456", "suggest"))
+    assert reply_without is not None
+    assert "GEMINI_API_KEY" in reply_without
+
+    handler_with = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=_FakeSuggester(),
+    )
+    assert (
+        handler_with.get_ack_message(_make_update("123456", "suggest"))
+        == "⏳ Recherche de 3 idées de diversification en cours..."
+    )
+    assert (
+        handler_with.get_ack_message(_make_update("123456", "/suggest"))
+        == "⏳ Recherche de 3 idées de diversification en cours..."
+    )
+
+
+def test_handler_suggest_is_read_only_enriches_from_catalog_and_protects_privacy(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 4, 1, 10, 0, tzinfo=UTC)
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="NVDA",
+            stock=StockData(
+                symbol="NVDA",
+                name="NVIDIA",
+                price=150.0,
+                currency="USD",
+                sector="Technology",
+                country="United States",
+            ),
+            evaluation=_make_evaluation("NVDA", 85),
+            updated_at=now,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(
+                symbol="AAPL",
+                name="Apple",
+                price=200.0,
+                currency="USD",
+                sector="Consumer Electronics",
+                country="United States",
+            ),
+            evaluation=_make_evaluation("AAPL", 72),
+            updated_at=now,
+        )
+    )
+
+    profile = _make_profile(
+        name="Confidentiel Dupont",
+        chat_id="998877",
+        cash=12345.67,
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=17.25, avg_cost=91.43),
+            PortfolioPosition(symbol="AAPL", shares=0.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider()
+
+    captured_prompt: list[str] = []
+
+    def fake_gemini_http(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured_prompt.append(payload["contents"][0]["parts"][0]["text"])
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "text": (
+                                    '{"ideas": ['
+                                    '{"symbol": "JNJ", "name": "Johnson & Johnson", "sector": "Santé", "rationale": "Santé défensive."},'
+                                    '{"symbol": "ASML.AS", "name": "ASML", "sector": "Tech EU", "rationale": "Lithographie."},'
+                                    '{"symbol": "MC.PA", "name": "LVMH", "sector": "Luxe", "rationale": "Luxe mondial."}'
+                                    "]}"
+                                )
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    suggester = GeminiStockEvaluator(
+        api_key="AIza_FAKE_TEST_KEY",
+        http_client=fake_gemini_http,
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        suggester=suggester,
+        catalog_store=catalog_store,
+        clock=lambda: now,
+    )
+
+    reply = handler.handle_update(_make_update("998877", "/suggest"))
+    assert reply is not None
+    assert "JNJ" in reply
+    assert "ASML.AS" in reply
+    assert "MC.PA" in reply
+    assert "Pour suivre : watch <SYMBOL> | Pour acheter : buy <SYMBOL> <QTY>" in reply
+
+    # Lecture seule stricte : aucune écriture dans preferences.json
+    assert store.saved_calls == []
+    # Utilisation du catalogue GCS : aucun appel yfinance requis pour NVDA
+    assert market_data.calls == []
+
+    # Confidentialité stricte du prompt envoyé à Gemini
+    assert len(captured_prompt) == 1
+    prompt = captured_prompt[0]
+    for forbidden in ("17.25", "91.43", "12345.67", "Confidentiel Dupont", "998877"):
+        assert forbidden not in prompt
+    assert "NVDA (poids=17.3%" in prompt
+    assert "Technology" in prompt
+    assert "United States" in prompt
+    assert "note=85/100" in prompt
+    assert "AAPL" in prompt
+
+
+def test_handler_suggest_degrades_gracefully_when_market_data_fails_and_supports_empty_portfolio() -> None:
+    # 1. Erreur marché sur les poids -> weight_pct=None sans bloquer
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    failing_market = _FakeMarketDataProvider(
+        errors={"NVDA": MarketDataError("Yahoo Finance indisponible")}
+    )
+    suggester = _FakeSuggester()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=failing_market,
+        suggester=suggester,
+    )
+
+    reply = handler.handle_update(_make_update("123456", "suggest"))
+    assert reply is not None
+    assert "JNJ" in reply
+    assert len(suggester.calls) == 1
+    assert suggester.calls[0]["held_positions"][0].weight_pct is None
+    assert store.saved_calls == []
+
+    # 2. Portefeuille vide -> propositions basées sur strategy
+    empty_profile = _make_profile(chat_id="123456", positions=[])
+    empty_store = _InMemoryStore(PreferencesConfig(profiles=[empty_profile]))
+    empty_suggester = _FakeSuggester()
+    empty_handler = TelegramCommandHandler(
+        store=empty_store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=empty_suggester,
+    )
+    empty_reply = empty_handler.handle_update(_make_update("123456", "suggest"))
+    assert empty_reply is not None
+    assert "JNJ" in empty_reply
+    assert empty_suggester.calls[0]["held_positions"] == []
+    assert empty_suggester.calls[0]["watchlist_positions"] == []
+    assert empty_suggester.calls[0]["strategy"] == "Croissance tech long terme"
+
+
+def test_handler_suggest_handles_gemini_auth_and_generic_errors() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    auth_handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=_FakeSuggester(
+            error=EvaluationError("Erreur HTTP 403 lors de l'appel à l'API Gemini")
+        ),
+    )
+    auth_reply = auth_handler.handle_update(_make_update("123456", "suggest"))
+    assert auth_reply is not None
+    assert "clé API Gemini invalide ou non autorisée" in auth_reply
+
+    generic_handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=_FakeSuggester(error=EvaluationError("Timeout réseau")),
+    )
+    generic_reply = generic_handler.handle_update(_make_update("123456", "suggest"))
+    assert generic_reply is not None
+    assert "❌ Impossible de générer des suggestions pour le moment" in generic_reply
