@@ -438,6 +438,8 @@ def test_handler_help_and_start_without_slash_and_with_slash_fallback() -> None:
         reply = handler.handle_update(_make_update(123456, cmd))
         assert reply is not None
         assert "• display" in reply
+        assert "• watch <SYMBOL> — Ajouter une action à la watchlist (ex. watch NVDA)" in reply
+        assert "• remove <SYMBOL> — Retirer une action de la watchlist (ex. remove NVDA)" in reply
         assert "• buy <SYMBOL> <QTY>" in reply
         assert "• sell <SYMBOL> <QTY>" in reply
         assert "• eval [SYMBOL]" in reply
@@ -446,6 +448,8 @@ def test_handler_help_and_start_without_slash_and_with_slash_fallback() -> None:
             in reply
         )
         assert "/display" not in reply
+        assert "/watch" not in reply
+        assert "/remove" not in reply
         assert "/buy" not in reply
         assert "/sell" not in reply
         assert "/eval" not in reply
@@ -577,10 +581,26 @@ def test_handler_sell_partial_and_full_deletion_and_errors() -> None:
     assert store.config.profiles[0].snapshot.positions[0].shares == 2.5
     assert store.config.profiles[0].snapshot.updated_at == fixed_now
 
-    # Vente totale -> suppression de la position
+    # Vente totale -> conservation en watchlist (shares=0.0, avg_cost=None)
     reply_full = handler.handle_update(_make_update(123456, "sell NVDA 2.5"))
-    assert reply_full == "✅ Vente enregistrée : -2.5 NVDA (restant : 0 actions)"
-    assert store.config.profiles[0].snapshot.positions == []
+    assert reply_full == (
+        "✅ Vente enregistrée : -2.5 NVDA "
+        "(position soldée, conservée en watchlist — remove NVDA pour la retirer)."
+    )
+    assert len(store.config.profiles[0].snapshot.positions) == 1
+    sold_pos = store.config.profiles[0].snapshot.positions[0]
+    assert sold_pos.symbol == "NVDA"
+    assert sold_pos.shares == 0.0
+    assert sold_pos.avg_cost is None
+
+    # Refus de vente sur un titre uniquement en watchlist (shares == 0)
+    saved_count_before = len(store.saved_calls)
+    reply_watchlist = handler.handle_update(_make_update(123456, "sell NVDA 1"))
+    assert reply_watchlist == (
+        "Impossible de vendre NVDA : aucune action détenue (en watchlist). "
+        "Utilisez remove NVDA pour le retirer."
+    )
+    assert len(store.saved_calls) == saved_count_before
 
 
 @pytest.mark.parametrize(
@@ -1300,6 +1320,8 @@ def test_handler_rejects_invalid_symbols_for_buy_sell_eval_and_ack(bad_symbol: s
     evaluator = _FakeContextualEvaluator()
     handler = TelegramCommandHandler(store=store, market_data=market_data, evaluator=evaluator)
 
+    assert handler.handle_update(_make_update(123456, f"watch {bad_symbol}")) == INVALID_SYMBOL_MESSAGE
+    assert handler.handle_update(_make_update(123456, f"remove {bad_symbol}")) == INVALID_SYMBOL_MESSAGE
     assert handler.handle_update(_make_update(123456, f"buy {bad_symbol} 1")) == INVALID_SYMBOL_MESSAGE
     assert handler.handle_update(_make_update(123456, f"sell {bad_symbol} 1")) == INVALID_SYMBOL_MESSAGE
     assert handler.handle_update(_make_update(123456, f"eval {bad_symbol}")) == INVALID_SYMBOL_MESSAGE
@@ -2168,3 +2190,211 @@ def test_prepare_and_handle_prepared_update_avoids_duplicate_reads() -> None:
     assert catalog.get_calls.count("NVDA") == 1
     assert catalog.get_calls.count("AAPL") == 1
     assert catalog.get_calls.count("MSFT") == 1
+
+
+
+# ---------------------------------------------------------------------------
+# Gestion de la watchlist (Étape 9) : watch, remove, buy/sell/display/erreur
+# ---------------------------------------------------------------------------
+
+
+def test_handler_watch_nominal_idempotent_and_already_held() -> None:
+    fixed_now = datetime(2026, 4, 21, 9, 30, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=3.0, avg_cost=180.0),
+            PortfolioPosition(symbol="MSFT", shares=0.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]), version_token="v-watch")
+    handler = TelegramCommandHandler(store=store, clock=lambda: fixed_now)
+
+    # Ajout nominal avec normalisation de casse et suffixe
+    reply_add = handler.handle_update(_make_update(123456, "watch mc.pa"))
+    assert reply_add == "👀 MC.PA ajouté à la watchlist."
+    assert len(store.saved_calls) == 1
+    saved_cfg, token = store.saved_calls[0]
+    assert token == "v-watch"
+    saved_profile = saved_cfg.profiles[0]
+    assert saved_profile.snapshot.updated_at == fixed_now
+    mc_pos = next(p for p in saved_profile.snapshot.positions if p.symbol == "MC.PA")
+    assert mc_pos.shares == 0.0
+    assert mc_pos.avg_cost is None
+
+    # Idempotence si déjà en watchlist (shares == 0) : aucune sauvegarde
+    reply_dup = handler.handle_update(_make_update(123456, "watch msft"))
+    assert reply_dup == "ℹ️ MSFT est déjà dans votre watchlist."
+    assert len(store.saved_calls) == 1
+
+    # Conservation intacte si déjà détenu (shares > 0) : aucune sauvegarde
+    reply_held = handler.handle_update(_make_update(123456, "watch AAPL"))
+    assert reply_held == "ℹ️ AAPL est déjà en portefeuille (3 actions) et suivi automatiquement."
+    assert len(store.saved_calls) == 1
+    aapl_pos = next(p for p in store.config.profiles[0].snapshot.positions if p.symbol == "AAPL")
+    assert aapl_pos.shares == 3.0
+    assert aapl_pos.avg_cost == 180.0
+
+
+@pytest.mark.parametrize(
+    "bad_command",
+    [
+        "watch",
+        "watch NVDA extra",
+        "watch NVDA AAPL",
+    ],
+)
+def test_handler_watch_invalid_syntax_does_not_save(bad_command: str) -> None:
+    store = _InMemoryStore(PreferencesConfig(profiles=[_make_profile(chat_id="123456")]))
+    handler = TelegramCommandHandler(store=store)
+
+    reply = handler.handle_update(_make_update(123456, bad_command))
+    assert reply == "Syntaxe attendue : watch <SYMBOL> (ex. watch NVDA)"
+    assert store.saved_calls == []
+
+
+def test_handler_remove_nominal_held_refusal_and_absent() -> None:
+    fixed_now = datetime(2026, 4, 21, 10, 15, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=4.0, avg_cost=175.0),
+            PortfolioPosition(symbol="NVDA", shares=0.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]), version_token="v-remove")
+    handler = TelegramCommandHandler(store=store, clock=lambda: fixed_now)
+
+    # Refus si le titre est encore détenu (shares > 0)
+    reply_held = handler.handle_update(_make_update(123456, "remove aapl"))
+    assert reply_held == (
+        "Impossible de retirer AAPL : vous détenez encore 4 actions. "
+        "Vendez d'abord avec : sell AAPL 4"
+    )
+    assert store.saved_calls == []
+
+    # Erreur si le symbole est absent du snapshot
+    reply_absent = handler.handle_update(_make_update(123456, "remove TSLA"))
+    assert reply_absent == "Impossible de retirer TSLA : absent du portefeuille et de la watchlist."
+    assert store.saved_calls == []
+
+    # Suppression nominale d'un titre en watchlist (shares == 0)
+    reply_ok = handler.handle_update(_make_update(123456, "remove nvda"))
+    assert reply_ok == "🗑️ NVDA retiré de la watchlist."
+    assert len(store.saved_calls) == 1
+    saved_cfg, token = store.saved_calls[0]
+    assert token == "v-remove"
+    saved_profile = saved_cfg.profiles[0]
+    assert saved_profile.snapshot.updated_at == fixed_now
+    assert [p.symbol for p in saved_profile.snapshot.positions] == ["AAPL"]
+
+
+@pytest.mark.parametrize(
+    "bad_command",
+    [
+        "remove",
+        "remove NVDA extra",
+        "remove NVDA AAPL",
+    ],
+)
+def test_handler_remove_invalid_syntax_does_not_save(bad_command: str) -> None:
+    store = _InMemoryStore(PreferencesConfig(profiles=[_make_profile(chat_id="123456")]))
+    handler = TelegramCommandHandler(store=store)
+
+    reply = handler.handle_update(_make_update(123456, bad_command))
+    assert reply == "Syntaxe attendue : remove <SYMBOL> (ex. remove NVDA)"
+    assert store.saved_calls == []
+
+
+def test_handler_buy_on_watchlist_position_upgrades_without_duplicate() -> None:
+    fixed_now = datetime(2026, 4, 21, 11, 0, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=0.0),
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]), version_token="v-buy-wl")
+    handler = TelegramCommandHandler(store=store, clock=lambda: fixed_now)
+
+    reply = handler.handle_update(_make_update(123456, "buy nvda 3"))
+    assert reply == "✅ Achat enregistré : +3 NVDA (nouveau total : 3 actions)"
+    assert len(store.saved_calls) == 1
+    assert store.saved_calls[0][1] == "v-buy-wl"
+    positions = store.config.profiles[0].snapshot.positions
+    nvda_positions = [p for p in positions if p.symbol == "NVDA"]
+    assert len(nvda_positions) == 1
+    assert nvda_positions[0].shares == 3.0
+
+
+def test_format_portfolio_snapshot_separates_held_and_watchlist_sections() -> None:
+    # 1. Portefeuille mixte : détenus + watchlist + liquidités
+    mixed_profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=120.0),
+            PortfolioPosition(symbol="AAPL", shares=0.0),
+            PortfolioPosition(symbol="MC.PA", shares=0.0),
+        ],
+        cash=250.0,
+    )
+    mixed_text = format_portfolio_snapshot(mixed_profile)
+    assert "NVDA — 5 actions | PRU : 120.00" in mixed_text
+    assert "👀 Watchlist :" in mixed_text
+    held_idx = mixed_text.index("NVDA — 5 actions")
+    wl_idx = mixed_text.index("👀 Watchlist :")
+    cash_idx = mixed_text.index("Liquidités : 250.00")
+    assert held_idx < wl_idx < cash_idx
+    assert "AAPL" in mixed_text[wl_idx:cash_idx]
+    assert "MC.PA" in mixed_text[wl_idx:cash_idx]
+
+    # 2. Portefeuille uniquement en watchlist (sans liquidités)
+    wl_only_profile = _make_profile(
+        positions=[PortfolioPosition(symbol="TSLA", shares=0.0)],
+        cash=0.0,
+    )
+    wl_only_text = format_portfolio_snapshot(wl_only_profile)
+    assert "Portefeuille vide" not in wl_only_text
+    assert "👀 Watchlist :" in wl_only_text
+    assert "TSLA" in wl_only_text
+    assert "Liquidités" not in wl_only_text
+
+    # 3. Portefeuille uniquement en watchlist avec liquidités
+    wl_cash_profile = _make_profile(
+        positions=[PortfolioPosition(symbol="TSLA", shares=0.0)],
+        cash=150.0,
+    )
+    wl_cash_text = format_portfolio_snapshot(wl_cash_profile)
+    assert "👀 Watchlist :" in wl_cash_text
+    assert "TSLA" in wl_cash_text
+    assert "Liquidités : 150.00" in wl_cash_text
+
+    # 4. Portefeuille uniquement en liquidités (aucune watchlist)
+    cash_only_profile = _make_profile(positions=[], cash=400.0)
+    cash_only_text = format_portfolio_snapshot(cash_only_profile)
+    assert "Aucune position en actions." in cash_only_text
+    assert "👀 Watchlist :" not in cash_only_text
+    assert "Liquidités : 400.00" in cash_only_text
+
+
+def test_handler_eval_valuation_not_found_suggests_remove_for_watchlist_symbol() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="BADWL", shares=0.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(
+        errors={"BADWL": StockNotFoundError("Ticker introuvable : BADWL")}
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=_FakeContextualEvaluator(),
+    )
+
+    reply = handler.handle_update(_make_update("123456", "eval"))
+    assert reply is not None
+    assert "❌ Impossible de valoriser le portefeuille" in reply
+    assert "BADWL" in reply
+    assert "remove BADWL" in reply
+    assert "sell BADWL" not in reply

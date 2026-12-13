@@ -256,12 +256,33 @@ def format_portfolio_snapshot(profile: PortfolioProfile) -> str:
         lines.append(f"Liquidités : {snapshot.cash:.2f}")
         return "\n".join(lines)
 
-    lines.append("")
-    for position in sorted(snapshot.positions, key=lambda item: item.symbol):
-        avg_cost_suffix = f" | PRU : {position.avg_cost:.2f}" if position.avg_cost is not None else ""
-        lines.append(
-            f"{position.symbol} — {_format_quantity(position.shares)} actions{avg_cost_suffix}"
-        )
+    held_positions = sorted(
+        (pos for pos in snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON),
+        key=lambda item: item.symbol,
+    )
+    watchlist_positions = sorted(
+        (pos for pos in snapshot.positions if pos.shares < ZERO_SHARES_EPSILON),
+        key=lambda item: item.symbol,
+    )
+
+    if held_positions:
+        lines.append("")
+        for position in held_positions:
+            avg_cost_suffix = (
+                f" | PRU : {position.avg_cost:.2f}" if position.avg_cost is not None else ""
+            )
+            lines.append(
+                f"{position.symbol} — {_format_quantity(position.shares)} actions{avg_cost_suffix}"
+            )
+    else:
+        lines.append("")
+        lines.append("Aucune position en actions.")
+
+    if watchlist_positions:
+        lines.append("")
+        lines.append("👀 Watchlist :")
+        for position in watchlist_positions:
+            lines.append(f"• {position.symbol}")
 
     if snapshot.cash > 0:
         lines.append("")
@@ -510,6 +531,12 @@ def _format_valuation_error(profile: PortfolioProfile, exc: Exception) -> str:
     offending = _find_position_in_error(profile, exc)
     if isinstance(exc, StockNotFoundError):
         if offending is not None:
+            if offending.shares < ZERO_SHARES_EPSILON:
+                return (
+                    f"❌ Impossible de valoriser le portefeuille : symbole introuvable sur Yahoo Finance "
+                    f"({offending.symbol}).\n"
+                    f"Vérifie le ticker ou retire-le de la watchlist avec : remove {offending.symbol}"
+                )
             qty = _format_quantity(offending.shares)
             return (
                 f"❌ Impossible de valoriser le portefeuille : symbole introuvable sur Yahoo Finance "
@@ -780,6 +807,10 @@ class TelegramCommandHandler:
             return self._handle_buy(config, profile, version_token, args)
         if command == "sell":
             return self._handle_sell(config, profile, version_token, args)
+        if command == "watch":
+            return self._handle_watch(config, profile, version_token, args)
+        if command == "remove":
+            return self._handle_remove(config, profile, version_token, args)
         if command == "eval":
             return self._handle_eval(
                 profile,
@@ -799,6 +830,8 @@ class TelegramCommandHandler:
                 "• display — Afficher les positions du portefeuille (sans appel marché)",
                 "• buy <SYMBOL> <QTY> — Enregistrer un achat d'actions (ex. buy NVDA 3)",
                 "• sell <SYMBOL> <QTY> — Enregistrer une vente d'actions (ex. sell NVDA 2)",
+                "• watch <SYMBOL> — Ajouter une action à la watchlist (ex. watch NVDA)",
+                "• remove <SYMBOL> — Retirer une action de la watchlist (ex. remove NVDA)",
                 "• eval [SYMBOL] — Évaluer le portefeuille ou une action précise (ex. eval NVDA)",
                 "• seval [SYMBOL] — Évaluation directe en temps réel avec contexte profil (temporaire)",
                 "• help — Afficher cette aide",
@@ -1067,6 +1100,31 @@ class TelegramCommandHandler:
             detailed=explicit_symbol is not None,
         )
 
+    def _save_positions(
+        self,
+        config: PreferencesConfig,
+        profile: PortfolioProfile,
+        version_token: str | int | None,
+        new_positions: list[PortfolioPosition],
+        *,
+        action_label: str,
+        error_message: str,
+    ) -> str | None:
+        """Persiste la liste de positions mise à jour avec horodatage et version_token."""
+        updated_snapshot = PortfolioSnapshot(
+            updated_at=self._clock(),
+            positions=new_positions,
+            cash=profile.snapshot.cash,
+        )
+        updated_profile = profile.model_copy(update={"snapshot": updated_snapshot})
+        updated_config = _replace_profile(config, updated_profile)
+        try:
+            self._store.save_preferences(updated_config, version_token=version_token)
+        except Exception as exc:
+            logger.error("Erreur lors de la sauvegarde après %s : %s", action_label, exc)
+            return error_message
+        return None
+
     def _handle_buy(
         self,
         config: PreferencesConfig,
@@ -1105,19 +1163,16 @@ class TelegramCommandHandler:
         if not updated_existing:
             new_positions.append(PortfolioPosition(symbol=symbol, shares=quantity))
 
-        updated_snapshot = PortfolioSnapshot(
-            updated_at=self._clock(),
-            positions=new_positions,
-            cash=profile.snapshot.cash,
+        save_error = self._save_positions(
+            config,
+            profile,
+            version_token,
+            new_positions,
+            action_label="buy",
+            error_message="Impossible d'enregistrer l'achat pour le moment. Réessayez.",
         )
-        updated_profile = profile.model_copy(update={"snapshot": updated_snapshot})
-        updated_config = _replace_profile(config, updated_profile)
-
-        try:
-            self._store.save_preferences(updated_config, version_token=version_token)
-        except Exception as exc:
-            logger.error("Erreur lors de la sauvegarde après buy : %s", exc)
-            return "Impossible d'enregistrer l'achat pour le moment. Réessayez."
+        if save_error is not None:
+            return save_error
 
         return (
             f"✅ Achat enregistré : +{_format_quantity(quantity)} {symbol} "
@@ -1149,6 +1204,12 @@ class TelegramCommandHandler:
         if existing is None:
             return f"Impossible de vendre {symbol} : position absente du portefeuille."
 
+        if existing.shares < ZERO_SHARES_EPSILON:
+            return (
+                f"Impossible de vendre {symbol} : aucune action détenue (en watchlist). "
+                f"Utilisez remove {symbol} pour le retirer."
+            )
+
         if quantity > existing.shares:
             return (
                 f"Quantité insuffisante pour {symbol} : vous détenez "
@@ -1156,10 +1217,11 @@ class TelegramCommandHandler:
             )
 
         remaining = existing.shares - quantity
+        sold_out = remaining < ZERO_SHARES_EPSILON
         new_positions: list[PortfolioPosition] = []
         for position in profile.snapshot.positions:
             if position.symbol == symbol:
-                if remaining >= ZERO_SHARES_EPSILON:
+                if not sold_out:
                     new_positions.append(
                         PortfolioPosition(
                             symbol=position.symbol,
@@ -1168,28 +1230,125 @@ class TelegramCommandHandler:
                         )
                     )
                 else:
-                    remaining = 0.0
+                    # Conserve le titre en watchlist après vente totale en réinitialisant le PRU.
+                    new_positions.append(
+                        PortfolioPosition(
+                            symbol=position.symbol,
+                            shares=0.0,
+                            avg_cost=None,
+                        )
+                    )
             else:
                 new_positions.append(position)
 
-        updated_snapshot = PortfolioSnapshot(
-            updated_at=self._clock(),
-            positions=new_positions,
-            cash=profile.snapshot.cash,
+        save_error = self._save_positions(
+            config,
+            profile,
+            version_token,
+            new_positions,
+            action_label="sell",
+            error_message="Impossible d'enregistrer la vente pour le moment. Réessayez.",
         )
-        updated_profile = profile.model_copy(update={"snapshot": updated_snapshot})
-        updated_config = _replace_profile(config, updated_profile)
+        if save_error is not None:
+            return save_error
 
-        try:
-            self._store.save_preferences(updated_config, version_token=version_token)
-        except Exception as exc:
-            logger.error("Erreur lors de la sauvegarde après sell : %s", exc)
-            return "Impossible d'enregistrer la vente pour le moment. Réessayez."
+        if sold_out:
+            return (
+                f"✅ Vente enregistrée : -{_format_quantity(quantity)} {symbol} "
+                f"(position soldée, conservée en watchlist — remove {symbol} pour la retirer)."
+            )
 
         return (
             f"✅ Vente enregistrée : -{_format_quantity(quantity)} {symbol} "
             f"(restant : {_format_quantity(remaining)} actions)"
         )
+
+    def _handle_watch(
+        self,
+        config: PreferencesConfig,
+        profile: PortfolioProfile,
+        version_token: str | int | None,
+        args: list[str],
+    ) -> str:
+        if len(args) != 1:
+            return "Syntaxe attendue : watch <SYMBOL> (ex. watch NVDA)"
+
+        symbol = _parse_symbol(args[0])
+        if symbol is None:
+            return INVALID_SYMBOL_MESSAGE
+
+        existing = next(
+            (position for position in profile.snapshot.positions if position.symbol == symbol),
+            None,
+        )
+        if existing is not None:
+            if existing.shares < ZERO_SHARES_EPSILON:
+                return f"ℹ️ {symbol} est déjà dans votre watchlist."
+            return (
+                f"ℹ️ {symbol} est déjà en portefeuille ({_format_quantity(existing.shares)} actions) "
+                "et suivi automatiquement."
+            )
+
+        new_positions = [
+            *profile.snapshot.positions,
+            PortfolioPosition(symbol=symbol, shares=0.0),
+        ]
+        save_error = self._save_positions(
+            config,
+            profile,
+            version_token,
+            new_positions,
+            action_label="watch",
+            error_message="Impossible d'enregistrer l'ajout à la watchlist pour le moment. Réessayez.",
+        )
+        if save_error is not None:
+            return save_error
+
+        return f"👀 {symbol} ajouté à la watchlist."
+
+    def _handle_remove(
+        self,
+        config: PreferencesConfig,
+        profile: PortfolioProfile,
+        version_token: str | int | None,
+        args: list[str],
+    ) -> str:
+        if len(args) != 1:
+            return "Syntaxe attendue : remove <SYMBOL> (ex. remove NVDA)"
+
+        symbol = _parse_symbol(args[0])
+        if symbol is None:
+            return INVALID_SYMBOL_MESSAGE
+
+        existing = next(
+            (position for position in profile.snapshot.positions if position.symbol == symbol),
+            None,
+        )
+        if existing is None:
+            return f"Impossible de retirer {symbol} : absent du portefeuille et de la watchlist."
+
+        if existing.shares >= ZERO_SHARES_EPSILON:
+            qty = _format_quantity(existing.shares)
+            return (
+                f"Impossible de retirer {symbol} : vous détenez encore {qty} actions. "
+                f"Vendez d'abord avec : sell {symbol} {qty}"
+            )
+
+        new_positions = [
+            position for position in profile.snapshot.positions if position.symbol != symbol
+        ]
+        save_error = self._save_positions(
+            config,
+            profile,
+            version_token,
+            new_positions,
+            action_label="remove",
+            error_message="Impossible de retirer le titre de la watchlist pour le moment. Réessayez.",
+        )
+        if save_error is not None:
+            return save_error
+
+        return f"🗑️ {symbol} retiré de la watchlist."
 
 
 class TelegramClient:
