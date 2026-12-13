@@ -48,6 +48,11 @@ class StockData(BaseModel):
     profit_margins: float | None = None
     revenue_growth: float | None = None
     recommendation_key: str | None = None
+    sector: str | None = None
+    free_cash_flow: float | None = None
+    operating_cash_flow: float | None = None
+    return_on_equity: float | None = None
+    earnings_growth: float | None = None
 
     @field_validator("symbol", "name", mode="before")
     @classmethod
@@ -60,6 +65,27 @@ class StockData(BaseModel):
         return cleaned
 
 
+class EvaluationBreakdown(BaseModel):
+    """Décomposition explicite du score en 4 piliers de 0 à 25."""
+
+    model_config = ConfigDict(frozen=True)
+
+    fundamentals: int = Field(ge=0, le=25)
+    valuation: int = Field(ge=0, le=25)
+    catalysts_news: int = Field(ge=0, le=25)
+    risks_news: int = Field(ge=0, le=25)
+
+    @field_validator("fundamentals", "valuation", "catalysts_news", "risks_news", mode="before")
+    @classmethod
+    def _reject_bool_subscore(cls, value: Any) -> Any:
+        # En Python, bool est une sous-classe de int : True/False ne doivent pas passer comme 1/0.
+        if isinstance(value, bool):
+            raise ValueError(
+                "Chaque sous-score doit être un entier compris entre 0 et 25, pas un booléen."
+            )
+        return value
+
+
 class StockEvaluation(BaseModel):
     """Contrat de résultat d'évaluation qualitative et quantitative d'une action."""
 
@@ -68,6 +94,7 @@ class StockEvaluation(BaseModel):
     symbol: str
     verdict: Verdict
     score: int = Field(ge=0, le=100)
+    breakdown: EvaluationBreakdown | None = None
     comment: str
     summary: str
     strengths: list[str]
@@ -122,6 +149,22 @@ class StockEvaluation(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _validate_breakdown_coherence(self) -> Self:
+        if self.breakdown is None:
+            return self
+        computed = (
+            self.breakdown.fundamentals
+            + self.breakdown.valuation
+            + self.breakdown.catalysts_news
+            + self.breakdown.risks_news
+        )
+        if self.score != computed:
+            raise ValueError(
+                f"Score {self.score} incohérent avec la somme du breakdown ({computed})."
+            )
+        return self
+
     @property
     def decision_label(self) -> str:
         return format_verdict(self.verdict)
@@ -139,10 +182,12 @@ def _require_non_empty_str(value: Any, *, field_name: str = "Ce champ") -> str:
 def normalize_symbol(value: Any, *, field_name: str = "symbol") -> str:
     """Normalise (strip + majuscules) et valide le format strict d'un symbole boursier."""
     cleaned = _require_non_empty_str(value, field_name=field_name).upper()
-    if SYMBOL_PATTERN.fullmatch(cleaned) is None:
+    # Rejette aussi les noms cachés ou segments relatifs (".", "..", ".FOO", "A..B") pour la sécurité du stockage.
+    if SYMBOL_PATTERN.fullmatch(cleaned) is None or cleaned.startswith(".") or ".." in cleaned:
         raise ValueError(
             f"{field_name} invalide : '{cleaned}' "
-            "(1 à 16 caractères autorisés : A-Z, 0-9, '.', '-', '^', '=')."
+            "(1 à 16 caractères autorisés : A-Z, 0-9, '.', '-', '^', '=', "
+            "sans '.' en début ni '..')."
         )
     return cleaned
 

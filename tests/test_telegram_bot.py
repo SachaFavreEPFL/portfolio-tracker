@@ -15,6 +15,7 @@ import pytest
 from portfolio_tracker.contracts import (
     AllocationLine,
     CatalogEntry,
+    EvaluationBreakdown,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
@@ -38,13 +39,11 @@ from portfolio_tracker.telegram_bot import (
     TelegramClient,
     TelegramCommandHandler,
     TelegramError,
-    compute_target_weight_pct,
     extract_chat_id,
     format_portfolio_display,
     format_portfolio_report,
     format_portfolio_snapshot,
     resolve_telegram_bot_token,
-    select_buy_priorities,
     split_telegram_message,
 )
 from scripts import run_bot
@@ -320,7 +319,6 @@ def test_format_portfolio_report_with_and_without_profile() -> None:
     assert "Sacha Tech" in report
     assert "NVDA — ACHAT (82/100)" in report
     assert "Croissance solide" in report
-    # Avec une seule évaluation, la section Top 5 priorités n'est pas affichée.
     assert "🏆 Top 5 priorités" not in report
 
     report_no_profile = format_portfolio_report(None, valuation, [])
@@ -395,376 +393,7 @@ def test_format_portfolio_report_sorts_evaluations_by_score_then_symbol() -> Non
         "MSFT",
         "ASML",
     ]
-
-
-def test_format_portfolio_report_top_5_priorities_ranking_exclusions_and_limit() -> None:
-    profile = _make_profile(max_position_pct=25.0)
-    valuation = PortfolioValuation(
-        profile_id=profile.id,
-        total_equity_value=1000.0,
-        cash=0.0,
-        total_value=1000.0,
-        lines=[
-            # OVER : ACHAT 95 mais dépasse le plafond -> exclu
-            AllocationLine(
-                symbol="OVER",
-                shares=4.0,
-                price=100.0,
-                market_value=400.0,
-                weight_pct=40.0,
-                exceeds_max_weight=True,
-            ),
-            # ATMAX : ACHAT 92 mais weight_pct == max_pct (25.0) -> exclu
-            AllocationLine(
-                symbol="ATMAX",
-                shares=2.5,
-                price=100.0,
-                market_value=250.0,
-                weight_pct=25.0,
-                exceeds_max_weight=False,
-            ),
-            # HEAVY : ACHAT 90, poids 15% -> marge 0.4 -> priorité 36.0
-            AllocationLine(
-                symbol="HEAVY",
-                shares=1.5,
-                price=100.0,
-                market_value=150.0,
-                weight_pct=15.0,
-                exceeds_max_weight=False,
-            ),
-            # MID : ACHAT 80, poids 5% -> marge 0.8 -> priorité 64.0
-            AllocationLine(
-                symbol="MID",
-                shares=0.5,
-                price=100.0,
-                market_value=50.0,
-                weight_pct=5.0,
-                exceeds_max_weight=False,
-            ),
-            # LIGHT : ACHAT 75, poids 0% -> marge 1.0 -> priorité 75.0
-            AllocationLine(
-                symbol="LIGHT",
-                shares=0.0,
-                price=100.0,
-                market_value=0.0,
-                weight_pct=0.0,
-                exceeds_max_weight=False,
-            ),
-            # SMALL1 : ACHAT 72, poids 0% -> marge 1.0 -> priorité 72.0
-            AllocationLine(
-                symbol="SMALL1",
-                shares=0.0,
-                price=100.0,
-                market_value=0.0,
-                weight_pct=0.0,
-                exceeds_max_weight=False,
-            ),
-            # SMALL2 : ACHAT 70, poids 0% -> marge 1.0 -> priorité 70.0
-            AllocationLine(
-                symbol="SMALL2",
-                shares=0.0,
-                price=100.0,
-                market_value=0.0,
-                weight_pct=0.0,
-                exceeds_max_weight=False,
-            ),
-            # SIXTH : ACHAT 70, poids 10% -> marge 0.6 -> priorité 42.0 (5e devant HEAVY 36.0)
-            AllocationLine(
-                symbol="SIXTH",
-                shares=1.0,
-                price=100.0,
-                market_value=100.0,
-                weight_pct=10.0,
-                exceeds_max_weight=False,
-            ),
-            # HOLD : CONSERVER 65, poids 5% -> exclu
-            AllocationLine(
-                symbol="HOLD",
-                shares=0.5,
-                price=100.0,
-                market_value=50.0,
-                weight_pct=5.0,
-                exceeds_max_weight=False,
-            ),
-            # SELL : VENDRE 25, poids 0% -> exclu
-            AllocationLine(
-                symbol="SELL",
-                shares=0.0,
-                price=100.0,
-                market_value=0.0,
-                weight_pct=0.0,
-                exceeds_max_weight=False,
-            ),
-        ],
-    )
-    evaluations = [
-        _make_evaluation("OVER", 95),
-        _make_evaluation("ATMAX", 92),
-        _make_evaluation("HEAVY", 90),
-        _make_evaluation("MID", 80),
-        _make_evaluation("LIGHT", 75),
-        _make_evaluation("SMALL1", 72),
-        _make_evaluation("SMALL2", 70),
-        _make_evaluation("SIXTH", 70),
-        _make_evaluation("HOLD", 65),
-        _make_evaluation("SELL", 25),
-    ]
-
-    # 6 positions détenues (shares > 0) -> cible = min(100 / 6, 25.0) = 16.7%
-    report = format_portfolio_report(profile, valuation, evaluations)
-    assert "🏆 Top 5 priorités (rééquilibrage < 16.7%) :" in report
-    top_section = report.split("🏆 Top 5 priorités (rééquilibrage < 16.7%) :\n", 1)[1]
-    top_lines = top_section.splitlines()
-
-    assert top_lines == [
-        "1. HEAVY — 90/100 | poids 15.0% / cible 16.7%",
-        "2. MID — 80/100 | poids 5.0% / cible 16.7%",
-        "3. LIGHT — 75/100 | poids 0.0% / cible 16.7%",
-        "4. SMALL1 — 72/100 | poids 0.0% / cible 16.7%",
-        "5. SMALL2 — 70/100 | poids 0.0% / cible 16.7%",
-    ]
-    assert "SIXTH" not in top_section
-    assert "OVER" not in top_section
-    assert "ATMAX" not in top_section
-    assert "HOLD" not in top_section
-    assert "SELL" not in top_section
-
-
-def test_format_portfolio_report_top_5_priorities_empty_eligible_case() -> None:
-    profile = _make_profile(max_position_pct=25.0)
-    valuation = PortfolioValuation(
-        profile_id=profile.id,
-        total_equity_value=1000.0,
-        cash=0.0,
-        total_value=1000.0,
-        lines=[
-            AllocationLine(
-                symbol="NVDA",
-                shares=4.0,
-                price=100.0,
-                market_value=400.0,
-                weight_pct=40.0,
-                exceeds_max_weight=True,
-            ),
-            AllocationLine(
-                symbol="MSFT",
-                shares=1.0,
-                price=100.0,
-                market_value=100.0,
-                weight_pct=10.0,
-                exceeds_max_weight=False,
-            ),
-        ],
-    )
-    evaluations = [
-        _make_evaluation("NVDA", 90),  # ACHAT mais dépassement de plafond
-        _make_evaluation("MSFT", 60),  # CONSERVER
-    ]
-
-    priorities, target_pct, used_fallback = select_buy_priorities(
-        evaluations,
-        valuation,
-        max_pct=25.0,
-    )
-    assert priorities == []
-    assert target_pct == pytest.approx(25.0)
-    assert used_fallback is False
-
-    report = format_portfolio_report(profile, valuation, evaluations)
-    assert "🏆 Top 5 priorités :\nAucune priorité d'achat sous la limite d'exposition." in report
-
-
-@pytest.mark.parametrize(
-    ("held_count", "max_pct", "expected"),
-    [
-        (20, 25.0, 5.0),
-        (10, 25.0, 10.0),
-        (10, 8.0, 8.0),
-        (2, 25.0, 25.0),
-        (4, 25.0, 25.0),
-        (0, 25.0, 25.0),
-        (-3, 25.0, 25.0),
-        (20, 0.0, 0.0),
-        (0, 0.0, 0.0),
-        (10, -5.0, 0.0),
-    ],
-)
-def test_compute_target_weight_pct(held_count: int, max_pct: float, expected: float) -> None:
-    assert compute_target_weight_pct(held_count, max_pct) == pytest.approx(expected)
-
-
-def test_select_buy_priorities_and_report_nominal_rebalancing_20_positions() -> None:
-    profile = _make_profile(max_position_pct=25.0)
-    named_lines = [
-        AllocationLine(
-            symbol="ASML",
-            shares=1.0,
-            price=61.0,
-            market_value=61.0,
-            weight_pct=6.1,
-            exceeds_max_weight=False,
-        ),
-        AllocationLine(
-            symbol="AVGO",
-            shares=1.0,
-            price=41.0,
-            market_value=41.0,
-            weight_pct=4.1,
-            exceeds_max_weight=False,
-        ),
-        AllocationLine(
-            symbol="SAP.DE",
-            shares=1.0,
-            price=32.0,
-            market_value=32.0,
-            weight_pct=3.2,
-            exceeds_max_weight=False,
-        ),
-        AllocationLine(
-            symbol="SAN.PA",
-            shares=1.0,
-            price=35.0,
-            market_value=35.0,
-            weight_pct=3.5,
-            exceeds_max_weight=False,
-        ),
-    ]
-    filler_lines = [
-        AllocationLine(
-            symbol=f"HOLD{i:02d}",
-            shares=1.0,
-            price=51.9375,
-            market_value=51.9375,
-            weight_pct=5.2,
-            exceeds_max_weight=False,
-        )
-        for i in range(1, 17)
-    ]
-    valuation = PortfolioValuation(
-        profile_id=profile.id,
-        total_equity_value=1000.0,
-        cash=0.0,
-        total_value=1000.0,
-        lines=[*named_lines, *filler_lines],
-    )
-    evaluations = [
-        _make_evaluation("ASML", 81),
-        _make_evaluation("AVGO", 76),
-        _make_evaluation("SAP.DE", 73),
-        _make_evaluation("SAN.PA", 72),
-    ]
-
-    priorities, target_pct, used_fallback = select_buy_priorities(
-        evaluations,
-        valuation,
-        max_pct=25.0,
-    )
-    assert target_pct == pytest.approx(5.0)
-    assert used_fallback is False
-    assert [(item.symbol, item.score, weight) for item, weight in priorities] == [
-        ("AVGO", 76, 4.1),
-        ("SAP.DE", 73, 3.2),
-        ("SAN.PA", 72, 3.5),
-    ]
-
-    report = format_portfolio_report(profile, valuation, evaluations)
-    header = "🏆 Top 5 priorités (rééquilibrage < 5.0%) :"
-    assert header in report
-    top_section = report.split(f"{header}\n", 1)[1]
-    assert top_section.splitlines() == [
-        "1. AVGO — 76/100 | poids 4.1% / cible 5.0%",
-        "2. SAP.DE — 73/100 | poids 3.2% / cible 5.0%",
-        "3. SAN.PA — 72/100 | poids 3.5% / cible 5.0%",
-    ]
-    assert "ASML" not in top_section
-
-
-def test_select_buy_priorities_and_report_fallback_under_max_limit() -> None:
-    profile = _make_profile(max_position_pct=25.0)
-    named_lines = [
-        AllocationLine(
-            symbol="OVER",
-            shares=3.0,
-            price=100.0,
-            market_value=300.0,
-            weight_pct=30.0,
-            exceeds_max_weight=True,
-        ),
-        AllocationLine(
-            symbol="ASML",
-            shares=1.0,
-            price=61.0,
-            market_value=61.0,
-            weight_pct=6.1,
-            exceeds_max_weight=False,
-        ),
-        AllocationLine(
-            symbol="MSFT",
-            shares=1.0,
-            price=80.0,
-            market_value=80.0,
-            weight_pct=8.0,
-            exceeds_max_weight=False,
-        ),
-        AllocationLine(
-            symbol="NVDA",
-            shares=1.0,
-            price=70.0,
-            market_value=70.0,
-            weight_pct=7.0,
-            exceeds_max_weight=False,
-        ),
-    ]
-    filler_lines = [
-        AllocationLine(
-            symbol=f"POS{i:02d}",
-            shares=1.0,
-            price=30.5625,
-            market_value=30.5625,
-            weight_pct=3.1,
-            exceeds_max_weight=False,
-        )
-        for i in range(1, 17)
-    ]
-    valuation = PortfolioValuation(
-        profile_id=profile.id,
-        total_equity_value=1000.0,
-        cash=0.0,
-        total_value=1000.0,
-        lines=[*named_lines, *filler_lines],
-    )
-    evaluations = [
-        _make_evaluation("OVER", 95),  # ACHAT mais surpondérée -> exclue
-        _make_evaluation("ASML", 81),  # >= cible 5.0% mais < max 25.0%
-        _make_evaluation("MSFT", 78),  # égalité de score avec NVDA, poids supérieur
-        _make_evaluation("NVDA", 78),  # égalité de score avec MSFT, poids inférieur -> devant
-        _make_evaluation("POS01", 60),  # CONSERVER -> exclue même si < 5.0%
-    ]
-
-    priorities, target_pct, used_fallback = select_buy_priorities(
-        evaluations,
-        valuation,
-        max_pct=25.0,
-    )
-    assert target_pct == pytest.approx(5.0)
-    assert used_fallback is True
-    assert [(item.symbol, item.score, weight) for item, weight in priorities] == [
-        ("ASML", 81, 6.1),
-        ("NVDA", 78, 7.0),
-        ("MSFT", 78, 8.0),
-    ]
-
-    report = format_portfolio_report(profile, valuation, evaluations)
-    header = "🏆 Top 5 priorités (sous limite 25.0%) :"
-    assert header in report
-    top_section = report.split(f"{header}\n", 1)[1]
-    assert top_section.splitlines() == [
-        "1. ASML — 81/100 | poids 6.1% / 25.0%",
-        "2. NVDA — 78/100 | poids 7.0% / 25.0%",
-        "3. MSFT — 78/100 | poids 8.0% / 25.0%",
-    ]
-    assert "OVER" not in top_section
-    assert "POS01" not in top_section
+    assert "🏆 Top 5 priorités" not in report
 
 
 # ---------------------------------------------------------------------------
@@ -1772,12 +1401,7 @@ def test_handler_eval_catalog_hit_full_portfolio_and_single_symbol_zero_gemini_z
     assert "NVDA — ACHAT (90/100)" in reply
     assert "AAPL — ACHAT (85/100)" in reply
     assert "MSFT — ACHAT (80/100)" in reply
-    assert "🏆 Top 5 priorités (rééquilibrage < 25.0%) :" in reply
-    top_section = reply.split("🏆 Top 5 priorités (rééquilibrage < 25.0%) :\n", 1)[1]
-    assert top_section.splitlines() == [
-        "1. AAPL — 85/100 | poids 0.0% / cible 25.0%",
-        "2. MSFT — 80/100 | poids 10.0% / cible 25.0%",
-    ]
+    assert "🏆 Top 5 priorités" not in reply
     assert evaluator.calls == []
     assert market_data.calls == []
     assert catalog.save_calls == []
@@ -2298,3 +1922,249 @@ def test_handler_eval_single_symbol_recomputes_future_entry_and_valuation_ignore
     assert len(catalog.save_calls) == 1
     assert catalog.save_calls[0].symbol == "AAPL"
     assert catalog.save_calls[0].updated_at == fixed_now
+
+
+# ---------------------------------------------------------------------------
+# Fiche détaillée sur eval <SYMBOL> vs vue compacte sur eval global
+# ---------------------------------------------------------------------------
+
+
+def test_eval_global_stays_compact_while_eval_symbol_shows_detailed_card() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=2.0),
+            PortfolioPosition(symbol="MSFT", shares=1.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "NVDA": _make_stock("NVDA", price=140.0),
+            "MSFT": _make_stock("MSFT", price=400.0),
+        }
+    )
+    nvda_eval = StockEvaluation(
+        symbol="NVDA",
+        verdict="ACHAT",
+        score=82,
+        breakdown=EvaluationBreakdown(
+            fundamentals=22,
+            valuation=18,
+            catalysts_news=23,
+            risks_news=19,
+        ),
+        comment="Leadership IA intact malgré un PER fwd exigeant.",
+        summary="Demande Blackwell très forte et marges record.",
+        strengths=["Moat CUDA solide", "Visibilité carnet de commandes"],
+        risks=["Concentration clients cloud", "Restrictions export"],
+        model="gemini-4-hydrogen",
+        sources=[],
+    )
+    msft_eval = StockEvaluation(
+        symbol="MSFT",
+        verdict="CONSERVER",
+        score=64,
+        breakdown=EvaluationBreakdown(
+            fundamentals=21,
+            valuation=13,
+            catalysts_news=16,
+            risks_news=14,
+        ),
+        comment="Qualité élevée mais valorisation tendue.",
+        summary="Azure progresse, CapEx élevés à digérer.",
+        strengths=["Revenus récurrents"],
+        risks=["Pression CapEx"],
+        model="gemini-4-hydrogen",
+        sources=["Reuters (https://reuters.com/msft)"],
+    )
+    evaluator = _FakeContextualEvaluator(evaluations={"NVDA": nvda_eval, "MSFT": msft_eval})
+    handler = TelegramCommandHandler(store=store, market_data=market_data, evaluator=evaluator)
+
+    # 1. eval global : compact (1 ligne/action, pas de fiche détaillée, pas de Top 5).
+    reply_global = handler.handle_update(_make_update("123456", "eval"))
+    assert reply_global is not None
+    assert "🏆 Top 5 priorités" not in reply_global
+    assert "📊 Détail :" not in reply_global
+    assert "📝 Synthèse :" not in reply_global
+    assert "✅ Points forts :" not in reply_global
+    assert "⚠️ Risques :" not in reply_global
+    assert "ℹ️ Aucune source web récente citée." not in reply_global
+    analyses_lines = reply_global.split("🧠 Analyses Gemini :\n", 1)[1].splitlines()
+    assert len(analyses_lines) == 2
+
+    # 2. eval NVDA (sources == []) : fiche détaillée complète + mention d'absence de sources.
+    reply_nvda = handler.handle_update(_make_update("123456", "eval NVDA"))
+    assert reply_nvda is not None
+    assert "🟢 NVDA — ACHAT (82/100) : Leadership IA intact malgré un PER fwd exigeant." in reply_nvda
+    assert (
+        "📊 Détail : Fondamentaux 22/25 | Valorisation 18/25 | Actualité 23/25 | Risques 19/25"
+        in reply_nvda
+    )
+    assert "📝 Synthèse : Demande Blackwell très forte et marges record." in reply_nvda
+    assert "✅ Points forts :\n• Moat CUDA solide\n• Visibilité carnet de commandes" in reply_nvda
+    assert "⚠️ Risques :\n• Concentration clients cloud\n• Restrictions export" in reply_nvda
+    assert "ℹ️ Aucune source web récente citée." in reply_nvda
+
+    # 3. eval MSFT (sources non vide) : pas de mention d'absence de sources.
+    reply_msft = handler.handle_update(_make_update("123456", "eval MSFT"))
+    assert reply_msft is not None
+    assert (
+        "📊 Détail : Fondamentaux 21/25 | Valorisation 13/25 | Actualité 16/25 | Risques 14/25"
+        in reply_msft
+    )
+    assert "📝 Synthèse : Azure progresse, CapEx élevés à digérer." in reply_msft
+    assert "ℹ️ Aucune source web récente citée." not in reply_msft
+
+
+def test_eval_symbol_is_backward_compatible_when_breakdown_is_none() -> None:
+    fixed_now = datetime(2026, 4, 20, 12, 0, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    legacy_eval = StockEvaluation(
+        symbol="AAPL",
+        verdict="CONSERVER",
+        score=62,
+        breakdown=None,
+        comment="Croissance modérée et multiple exigeant.",
+        summary="Services solides, cycle iPhone mature.",
+        strengths=["Écosystème fidèle"],
+        risks=["Croissance matérielle modérée"],
+        model="gemini-4-hydrogen",
+        sources=[],
+    )
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "AAPL": CatalogEntry(
+                symbol="AAPL",
+                stock=_make_stock("AAPL", price=200.0),
+                evaluation=legacy_eval,
+                updated_at=fixed_now,
+            )
+        }
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        catalog_store=catalog,
+        clock=lambda: fixed_now,
+    )
+
+    reply = handler.handle_update(_make_update("123456", "eval AAPL"))
+    assert reply is not None
+    assert "🟡 AAPL — CONSERVER (62/100) : Croissance modérée et multiple exigeant." in reply
+    assert "📊 Détail :" not in reply
+    assert "📝 Synthèse : Services solides, cycle iPhone mature." in reply
+    assert "✅ Points forts :\n• Écosystème fidèle" in reply
+    assert "⚠️ Risques :\n• Croissance matérielle modérée" in reply
+    assert "ℹ️ Aucune source web récente citée." in reply
+
+
+def test_catalog_eval_skips_catalog_lookup_for_fx_pairs() -> None:
+    fixed_now = datetime(2026, 4, 20, 12, 0, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),  # 2 * 200 USD * 0.90 = 360 EUR
+            PortfolioPosition(symbol="MC.PA", shares=1.0),  # 1 * 500 EUR = 500 EUR
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "AAPL": _make_catalog_entry(
+                "AAPL", price=200.0, score=80, currency="USD", updated_at=fixed_now
+            ),
+            "MC.PA": _make_catalog_entry(
+                "MC.PA", price=500.0, score=75, currency="EUR", updated_at=fixed_now
+            ),
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.90, currency="EUR"),
+        }
+    )
+    evaluator = _FakeContextualEvaluator()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+        clock=lambda: fixed_now,
+    )
+
+    reply = handler.handle_update(_make_update("123456", "eval"))
+    assert reply is not None
+    # 360 EUR (AAPL) + 500 EUR (MC.PA) = 860.00 EUR.
+    assert "Valeur totale : 860.00" in reply
+    assert catalog.get_calls == ["AAPL", "MC.PA"]
+    assert "USDEUR=X" not in catalog.get_calls
+    assert market_data.calls == ["USDEUR=X"]
+
+
+def test_prepare_and_handle_prepared_update_avoids_duplicate_reads() -> None:
+    class _CountingStore(_InMemoryStore):
+        def __init__(self, config: PreferencesConfig) -> None:
+            super().__init__(config)
+            self.load_calls = 0
+
+        def load_preferences(self) -> tuple[PreferencesConfig, str | int | None]:
+            self.load_calls += 1
+            return super().load_preferences()
+
+    fixed_now = datetime(2026, 4, 20, 12, 0, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MSFT", shares=2.0),
+        ],
+    )
+    store = _CountingStore(PreferencesConfig(profiles=[profile]))
+    catalog = _InMemoryCatalogStore(
+        entries={
+            "AAPL": _make_catalog_entry("AAPL", price=200.0, score=80, updated_at=fixed_now),
+            "MSFT": _make_catalog_entry("MSFT", price=400.0, score=75, updated_at=fixed_now),
+        }
+    )
+    market_data = _FakeMarketDataProvider(
+        stocks={"NVDA": _make_stock("NVDA", price=150.0)}
+    )
+    evaluator = _FakeContextualEvaluator(
+        evaluations={"NVDA": _make_evaluation("NVDA", 88)}
+    )
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        catalog_store=catalog,
+        clock=lambda: fixed_now,
+    )
+
+    # 1. Cache hit complet : 1 seule lecture preferences et 1 lecture catalogue par symbole.
+    update_hit = _make_update("123456", "eval")
+    ack_hit, ctx_hit = handler.prepare_update(update_hit)
+    assert ack_hit is None
+    assert ctx_hit is not None
+    reply_hit = handler.handle_prepared_update(update_hit, ctx_hit)
+    assert reply_hit is not None
+    assert store.load_calls == 1
+    assert catalog.get_calls == ["AAPL", "MSFT"]
+
+    # 2. Cache miss (eval NVDA) : 1 seule lecture preferences et 1 lecture catalogue par symbole.
+    store.load_calls = 0
+    catalog.get_calls.clear()
+    update_miss = _make_update("123456", "eval NVDA")
+    ack_miss, ctx_miss = handler.prepare_update(update_miss)
+    assert ack_miss == "⏳ Évaluation en cours pour NVDA..."
+    assert ctx_miss is not None
+    reply_miss = handler.handle_prepared_update(update_miss, ctx_miss)
+    assert reply_miss is not None
+    assert "NVDA" in reply_miss
+    assert store.load_calls == 1
+    assert catalog.get_calls.count("NVDA") == 1
+    assert catalog.get_calls.count("AAPL") == 1
+    assert catalog.get_calls.count("MSFT") == 1

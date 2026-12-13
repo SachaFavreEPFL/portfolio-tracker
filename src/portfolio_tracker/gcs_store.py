@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +133,7 @@ class GcsPortfolioStore(PortfolioStore):
         self._bucket_name = _require_non_empty_name(bucket_name, field_name="bucket_name")
         self._object_name = _require_non_empty_name(object_name, field_name="object_name")
         self._client = client
+        self._client_lock = threading.Lock()
 
     @property
     def bucket_name(self) -> str:
@@ -147,7 +149,10 @@ class GcsPortfolioStore(PortfolioStore):
 
     def _get_client(self) -> Any:
         if self._client is None:
-            self._client = _build_default_storage_client()
+            # Verrouillage double-check pour éviter plusieurs storage.Client() lors d'un démarrage à froid concurrent.
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_storage_client()
         return self._client
 
     def _get_blob(self) -> Any:

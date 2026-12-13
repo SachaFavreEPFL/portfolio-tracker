@@ -6,7 +6,8 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -319,50 +320,47 @@ VERDICT_EMOJIS: dict[str, str] = {
 }
 
 
-def compute_target_weight_pct(held_count: int, max_pct: float) -> float:
-    """Calcule le poids cible d'équipondération plafonné à max_pct."""
-    if max_pct <= 0:
-        return 0.0
-    if held_count <= 0:
-        return max_pct
-    return min(100.0 / held_count, max_pct)
-
-
-def select_buy_priorities(
-    evaluations: Sequence[StockEvaluation],
-    valuation: PortfolioValuation,
+def _format_evaluation_lines(
+    evaluation: StockEvaluation,
     *,
-    max_pct: float,
-    limit: int = 5,
-) -> tuple[list[tuple[StockEvaluation, float]], float, bool]:
-    """Sélectionne les priorités d'achat par conviction sous le poids cible, avec repli sous max_pct."""
-    held_count = sum(1 for line in valuation.lines if line.shares > 0)
-    target_pct = compute_target_weight_pct(held_count, max_pct)
-    lines_by_symbol = {line.symbol: line for line in valuation.lines}
+    detailed: bool = False,
+) -> list[str]:
+    """Formate une évaluation Gemini en mode compact (1 ligne) ou fiche détaillée."""
+    emoji = VERDICT_EMOJIS.get(evaluation.verdict, "•")
+    lines = [
+        f"{emoji} {evaluation.symbol} — {evaluation.verdict} ({evaluation.score}/100) : "
+        f"{evaluation.comment}"
+    ]
+    if not detailed:
+        return lines
 
-    primary_eligible: list[tuple[StockEvaluation, float]] = []
-    fallback_eligible: list[tuple[StockEvaluation, float]] = []
-    for evaluation in evaluations:
-        if evaluation.verdict != "ACHAT":
-            continue
-        valuation_line = lines_by_symbol.get(evaluation.symbol)
-        weight_pct = valuation_line.weight_pct if valuation_line is not None else 0.0
-        exceeds_max_weight = (
-            valuation_line.exceeds_max_weight if valuation_line is not None else False
+    breakdown = evaluation.breakdown
+    if breakdown is not None:
+        lines.append(
+            f"📊 Détail : Fondamentaux {breakdown.fundamentals}/25 | "
+            f"Valorisation {breakdown.valuation}/25 | "
+            f"Actualité {breakdown.catalysts_news}/25 | "
+            f"Risques {breakdown.risks_news}/25"
         )
-        if exceeds_max_weight:
-            continue
-        if weight_pct < target_pct:
-            primary_eligible.append((evaluation, weight_pct))
-        if weight_pct < max_pct:
-            fallback_eligible.append((evaluation, weight_pct))
 
-    if primary_eligible:
-        primary_eligible.sort(key=lambda item: (-item[0].score, item[1], item[0].symbol))
-        return primary_eligible[:limit], target_pct, False
+    lines.append(f"📝 Synthèse : {evaluation.summary}")
 
-    fallback_eligible.sort(key=lambda item: (-item[0].score, item[1], item[0].symbol))
-    return fallback_eligible[:limit], target_pct, bool(fallback_eligible)
+    strengths = [item.strip() for item in evaluation.strengths if item.strip()]
+    if strengths:
+        lines.append("✅ Points forts :")
+        for item in strengths:
+            lines.append(f"• {item}")
+
+    risks = [item.strip() for item in evaluation.risks if item.strip()]
+    if risks:
+        lines.append("⚠️ Risques :")
+        for item in risks:
+            lines.append(f"• {item}")
+
+    if not evaluation.sources:
+        lines.append("ℹ️ Aucune source web récente citée.")
+
+    return lines
 
 
 def format_portfolio_report(
@@ -372,6 +370,7 @@ def format_portfolio_report(
     *,
     errors: Sequence[tuple[str, str]] = (),
     fatal_error: str | None = None,
+    detailed: bool = False,
 ) -> str:
     """Formate un bilan complet combinant répartition du portefeuille et analyses Gemini."""
     sections: list[str] = []
@@ -404,41 +403,8 @@ def format_portfolio_report(
             key=lambda item: (-item.score, item.symbol),
         )
         for evaluation in sorted_evaluations:
-            emoji = VERDICT_EMOJIS.get(evaluation.verdict, "•")
-            eval_lines.append(
-                f"{emoji} {evaluation.symbol} — {evaluation.verdict} ({evaluation.score}/100) : "
-                f"{evaluation.comment}"
-            )
+            eval_lines.extend(_format_evaluation_lines(evaluation, detailed=detailed))
     sections.append("\n".join(eval_lines))
-
-    if fatal_error is None and len(evaluations) > 1:
-        max_pct = profile.max_position_pct if profile is not None else 25.0
-        top_priorities, target_pct, used_fallback = select_buy_priorities(
-            evaluations,
-            valuation,
-            max_pct=max_pct,
-        )
-
-        if top_priorities and not used_fallback:
-            priority_lines = [f"🏆 Top 5 priorités (rééquilibrage < {target_pct:.1f}%) :"]
-            for rank, (evaluation, weight_pct) in enumerate(top_priorities, start=1):
-                priority_lines.append(
-                    f"{rank}. {evaluation.symbol} — {evaluation.score}/100 | "
-                    f"poids {weight_pct:.1f}% / cible {target_pct:.1f}%"
-                )
-        elif top_priorities and used_fallback:
-            priority_lines = [f"🏆 Top 5 priorités (sous limite {max_pct:.1f}%) :"]
-            for rank, (evaluation, weight_pct) in enumerate(top_priorities, start=1):
-                priority_lines.append(
-                    f"{rank}. {evaluation.symbol} — {evaluation.score}/100 | "
-                    f"poids {weight_pct:.1f}% / {max_pct:.1f}%"
-                )
-        else:
-            priority_lines = [
-                "🏆 Top 5 priorités :",
-                "Aucune priorité d'achat sous la limite d'exposition.",
-            ]
-        sections.append("\n".join(priority_lines))
 
     if errors:
         error_lines = ["⚠️ Symboles en erreur :"]
@@ -592,7 +558,8 @@ class _CatalogBackedMarketDataProvider:
         normalized = symbol.strip().upper()
         if not force_refresh and normalized in self._cached_stocks:
             return self._cached_stocks[normalized]
-        if not force_refresh:
+        # Les paires FX (ex. USDEUR=X) ne sont jamais stockées dans le catalogue global.
+        if not force_refresh and not normalized.endswith("=X"):
             try:
                 entry = self._catalog_store.get_entry(normalized)
             except Exception as exc:
@@ -618,6 +585,15 @@ class _CatalogBackedMarketDataProvider:
         stock = self._fallback.get(normalized, force_refresh=force_refresh)
         self._cached_stocks[normalized] = stock
         return stock
+
+
+@dataclass(frozen=True)
+class PreparedUpdateContext:
+    """Contexte préchargé entre la phase d'accusé et l'exécution pour éviter les doubles lectures GCS."""
+
+    config: PreferencesConfig
+    version_token: str | int | None
+    catalog_entries: Mapping[str, CatalogEntry | None]
 
 
 class TelegramCommandHandler:
@@ -663,76 +639,126 @@ class TelegramCommandHandler:
             return None
         return entry
 
-    def get_ack_message(self, update: dict[str, Any]) -> str | None:
-        """Retourne un accusé de réception immédiat pour les commandes longues (eval/seval), ou None."""
+    def prepare_update(
+        self, update: dict[str, Any]
+    ) -> tuple[str | None, PreparedUpdateContext | None]:
+        """Calcule l'accusé immédiat éventuel et précharge préférences/catalogue pour réutilisation."""
         chat_id = extract_chat_id(update)
         text = extract_message_text(update)
         if chat_id is None or text is None:
-            return None
+            return None, None
 
         parts = text.split()
         command = parts[0].lstrip("/").split("@", 1)[0].lower()
         args = parts[1:]
         if command not in {"eval", "seval"} or len(args) > 1:
-            return None
+            return None, None
         if self._market_data is None or self._evaluator is None:
-            return None
+            return None, None
 
         explicit_symbol: str | None = None
         if len(args) == 1:
             explicit_symbol = _parse_symbol(args[0])
             if explicit_symbol is None:
-                return None
+                return None, None
 
         try:
-            config, _ = self._store.load_preferences()
+            config, version_token = self._store.load_preferences()
         except Exception:
-            return None
+            return None, None
 
         profile = next(
             (item for item in config.profiles if item.telegram_chat_id == chat_id),
             None,
         )
         if profile is None:
-            return None
+            return None, PreparedUpdateContext(
+                config=config,
+                version_token=version_token,
+                catalog_entries={},
+            )
 
         target_symbols = collect_profile_symbols(profile, explicit_symbol=explicit_symbol)
         if not target_symbols:
-            return None
+            return None, PreparedUpdateContext(
+                config=config,
+                version_token=version_token,
+                catalog_entries={},
+            )
 
+        catalog_entries: dict[str, CatalogEntry | None] = {}
         # Pour eval avec catalogue, aucun accusé si tous les symboles ciblés sont déjà précalculés.
         if command == "eval" and self._catalog_store is not None:
-            has_cache_miss = any(
-                self._get_catalog_entry_safe(symbol) is None for symbol in target_symbols
-            )
+            has_cache_miss = False
+            for symbol in target_symbols:
+                entry = self._get_catalog_entry_safe(symbol)
+                catalog_entries[symbol] = entry
+                if entry is None:
+                    has_cache_miss = True
+                    break
             if not has_cache_miss:
-                return None
+                return None, PreparedUpdateContext(
+                    config=config,
+                    version_token=version_token,
+                    catalog_entries=catalog_entries,
+                )
 
+        context = PreparedUpdateContext(
+            config=config,
+            version_token=version_token,
+            catalog_entries=catalog_entries,
+        )
         if explicit_symbol is not None:
-            return f"⏳ Évaluation en cours pour {explicit_symbol}..."
+            return f"⏳ Évaluation en cours pour {explicit_symbol}...", context
         count = len(target_symbols)
         label = "1 titre" if count == 1 else f"{count} titres"
-        return f"⏳ Évaluation en cours ({label})..."
+        return f"⏳ Évaluation en cours ({label})...", context
+
+    def get_ack_message(self, update: dict[str, Any]) -> str | None:
+        """Retourne un accusé de réception immédiat pour les commandes longues (eval/seval), ou None."""
+        ack_message, _ = self.prepare_update(update)
+        return ack_message
 
     def handle_update(self, update: dict[str, Any]) -> str | None:
         """Traite un update Telegram brut et retourne la réponse texte à envoyer (ou None)."""
+        return self.handle_prepared_update(update, None)
+
+    def handle_prepared_update(
+        self,
+        update: dict[str, Any],
+        prepared_context: PreparedUpdateContext | None = None,
+    ) -> str | None:
+        """Traite un update Telegram brut en réutilisant un contexte préchargé si disponible."""
         chat_id = extract_chat_id(update)
         text = extract_message_text(update)
         if chat_id is None or text is None:
             return None
-        return self.handle_message(chat_id, text)
+        return self._handle_message(chat_id, text, prepared_context=prepared_context)
 
     def handle_message(self, chat_id: str, text: str) -> str | None:
         """Traite un message texte déjà extrait pour un chat_id donné."""
+        return self._handle_message(chat_id, text, prepared_context=None)
+
+    def _handle_message(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        prepared_context: PreparedUpdateContext | None = None,
+    ) -> str | None:
         cleaned_text = text.strip()
         if not cleaned_text:
             return None
 
-        try:
-            config, version_token = self._store.load_preferences()
-        except Exception as exc:
-            logger.error("Erreur lors du chargement des préférences : %s", exc)
-            return "Erreur interne : impossible de charger la configuration du portefeuille."
+        if prepared_context is not None:
+            config = prepared_context.config
+            version_token = prepared_context.version_token
+        else:
+            try:
+                config, version_token = self._store.load_preferences()
+            except Exception as exc:
+                logger.error("Erreur lors du chargement des préférences : %s", exc)
+                return "Erreur interne : impossible de charger la configuration du portefeuille."
 
         profile = next(
             (item for item in config.profiles if item.telegram_chat_id == chat_id),
@@ -755,7 +781,13 @@ class TelegramCommandHandler:
         if command == "sell":
             return self._handle_sell(config, profile, version_token, args)
         if command == "eval":
-            return self._handle_eval(profile, args)
+            return self._handle_eval(
+                profile,
+                args,
+                preloaded_catalog_entries=(
+                    prepared_context.catalog_entries if prepared_context is not None else None
+                ),
+            )
         if command == "seval":
             return self._handle_direct_eval(profile, args, command_name="seval")
         return "Commande inconnue. Envoyez help pour afficher les commandes disponibles."
@@ -776,12 +808,28 @@ class TelegramCommandHandler:
     def _handle_display(self, profile: PortfolioProfile) -> str:
         return format_portfolio_snapshot(profile)
 
-    def _handle_eval(self, profile: PortfolioProfile, args: list[str]) -> str:
+    def _handle_eval(
+        self,
+        profile: PortfolioProfile,
+        args: list[str],
+        *,
+        preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
+    ) -> str:
         if self._catalog_store is None:
             return self._handle_direct_eval(profile, args, command_name="eval")
-        return self._handle_catalog_eval(profile, args)
+        return self._handle_catalog_eval(
+            profile,
+            args,
+            preloaded_catalog_entries=preloaded_catalog_entries,
+        )
 
-    def _handle_catalog_eval(self, profile: PortfolioProfile, args: list[str]) -> str:
+    def _handle_catalog_eval(
+        self,
+        profile: PortfolioProfile,
+        args: list[str],
+        *,
+        preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
+    ) -> str:
         assert self._catalog_store is not None
         if len(args) > 1:
             return "Syntaxe attendue : eval [SYMBOL] (ex. eval ou eval NVDA)"
@@ -797,7 +845,12 @@ class TelegramCommandHandler:
             return "Aucun symbole à évaluer : ajoutez des positions à votre profil."
 
         catalog_entries: dict[str, CatalogEntry | None] = {
-            symbol: self._get_catalog_entry_safe(symbol) for symbol in target_symbols
+            symbol: (
+                preloaded_catalog_entries[symbol]
+                if preloaded_catalog_entries is not None and symbol in preloaded_catalog_entries
+                else self._get_catalog_entry_safe(symbol)
+            )
+            for symbol in target_symbols
         }
         has_cache_miss = any(entry is None for entry in catalog_entries.values())
         if has_cache_miss:
@@ -938,6 +991,7 @@ class TelegramCommandHandler:
             evaluations,
             errors=errors,
             fatal_error=fatal_error,
+            detailed=explicit_symbol is not None,
         )
 
     def _handle_direct_eval(
@@ -1010,6 +1064,7 @@ class TelegramCommandHandler:
             evaluations,
             errors=errors,
             fatal_error=fatal_error,
+            detailed=explicit_symbol is not None,
         )
 
     def _handle_buy(

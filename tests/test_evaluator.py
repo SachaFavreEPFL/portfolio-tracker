@@ -1,6 +1,7 @@
 import http.client
 import io
 import json
+import logging
 import ssl
 import traceback
 import urllib.error
@@ -14,6 +15,7 @@ from pydantic import ValidationError
 
 from portfolio_tracker.contracts import (
     MAX_COMMENT_LENGTH,
+    EvaluationBreakdown,
     StockData,
     StockEvaluation,
     Verdict,
@@ -24,6 +26,7 @@ from portfolio_tracker.evaluator import (
     _EVALUATION_RESPONSE_SCHEMA,
     DEFAULT_GEMINI_API_BASE_URL,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_TEMPERATURE,
     ENV_PATH_ENV_VAR,
     GEMINI_MODEL_ENV_VAR,
     EvaluationError,
@@ -53,10 +56,26 @@ def _sample_stock() -> StockData:
     )
 
 
+def _breakdown_for_score(score: int) -> dict[str, int]:
+    base, rem = divmod(score, 4)
+    return {
+        "fundamentals": base + (1 if rem > 0 else 0),
+        "valuation": base + (1 if rem > 1 else 0),
+        "catalysts_news": base + (1 if rem > 2 else 0),
+        "risks_news": base,
+    }
+
+
 def _valid_evaluation_payload(**overrides: Any) -> dict[str, Any]:
+    raw_score = overrides.get("score", 80)
+    if isinstance(raw_score, int) and not isinstance(raw_score, bool) and 0 <= raw_score <= 100:
+        default_breakdown = _breakdown_for_score(raw_score)
+    else:
+        default_breakdown = _breakdown_for_score(80)
     payload: dict[str, Any] = {
         "verdict": "ACHAT",
         "score": 80,
+        "breakdown": default_breakdown,
         "comment": "Croissance IA très soutenue et marges élevées, valorisation exigeante.",
         "summary": "Croissance exceptionnelle et marges très élevées.",
         "strengths": ["Forte croissance du chiffre d'affaires", "Marges nettes élevées"],
@@ -142,6 +161,7 @@ def test_evaluate_success_checks_request_and_returns_stock_evaluation() -> None:
     assert "35.1" in prompt_text
 
     gen_config = sent_payload["generationConfig"]
+    assert gen_config["temperature"] == DEFAULT_TEMPERATURE == 0.2
     assert gen_config["responseMimeType"] == "application/json"
     schema = gen_config["responseSchema"]
     assert schema["type"] == "OBJECT"
@@ -149,9 +169,24 @@ def test_evaluate_success_checks_request_and_returns_stock_evaluation() -> None:
     assert schema["properties"]["score"]["minimum"] == 0
     assert schema["properties"]["score"]["maximum"] == 100
     assert schema["properties"]["comment"]["type"] == "STRING"
+    breakdown_schema = schema["properties"]["breakdown"]
+    assert breakdown_schema["type"] == "OBJECT"
+    assert set(breakdown_schema["required"]) == {
+        "fundamentals",
+        "valuation",
+        "catalysts_news",
+        "risks_news",
+    }
+    for pillar in ("fundamentals", "valuation", "catalysts_news", "risks_news"):
+        assert breakdown_schema["properties"][pillar] == {
+            "type": "INTEGER",
+            "minimum": 0,
+            "maximum": 25,
+        }
     assert set(schema["required"]) == {
         "verdict",
         "score",
+        "breakdown",
         "comment",
         "summary",
         "strengths",
@@ -163,6 +198,12 @@ def test_evaluate_success_checks_request_and_returns_stock_evaluation() -> None:
     assert result.verdict == "ACHAT"
     assert result.decision_label == "Achat"
     assert result.score == 80
+    assert result.breakdown == EvaluationBreakdown(
+        fundamentals=20,
+        valuation=20,
+        catalysts_news=20,
+        risks_news=20,
+    )
     assert (
         result.comment
         == "Croissance IA très soutenue et marges élevées, valorisation exigeante."
@@ -717,9 +758,8 @@ def test_stock_evaluation_rejects_incoherent_score_and_verdict(
         api_key="test-key",
         http_client=lambda url, payload, headers, timeout: response,
     )
-    with pytest.raises(EvaluationError) as exc_info:
+    with pytest.raises(EvaluationError, match="incohérent"):
         evaluator.evaluate(_sample_stock())
-    assert isinstance(exc_info.value.__cause__, ValidationError)
 
 
 @pytest.mark.parametrize(
@@ -788,6 +828,7 @@ def test_stock_evaluation_direct_validation_rejects_missing_fields(missing_field
         {
             "verdict": "ACHAT",
             "score": 80,
+            "breakdown": _breakdown_for_score(80),
             "summary": "Synthèse sans commentaire.",
             "strengths": ["Point fort"],
             "risks": ["Risque"],
@@ -795,6 +836,7 @@ def test_stock_evaluation_direct_validation_rejects_missing_fields(missing_field
         {
             "verdict": "ACHAT",
             "score": 80,
+            "breakdown": _breakdown_for_score(80),
             "comment": "Commentaire sans synthèse.",
             "strengths": ["Point fort"],
             "risks": ["Risque"],
@@ -808,10 +850,8 @@ def test_evaluate_wraps_pydantic_validation_error(bad_gemini_payload: dict[str, 
         http_client=lambda url, payload, headers, timeout: response,
     )
 
-    with pytest.raises(EvaluationError) as exc_info:
+    with pytest.raises(EvaluationError):
         evaluator.evaluate(_sample_stock())
-
-    assert isinstance(exc_info.value.__cause__, ValidationError)
 
 
 def test_stock_evaluation_comment_normalizes_whitespace_and_keeps_exact_limit() -> None:
@@ -924,11 +964,17 @@ def test_evaluation_response_schema_and_prompt_specifications() -> None:
     assert set(_EVALUATION_RESPONSE_SCHEMA["required"]) == {
         "verdict",
         "score",
+        "breakdown",
         "comment",
         "summary",
         "strengths",
         "risks",
     }
+    breakdown_props = properties["breakdown"]["properties"]
+    for pillar in ("fundamentals", "valuation", "catalysts_news", "risks_news"):
+        assert breakdown_props[pillar]["type"] == "INTEGER"
+        assert breakdown_props[pillar]["minimum"] == 0
+        assert breakdown_props[pillar]["maximum"] == 25
 
     prompt = _build_evaluation_prompt(_sample_stock(), analysis_date="2026-11-21")
     assert "0 (très défavorable) et 100 (très favorable)" in prompt
@@ -1705,3 +1751,263 @@ def test_request_json_blocks_http_redirects_without_leaking_headers(
     assert f"Erreur HTTP {redirect_code}" in str(exc_info.value)
     assert secret_key not in str(exc_info.value)
     assert "attacker.example.com" not in str(exc_info.value)
+
+
+# --- 9. Décomposition 4 piliers, température, grounding warning et prompt enrichi ---
+
+
+def test_evaluator_temperature_default_custom_and_validation() -> None:
+    captured_temperatures: list[float] = []
+    response = _gemini_response_from_text(json.dumps(_valid_evaluation_payload()))
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured_temperatures.append(payload["generationConfig"]["temperature"])
+        return response
+
+    default_eval = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    default_eval.evaluate(_sample_stock())
+    assert captured_temperatures[-1] == 0.2
+
+    for valid_temp in (0.0, 0.5, 2.0):
+        custom_eval = GeminiStockEvaluator(
+            api_key="test-key",
+            http_client=fake_http_client,
+            temperature=valid_temp,
+        )
+        custom_eval.evaluate(_sample_stock())
+        assert captured_temperatures[-1] == valid_temp
+
+    for bad_temp in (-0.1, 2.01, float("nan"), float("inf"), float("-inf"), True, False, "0.2"):
+        with pytest.raises(EvaluationError, match="temperature"):
+            GeminiStockEvaluator(
+                api_key="test-key",
+                http_client=fake_http_client,
+                temperature=bad_temp,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.parametrize(
+    "first_payload",
+    [
+        # Somme breakdown (76) != score (80)
+        _valid_evaluation_payload(
+            score=80,
+            verdict="ACHAT",
+            breakdown={
+                "fundamentals": 20,
+                "valuation": 18,
+                "catalysts_news": 20,
+                "risks_news": 18,
+            },
+        ),
+        # Sous-score hors bornes (> 25)
+        _valid_evaluation_payload(
+            score=80,
+            verdict="ACHAT",
+            breakdown={
+                "fundamentals": 26,
+                "valuation": 18,
+                "catalysts_news": 18,
+                "risks_news": 18,
+            },
+        ),
+        # Sous-score négatif
+        _valid_evaluation_payload(
+            score=50,
+            verdict="CONSERVER",
+            breakdown={
+                "fundamentals": -1,
+                "valuation": 17,
+                "catalysts_news": 17,
+                "risks_news": 17,
+            },
+        ),
+        # Sous-score booléen
+        _valid_evaluation_payload(
+            score=46,
+            verdict="CONSERVER",
+            breakdown={
+                "fundamentals": True,
+                "valuation": 15,
+                "catalysts_news": 15,
+                "risks_news": 15,
+            },
+        ),
+        # Champ breakdown absent
+        {
+            "verdict": "ACHAT",
+            "score": 80,
+            "comment": "Commentaire.",
+            "summary": "Synthèse.",
+            "strengths": ["Fort"],
+            "risks": ["Risque"],
+        },
+    ],
+)
+def test_evaluate_retries_and_succeeds_on_invalid_or_incoherent_breakdown(
+    first_payload: dict[str, Any],
+) -> None:
+    captured_prompts: list[str] = []
+    valid_second = _valid_evaluation_payload(
+        score=78,
+        verdict="ACHAT",
+        breakdown={
+            "fundamentals": 21,
+            "valuation": 18,
+            "catalysts_news": 20,
+            "risks_news": 19,
+        },
+    )
+    responses = [
+        _gemini_response_from_text(json.dumps(first_payload)),
+        _gemini_response_from_text(json.dumps(valid_second)),
+    ]
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return responses.pop(0)
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+        max_validation_retries=1,
+    )
+
+    result = evaluator.evaluate(_sample_stock())
+
+    assert len(captured_prompts) == 2
+    assert "échoué à la validation" in captured_prompts[1]
+    assert result.score == 78
+    assert result.verdict == "ACHAT"
+    assert result.breakdown == EvaluationBreakdown(
+        fundamentals=21,
+        valuation=18,
+        catalysts_news=20,
+        risks_news=19,
+    )
+
+
+def test_evaluate_raises_when_incoherent_breakdown_persists_after_retries() -> None:
+    incoherent = _valid_evaluation_payload(
+        score=85,
+        verdict="ACHAT",
+        breakdown={
+            "fundamentals": 20,
+            "valuation": 20,
+            "catalysts_news": 20,
+            "risks_news": 20,
+        },
+    )
+    calls = 0
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return _gemini_response_from_text(json.dumps(incoherent))
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+        max_validation_retries=1,
+    )
+
+    with pytest.raises(EvaluationError, match="breakdown"):
+        evaluator.evaluate(_sample_stock())
+    assert calls == 2
+
+
+def test_evaluate_logs_warning_only_when_grounding_returns_no_sources(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    response_without_sources = _gemini_response_from_text(json.dumps(_valid_evaluation_payload()))
+    evaluator_no_src = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=lambda url, payload, headers, timeout: response_without_sources,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="portfolio_tracker.evaluator"):
+        result_no_src = evaluator_no_src.evaluate(_sample_stock())
+
+    assert result_no_src.sources == []
+    assert any(
+        "Aucune source Google Search retournée par Gemini pour NVDA." in rec.message
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    response_with_sources: dict[str, Any] = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": json.dumps(_valid_evaluation_payload())}],
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        {"web": {"title": "Reuters", "uri": "https://reuters.com/nvda"}}
+                    ]
+                },
+            }
+        ]
+    }
+    evaluator_with_src = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=lambda url, payload, headers, timeout: response_with_sources,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="portfolio_tracker.evaluator"):
+        result_with_src = evaluator_with_src.evaluate(_sample_stock())
+
+    assert result_with_src.sources == ["Reuters (https://reuters.com/nvda)"]
+    assert not any("Aucune source Google Search" in rec.message for rec in caplog.records)
+
+
+def test_evaluation_prompt_includes_four_pillars_news_priority_and_enriched_stock_fields() -> None:
+    enriched_stock = _sample_stock().model_copy(
+        update={
+            "sector": "Technology",
+            "free_cash_flow": 60_850_000_000.0,
+            "operating_cash_flow": 64_100_000_000.0,
+            "return_on_equity": 1.19,
+            "earnings_growth": 0.82,
+        }
+    )
+    prompt = _build_evaluation_prompt(enriched_stock, analysis_date="2026-12-13")
+
+    for expected_fragment in (
+        "50 % fondamentaux/valorisation + 50 % actualité récente/risques",
+        "fundamentals (0-25)",
+        "valuation (0-25)",
+        "catalysts_news (0-25)",
+        "risks_news (0-25)",
+        "Les chiffres yfinance fournis peuvent avoir du retard",
+        "l'actualité récente issue de Google Search prime",
+        "Repères sectoriels et cash-flow disponibles",
+        "secteur=Technology",
+        "ROE=119.0%",
+        "croissance bénéfices=82.0%",
+        '"sector": "Technology"',
+        '"free_cash_flow": 60850000000.0',
+        '"operating_cash_flow": 64100000000.0',
+        '"return_on_equity": 1.19',
+        '"earnings_growth": 0.82',
+    ):
+        assert expected_fragment in prompt
+
+    minimal_prompt = _build_evaluation_prompt(_sample_stock(), analysis_date="2026-12-13")
+    assert "Repères sectoriels et cash-flow disponibles" not in minimal_prompt

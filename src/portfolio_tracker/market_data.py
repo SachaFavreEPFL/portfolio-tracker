@@ -307,6 +307,11 @@ class YFinanceMarketDataProvider:
                 profit_margins=_to_float(info.get("profitMargins")),
                 revenue_growth=_to_float(info.get("revenueGrowth")),
                 recommendation_key=info.get("recommendationKey"),
+                sector=_extract_optional_text(info.get("sector")),
+                free_cash_flow=_to_float(info.get("freeCashflow")),
+                operating_cash_flow=_to_float(info.get("operatingCashflow")),
+                return_on_equity=_to_float(info.get("returnOnEquity")),
+                earnings_growth=_to_float(info.get("earningsGrowth")),
             )
         except ValidationError as exc:
             raise MarketDataError(
@@ -374,6 +379,14 @@ class YFinanceMarketDataProvider:
 def _reject_non_finite_json_constant(value: str) -> Any:
     """Rejette NaN/Infinity dans le cache JSON afin de déclencher une auto-réparation."""
     raise ValueError(f"Constante JSON non finie refusée : {value}")
+
+
+def _extract_optional_text(value: Any) -> str | None:
+    """Retourne une chaîne non vide nettoyée, ou None si absente ou invalide."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
 
 
 def _extract_name(info: dict[str, Any]) -> Any:

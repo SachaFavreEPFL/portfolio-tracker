@@ -1154,3 +1154,88 @@ def test_cache_save_enforces_max_cache_entries_by_evicting_oldest(tmp_path: Path
 
     saved_after_refresh = json.loads(cache_file.read_text(encoding="utf-8"))
     assert set(saved_after_refresh) == {"S3", "S5", "S6"}
+
+
+def test_get_extracts_sector_and_cashflow_metrics_from_yfinance(tmp_path: Path) -> None:
+    cache_file = tmp_path / "stocks.json"
+    mock_ticker = _make_mock_ticker(
+        {
+            "shortName": "NVIDIA Corporation",
+            "currency": "USD",
+            "currentPrice": 140.5,
+            "sector": "  Technology  ",
+            "freeCashflow": 60_850_000_000,
+            "operatingCashflow": 64_100_000_000.5,
+            "returnOnEquity": 1.19,
+            "earningsGrowth": -0.125,
+        }
+    )
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=MagicMock(return_value=mock_ticker),
+    )
+
+    stock = provider.get("NVDA")
+
+    assert stock.sector == "Technology"
+    assert stock.free_cash_flow == 60_850_000_000.0
+    assert stock.operating_cash_flow == 64_100_000_000.5
+    assert stock.return_on_equity == 1.19
+    assert stock.earnings_growth == -0.125
+
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["NVDA"]["data"]["sector"] == "Technology"
+    assert cached["NVDA"]["data"]["free_cash_flow"] == 60_850_000_000.0
+    assert cached["NVDA"]["data"]["operating_cash_flow"] == 64_100_000_000.5
+    assert cached["NVDA"]["data"]["return_on_equity"] == 1.19
+    assert cached["NVDA"]["data"]["earnings_growth"] == -0.125
+
+
+@pytest.mark.parametrize(
+    "raw_fields",
+    [
+        {},
+        {
+            "sector": "",
+            "freeCashflow": None,
+            "operatingCashflow": None,
+            "returnOnEquity": None,
+            "earningsGrowth": None,
+        },
+        {
+            "sector": "   \t\n  ",
+            "freeCashflow": float("nan"),
+            "operatingCashflow": float("inf"),
+            "returnOnEquity": float("-inf"),
+            "earningsGrowth": "N/A",
+        },
+        {
+            "sector": 123,
+            "freeCashflow": True,
+            "operatingCashflow": False,
+            "returnOnEquity": ["0.2"],
+            "earningsGrowth": {"value": 0.1},
+        },
+    ],
+)
+def test_get_defensively_handles_missing_or_invalid_enriched_fields(
+    tmp_path: Path, raw_fields: dict[str, object]
+) -> None:
+    cache_file = tmp_path / "stocks.json"
+    info: dict[str, object] = {
+        "shortName": "Defensive Corp",
+        "currentPrice": 100.0,
+        **raw_fields,
+    }
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=MagicMock(return_value=_make_mock_ticker(info)),
+    )
+
+    stock = provider.get("DEF")
+
+    assert stock.sector is None
+    assert stock.free_cash_flow is None
+    assert stock.operating_cash_flow is None
+    assert stock.return_on_equity is None
+    assert stock.earnings_growth is None

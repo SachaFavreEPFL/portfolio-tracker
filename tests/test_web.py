@@ -1088,6 +1088,7 @@ def test_monthly_run_accepts_valid_oidc_token_and_rejects_invalid_claims(
 ) -> None:
     monkeypatch.delenv(MONTHLY_JOB_SECRET_ENV_VAR, raising=False)
     monkeypatch.delenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, raising=False)
     monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
 
     expected_audience = "https://portfolio.example.run.app/jobs/monthly-run"
@@ -1678,6 +1679,7 @@ def test_refresh_catalog_rejects_unauthenticated_with_403_and_accepts_oidc(
 ) -> None:
     monkeypatch.delenv(MONTHLY_JOB_SECRET_ENV_VAR, raising=False)
     monkeypatch.delenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, raising=False)
     monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
 
     catalog_store = JsonCatalogStore(tmp_path / "catalog-auth")
@@ -1738,7 +1740,7 @@ def test_refresh_catalog_rejects_unauthenticated_with_403_and_accepts_oidc(
         catalog_store=catalog_store,
         market_data=market_data,
         evaluator=evaluator,
-        monthly_job_oidc_audience=expected_audience,
+        catalog_refresh_oidc_audience=expected_audience,
         monthly_job_oidc_email=expected_email,
         oidc_verifier=_verifier,
     )
@@ -2545,7 +2547,7 @@ def test_refresh_catalog_uses_dedicated_oidc_audience_and_logs_actual_path(
     assert seen_audiences[-1] == refresh_audience
 
 
-def test_refresh_catalog_falls_back_to_monthly_oidc_audience_and_fails_closed_without_email(
+def test_refresh_catalog_does_not_fallback_to_monthly_oidc_audience_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -2561,7 +2563,7 @@ def test_refresh_catalog_falls_back_to_monthly_oidc_audience_and_fails_closed_wi
 
     def _verifier(token: str, audience: str) -> dict[str, Any]:
         seen_audiences.append(audience)
-        if token == "valid-fallback" and audience == monthly_audience:
+        if token == "valid-monthly-token" and audience == monthly_audience:
             return {
                 "iss": "https://accounts.google.com",
                 "email": expected_email,
@@ -2578,23 +2580,31 @@ def test_refresh_catalog_falls_back_to_monthly_oidc_audience_and_fails_closed_wi
         {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
     )
 
-    # Repli sur MONTHLY_JOB_OIDC_AUDIENCE quand CATALOG_REFRESH_OIDC_AUDIENCE est absent/blanc.
+    # Aucun repli vers MONTHLY_JOB_OIDC_AUDIENCE si CATALOG_REFRESH_OIDC_AUDIENCE est absent/blanc :
+    # l'endpoint reste fail-closed (403) et un jeton mensuel ne débloque pas /jobs/refresh-catalog.
     monkeypatch.setenv(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, "   ")
     monkeypatch.setenv(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, monthly_audience)
     monkeypatch.setenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, expected_email)
-    fallback_app = create_app(
+    isolated_app = create_app(
         store=store,
-        catalog_store=JsonCatalogStore(tmp_path / "catalog-fallback"),
+        catalog_store=JsonCatalogStore(tmp_path / "catalog-isolated"),
         market_data=market_data,
         evaluator=_FakeContextEvaluator(),
         oidc_verifier=_verifier,
     )
-    fallback_resp = TestClient(fallback_app).post(
-        "/jobs/refresh-catalog",
-        headers={"Authorization": "Bearer valid-fallback"},
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        caplog.clear()
+        denied_without_refresh_aud = TestClient(isolated_app).post(
+            "/jobs/refresh-catalog",
+            headers={"Authorization": "Bearer valid-monthly-token"},
+        )
+    assert denied_without_refresh_aud.status_code == 403
+    assert seen_audiences == []
+    assert any(
+        CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR in rec.getMessage()
+        and MONTHLY_JOB_OIDC_EMAIL_ENV_VAR in rec.getMessage()
+        for rec in caplog.records
     )
-    assert fallback_resp.status_code == 200
-    assert seen_audiences == [monthly_audience]
 
     # Fail-closed (403) si CATALOG_REFRESH_OIDC_AUDIENCE est défini sans MONTHLY_JOB_OIDC_EMAIL.
     monkeypatch.delenv(MONTHLY_JOB_OIDC_EMAIL_ENV_VAR, raising=False)
@@ -2613,7 +2623,7 @@ def test_refresh_catalog_falls_back_to_monthly_oidc_audience_and_fails_closed_wi
         caplog.clear()
         denied = TestClient(fail_closed_app).post(
             "/jobs/refresh-catalog",
-            headers={"Authorization": "Bearer valid-fallback"},
+            headers={"Authorization": "Bearer valid-monthly-token"},
         )
     assert denied.status_code == 403
     assert any(
@@ -2696,3 +2706,107 @@ def test_monthly_run_ignores_expired_catalog_entry_and_recomputes_on_the_fly(
     assert len(telegram.sent_reports) == 1
     sent_valuation = telegram.sent_reports[0][2]
     assert sent_valuation.total_value == pytest.approx(1000.0)
+
+
+def test_webhook_eval_avoids_duplicate_gcs_reads_and_skips_fx_catalog_lookup(
+    tmp_path: Path,
+) -> None:
+    class _CountingCatalogStore(JsonCatalogStore):
+        def __init__(self, directory: Path) -> None:
+            super().__init__(directory)
+            self.get_calls: list[str] = []
+
+        def get_entry(self, symbol: str) -> CatalogEntry | None:
+            self.get_calls.append(symbol)
+            return super().get_entry(symbol)
+
+    now = datetime.now(UTC)
+    catalog_store = _CountingCatalogStore(tmp_path / "catalog-counting")
+    catalog_store.save_entry(
+        _sample_catalog_entry("AAPL", price=200.0, score=80, verdict="ACHAT", updated_at=now)
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="MC.PA",
+            stock=StockData(symbol="MC.PA", name="LVMH", price=500.0, currency="EUR"),
+            evaluation=StockEvaluation(
+                symbol="MC.PA",
+                verdict="CONSERVER",
+                score=65,
+                comment="Entrée catalogue pour MC.PA.",
+                summary="Synthèse catalogue MC.PA.",
+                strengths=["Marque forte"],
+                risks=["Cycle luxe"],
+                model="gemini-catalog",
+            ),
+            updated_at=now,
+        )
+    )
+
+    profile = _sample_profile(
+        profile_id="alice",
+        chat_id="1001",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+        cash=100.0,
+    )
+
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(
+        {
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.90, currency="EUR"),
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
+        }
+    )
+    evaluator = _FakeContextEvaluator()
+    telegram = _FakeTelegramClient()
+    secret = "webhook-dedup-gcs"
+
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        telegram_client=telegram,
+        webhook_secret=secret,
+        webhook_background_eval=False,
+    )
+    client = TestClient(app)
+
+    # 1. eval (cache hit complet) : 1 seule lecture preferences, 1 lecture catalogue par symbole, 0 sur USDEUR=X.
+    resp = client.post(
+        "/telegram/webhook",
+        headers={TELEGRAM_SECRET_HEADER: secret},
+        json={"update_id": 5001, "message": {"chat": {"id": 1001}, "text": "eval"}},
+    )
+    assert resp.status_code == 200
+    assert store.load_calls == 1
+    assert catalog_store.get_calls == ["AAPL", "MC.PA"]
+    assert "USDEUR=X" not in catalog_store.get_calls
+    assert market_data.requested_symbols == ["USDEUR=X"]
+    assert len(telegram.sent_messages) == 1
+    assert "AAPL" in telegram.sent_messages[0][1]
+
+    # 2. eval NVDA (cache miss) : accusé + rapport envoyés, mais 1 seule lecture preferences et 1 lecture par symbole.
+    store.load_calls = 0
+    catalog_store.get_calls.clear()
+    market_data.requested_symbols.clear()
+    telegram.sent_messages.clear()
+
+    resp_miss = client.post(
+        "/telegram/webhook",
+        headers={TELEGRAM_SECRET_HEADER: secret},
+        json={"update_id": 5002, "message": {"chat": {"id": 1001}, "text": "eval NVDA"}},
+    )
+    assert resp_miss.status_code == 200
+    assert store.load_calls == 1
+    assert catalog_store.get_calls.count("NVDA") == 1
+    assert catalog_store.get_calls.count("AAPL") == 1
+    assert catalog_store.get_calls.count("MC.PA") == 1
+    assert "USDEUR=X" not in catalog_store.get_calls
+    assert market_data.requested_symbols == ["USDEUR=X", "NVDA"]
+    assert len(telegram.sent_messages) == 2
+    assert telegram.sent_messages[0][1] == "⏳ Évaluation en cours pour NVDA..."
+    assert "NVDA" in telegram.sent_messages[1][1]

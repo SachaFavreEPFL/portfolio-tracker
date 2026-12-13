@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -19,9 +20,11 @@ from portfolio_tracker._http import (
 )
 from portfolio_tracker.contracts import (
     MAX_COMMENT_LENGTH,
+    EvaluationBreakdown,
     StockData,
     StockEvaluation,
     StockEvaluator,
+    expected_verdict_for_score,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,6 +35,7 @@ DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_TIMEOUT_SECONDS = 60
 DEFAULT_MAX_VALIDATION_RETRIES = 1
+DEFAULT_TEMPERATURE = 0.2
 
 
 def _resolve_default_env_path() -> Path:
@@ -62,6 +66,32 @@ _EVALUATION_RESPONSE_SCHEMA: dict[str, Any] = {
             "minimum": 0,
             "maximum": 100,
         },
+        "breakdown": {
+            "type": "OBJECT",
+            "properties": {
+                "fundamentals": {
+                    "type": "INTEGER",
+                    "minimum": 0,
+                    "maximum": 25,
+                },
+                "valuation": {
+                    "type": "INTEGER",
+                    "minimum": 0,
+                    "maximum": 25,
+                },
+                "catalysts_news": {
+                    "type": "INTEGER",
+                    "minimum": 0,
+                    "maximum": 25,
+                },
+                "risks_news": {
+                    "type": "INTEGER",
+                    "minimum": 0,
+                    "maximum": 25,
+                },
+            },
+            "required": ["fundamentals", "valuation", "catalysts_news", "risks_news"],
+        },
         "comment": {
             "type": "STRING",
         },
@@ -77,7 +107,15 @@ _EVALUATION_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {"type": "STRING"},
         },
     },
-    "required": ["verdict", "score", "comment", "summary", "strengths", "risks"],
+    "required": [
+        "verdict",
+        "score",
+        "breakdown",
+        "comment",
+        "summary",
+        "strengths",
+        "risks",
+    ],
 }
 
 
@@ -174,17 +212,46 @@ def _build_evaluation_prompt(
         if cleaned_context
         else ""
     )
+    extra_context_parts: list[str] = []
+    if stock.sector is not None:
+        extra_context_parts.append(f"secteur={stock.sector}")
+    if stock.free_cash_flow is not None:
+        extra_context_parts.append(f"FCF={stock.free_cash_flow:g}")
+    if stock.operating_cash_flow is not None:
+        extra_context_parts.append(f"OCF={stock.operating_cash_flow:g}")
+    if stock.return_on_equity is not None:
+        extra_context_parts.append(f"ROE={stock.return_on_equity:.1%}")
+    if stock.earnings_growth is not None:
+        extra_context_parts.append(f"croissance bénéfices={stock.earnings_growth:.1%}")
+    extra_context_line = (
+        f"Repères sectoriels et cash-flow disponibles : {', '.join(extra_context_parts)}.\n"
+        if extra_context_parts
+        else ""
+    )
     return (
         "Tu es un analyste financier rigoureux. Évalue l'action ci-dessous en croisant "
         "les données financières fournies avec une recherche Google sur son actualité récente "
         "(derniers résultats trimestriels, guidance, annonces stratégiques ou produits, "
         "risques réglementaires ou géopolitiques, mouvements récents du cours) "
         "et réponds en français au format JSON structuré.\n"
-        "Les données financières fournies peuvent refléter des résultats passés avec du retard : "
-        "pondère ton verdict et ton score si l'actualité récente remet en cause la dynamique historique.\n"
+        "Les chiffres yfinance fournis peuvent avoir du retard par rapport à la situation réelle : "
+        "en cas d'inflexion, l'actualité récente issue de Google Search prime sur les données historiques.\n"
         f"{date_line}"
+        f"{extra_context_line}"
         "- verdict : exactement une valeur parmi ACHAT, CONSERVER ou VENDRE.\n"
+        "- breakdown : décomposition obligatoire en 4 piliers de 0 à 25 chacun "
+        "(équilibre strict 50 % fondamentaux/valorisation + 50 % actualité récente/risques) :\n"
+        "  * fundamentals (0-25) : qualité du modèle économique, moat, marges, cash-flows "
+        "(free_cash_flow, operating_cash_flow), rentabilité (return_on_equity), croissance "
+        "(revenue_growth, earnings_growth) et solidité du bilan, contextualisés par sector.\n"
+        "  * valuation (0-25) : attractivité du PER fwd rapporté au secteur et aux perspectives actuelles.\n"
+        "  * catalysts_news (0-25) : actualité positive et dynamique récente issue de Google Search "
+        "(derniers résultats trimestriels, guidance, carnet de commandes, lancements produits/IA/M&A).\n"
+        "  * risks_news (0-25) : maîtrise des risques récents et structurels issus de Google Search "
+        "(25 = risques très faibles, 0 = risque critique non résolu : gouvernance, contrôle interne, "
+        "antitrust, géopolitique, pression FCF/CapEx, exécution).\n"
         "- score : entier compris entre 0 (très défavorable) et 100 (très favorable), "
+        "OBLIGATOIREMENT égal à fundamentals + valuation + catalysts_news + risks_news, "
         "calibré selon la grille suivante :\n"
         "  * 85-100 (ACHAT forte conviction) : fondamentaux exceptionnels, valorisation nettement "
         "décotée, catalyseurs clairs et risques maîtrisés.\n"
@@ -215,7 +282,9 @@ def _build_evaluation_prompt(
         "  * Cohérence ACHAT opportuniste (70-74) : exige une asymétrie rendement/risque positive ; "
         "si les risques à court terme (ex. repli attendu du BNPA, dette élevée ou rallye récent) "
         "dominent la thèse, préfère CONSERVER (55-69).\n"
-        "- Cohérence stricte entre score et verdict : 0-39 => VENDRE, 40-69 => CONSERVER, 70-100 => ACHAT.\n"
+        "- Cohérence stricte entre breakdown, score et verdict : "
+        "score == fundamentals + valuation + catalysts_news + risks_news, et "
+        "0-39 => VENDRE, 40-69 => CONSERVER, 70-100 => ACHAT.\n"
         f"- comment : avis concis et purement analytique en français ({MAX_COMMENT_LENGTH} caractères maximum) "
         "résumant la thèse (valorisation, catalyseurs, risques) pour un tableur, sans répéter "
         "la note ni la décision (Achat/Conserver/Vendre) qui figurent déjà dans d'autres colonnes. "
@@ -334,6 +403,7 @@ class GeminiStockEvaluator(StockEvaluator):
         timeout: int = DEFAULT_TIMEOUT_SECONDS,
         clock: Callable[[], datetime] = _utc_now,
         max_validation_retries: int = DEFAULT_MAX_VALIDATION_RETRIES,
+        temperature: float = DEFAULT_TEMPERATURE,
     ) -> None:
         self._api_key = resolve_gemini_api_key(api_key=api_key, env_path=env_path)
         cleaned_model = resolve_gemini_model(model)
@@ -346,6 +416,15 @@ class GeminiStockEvaluator(StockEvaluator):
             raise EvaluationError(
                 "max_validation_retries doit être un entier supérieur ou égal à 0."
             )
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
+            or not (0.0 <= temperature <= 2.0)
+        ):
+            raise EvaluationError(
+                "temperature doit être un nombre fini compris entre 0.0 et 2.0."
+            )
 
         self._model = cleaned_model
         self._http_client = http_client
@@ -353,6 +432,7 @@ class GeminiStockEvaluator(StockEvaluator):
         self._timeout = timeout
         self._clock = clock
         self._max_validation_retries = max_validation_retries
+        self._temperature = float(temperature)
 
     def evaluate(
         self,
@@ -376,7 +456,9 @@ class GeminiStockEvaluator(StockEvaluator):
                 prompt = (
                     f"{base_prompt}\n\n"
                     "ATTENTION : ta réponse précédente a échoué à la validation "
-                    f"({last_validation_note}). Respecte strictement le schéma JSON et "
+                    f"({last_validation_note}). Respecte strictement le schéma JSON, "
+                    "la somme exacte score == breakdown.fundamentals + breakdown.valuation "
+                    "+ breakdown.catalysts_news + breakdown.risks_news (chacun entre 0 et 25) et "
                     "la correspondance exacte 0-39 => VENDRE, 40-69 => CONSERVER, 70-100 => ACHAT."
                 )
 
@@ -389,6 +471,7 @@ class GeminiStockEvaluator(StockEvaluator):
                 ],
                 "tools": [{"google_search": {}}],
                 "generationConfig": {
+                    "temperature": self._temperature,
                     "responseMimeType": "application/json",
                     "responseSchema": _EVALUATION_RESPONSE_SCHEMA,
                 },
@@ -420,6 +503,10 @@ class GeminiStockEvaluator(StockEvaluator):
 
             raw_text = _extract_candidate_text(response, stock.symbol, secret=self._api_key)
             sources = _extract_grounding_sources(response)
+            if not sources:
+                logger.warning(
+                    "Aucune source Google Search retournée par Gemini pour %s.", stock.symbol
+                )
 
             try:
                 parsed = json.loads(raw_text)
@@ -451,8 +538,90 @@ class GeminiStockEvaluator(StockEvaluator):
                     f"La réponse JSON de Gemini pour {stock.symbol} doit être un objet."
                 )
 
+            raw_breakdown = parsed.get("breakdown")
+            if not isinstance(raw_breakdown, dict):
+                detail = "champ 'breakdown' absent ou non-objet dans la réponse JSON"
+                if attempt < self._max_validation_retries:
+                    last_validation_note = detail
+                    logger.warning(
+                        "Évaluation Gemini invalide/incohérente pour %s (tentative %d/%d) : %s — nouvelle tentative.",
+                        stock.symbol,
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                        detail,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Évaluation invalide reçue de Gemini pour {stock.symbol} : {detail}."
+                )
+
+            try:
+                breakdown = EvaluationBreakdown.model_validate(raw_breakdown)
+            except ValidationError as exc:
+                if attempt < self._max_validation_retries:
+                    first_err = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
+                    last_validation_note = f"breakdown invalide : {first_err}"
+                    logger.warning(
+                        "Évaluation Gemini invalide/incohérente pour %s (tentative %d/%d) : %s — nouvelle tentative.",
+                        stock.symbol,
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                        last_validation_note,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Évaluation invalide reçue de Gemini pour {stock.symbol} : {exc}"
+                ) from exc
+
+            computed_score = (
+                breakdown.fundamentals
+                + breakdown.valuation
+                + breakdown.catalysts_news
+                + breakdown.risks_news
+            )
+            raw_score = parsed.get("score")
+            if isinstance(raw_score, bool) or not isinstance(raw_score, int) or raw_score != computed_score:
+                detail = (
+                    f"score ({raw_score!r}) incohérent avec la somme du breakdown ({computed_score})"
+                )
+                if attempt < self._max_validation_retries:
+                    last_validation_note = detail
+                    logger.warning(
+                        "Évaluation Gemini invalide/incohérente pour %s (tentative %d/%d) : %s — nouvelle tentative.",
+                        stock.symbol,
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                        detail,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Évaluation invalide reçue de Gemini pour {stock.symbol} : {detail}."
+                )
+
+            expected_verdict = expected_verdict_for_score(computed_score)
+            if parsed.get("verdict") != expected_verdict:
+                detail = (
+                    f"verdict {parsed.get('verdict')!r} incohérent avec le score {computed_score} "
+                    f"(attendu : '{expected_verdict}')"
+                )
+                if attempt < self._max_validation_retries:
+                    last_validation_note = detail
+                    logger.warning(
+                        "Évaluation Gemini invalide/incohérente pour %s (tentative %d/%d) : %s — nouvelle tentative.",
+                        stock.symbol,
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                        detail,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Évaluation invalide reçue de Gemini pour {stock.symbol} : {detail}."
+                )
+
             evaluation_data: dict[str, Any] = {
                 **parsed,
+                "score": computed_score,
+                "breakdown": breakdown,
                 "symbol": stock.symbol,
                 "model": self._model,
                 "sources": sources,

@@ -55,7 +55,7 @@ class StockCatalogStore(Protocol):
 Nouvel endpoint dans `src/portfolio_tracker/web.py`, planifié par **Cloud Scheduler** (ex. quotidiennement ou tous les 3 jours : `0 6 */3 * *`, fuseau `Europe/Paris`) :
 
 - **Sécurité & concurrence** :
-  - Même authentification stricte que `/jobs/monthly-run` (OIDC Google `MONTHLY_JOB_OIDC_AUDIENCE` + `MONTHLY_JOB_OIDC_EMAIL` et/ou `X-Job-Secret`, sinon `403`).
+  - Authentification stricte avec **isolation d'audience OIDC dédiée** : `/jobs/refresh-catalog` exige exclusivement `CATALOG_REFRESH_OIDC_AUDIENCE` (`https://<cloud-run-url>/jobs/refresh-catalog`) + `MONTHLY_JOB_OIDC_EMAIL` (et/ou `X-Job-Secret`, sinon `403`). Aucun repli vers `MONTHLY_JOB_OIDC_AUDIENCE` : un jeton OIDC émis pour `/jobs/monthly-run` ne peut jamais déclencher `/jobs/refresh-catalog`, et l'endpoint reste *fail-closed* (`403`) si `CATALOG_REFRESH_OIDC_AUDIENCE` est absent.
   - Verrou anti-réentrance dédié (`409 Conflict` si un rafraîchissement est déjà en cours).
 - **Algorithme** :
   1. Charge `preferences.json` via `PortfolioStore` et calcule `active_symbols` = union dédupliquée de tous les symboles présents dans `profile.snapshot.positions` (`shares >= 0`) de **tous les profils**.

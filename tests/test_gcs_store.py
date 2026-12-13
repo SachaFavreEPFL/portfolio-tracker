@@ -1,4 +1,7 @@
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -313,6 +316,39 @@ def test_constructor_does_not_instantiate_default_client_lazily(
     assert store.bucket_name == "portfolio-bucket"
     assert store.object_name == DEFAULT_GCS_OBJECT_NAME
     assert called is False
+
+
+def test_gcs_portfolio_store_lazy_client_init_is_thread_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_count = 8
+    barrier = threading.Barrier(worker_count)
+    created_clients: list[_FakeClient] = []
+    count_lock = threading.Lock()
+
+    def _slow_build_client() -> _FakeClient:
+        # Pause volontaire pour exposer toute race condition si le verrou manquait.
+        time.sleep(0.02)
+        client = _FakeClient(_FakeBlob(reload_error=NotFound("absent")))
+        with count_lock:
+            created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(
+        "portfolio_tracker.gcs_store._build_default_storage_client",
+        _slow_build_client,
+    )
+    store = GcsPortfolioStore("portfolio-bucket")
+
+    def _call_get_client() -> Any:
+        barrier.wait()
+        return store._get_client()
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        results = list(executor.map(lambda _: _call_get_client(), range(worker_count)))
+
+    assert len(created_clients) == 1
+    assert all(result is created_clients[0] for result in results)
 
 
 def test_create_portfolio_store_selects_json_when_bucket_unset(

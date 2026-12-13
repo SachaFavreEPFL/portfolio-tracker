@@ -2,6 +2,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -95,12 +96,8 @@ def _resolve_default_catalog_dir() -> Path:
 
 
 def _validate_catalog_symbol(symbol: Any) -> str:
-    """Normalise un symbole et rejette tout nom susceptible de créer un path traversal."""
-    normalized = normalize_symbol(symbol, field_name="symbol")
-    # Rejette les noms cachés ou segments relatifs (".", "..", "A..B") autorisés par le motif brut.
-    if normalized.startswith(".") or ".." in normalized:
-        raise ValueError(f"Symbole invalide pour le stockage catalogue : '{normalized}'.")
-    return normalized
+    """Normalise et valide un symbole pour le stockage catalogue (sans '.' en début ni '..')."""
+    return normalize_symbol(symbol, field_name="symbol")
 
 
 def _normalize_gcs_prefix(prefix: Any) -> str:
@@ -257,6 +254,7 @@ class GcsCatalogStore(StockCatalogStore):
         self._bucket_name = _require_non_empty_name(bucket_name, field_name="bucket_name")
         self._prefix = _normalize_gcs_prefix(prefix)
         self._client = client
+        self._client_lock = threading.Lock()
 
     @property
     def bucket_name(self) -> str:
@@ -275,7 +273,10 @@ class GcsCatalogStore(StockCatalogStore):
 
     def _get_client(self) -> Any:
         if self._client is None:
-            self._client = _build_default_storage_client()
+            # Verrouillage double-check pour éviter plusieurs storage.Client() lors d'un démarrage à froid concurrent.
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_storage_client()
         return self._client
 
     def _get_bucket(self) -> Any:

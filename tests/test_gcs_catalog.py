@@ -1,5 +1,8 @@
 import json
 import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -207,7 +210,20 @@ def test_catalog_entry_is_immutable() -> None:
 
 @pytest.mark.parametrize(
     "bad_symbol",
-    ["", "   ", "AAPL/MSFT", "AAPL MSFT", "A" * 17, "AAPL$", None, 123],
+    [
+        "",
+        "   ",
+        "AAPL/MSFT",
+        "AAPL MSFT",
+        "A" * 17,
+        "AAPL$",
+        ".",
+        "..",
+        ".FOO",
+        "A..B",
+        None,
+        123,
+    ],
 )
 def test_catalog_entry_rejects_invalid_symbol(bad_symbol: Any) -> None:
     valid = _sample_entry("AAPL")
@@ -333,16 +349,22 @@ def test_json_catalog_store_rejects_path_traversal_and_invalid_symbols(
         store.delete_entry(bad_symbol)
 
 
-@pytest.mark.parametrize("bad_catalog_symbol", [".HIDDEN", "A..B"])
+@pytest.mark.parametrize("bad_catalog_symbol", [".", "..", ".HIDDEN", "A..B"])
 def test_json_catalog_store_save_rejects_hidden_or_dotdot_symbol(
     tmp_path: Path,
     bad_catalog_symbol: str,
 ) -> None:
     store = JsonCatalogStore(directory=tmp_path / "catalog")
-    # CatalogEntry accepte le motif brut SYMBOL_PATTERN, mais le store catalogue doit le bloquer.
-    entry = _sample_entry(bad_catalog_symbol)
+    valid = _sample_entry("AAPL")
+    # model_construct contourne la validation CatalogEntry pour vérifier la garde du store.
+    entry = CatalogEntry.model_construct(
+        symbol=bad_catalog_symbol,
+        stock=valid.stock,
+        evaluation=valid.evaluation,
+        updated_at=valid.updated_at,
+    )
 
-    with pytest.raises(ValueError, match="Symbole invalide"):
+    with pytest.raises(ValueError, match="invalide"):
         store.save_entry(entry)
 
 
@@ -618,6 +640,39 @@ def test_gcs_catalog_store_does_not_instantiate_default_client_in_init(
     assert store.bucket_name == "portfolio-bucket"
     assert store.prefix == DEFAULT_GCS_CATALOG_PREFIX
     assert called is False
+
+
+def test_gcs_catalog_store_lazy_client_init_is_thread_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_count = 8
+    barrier = threading.Barrier(worker_count)
+    created_clients: list[_FakeClient] = []
+    count_lock = threading.Lock()
+
+    def _slow_build_client() -> _FakeClient:
+        # Pause volontaire pour exposer toute race condition si le verrou manquait.
+        time.sleep(0.02)
+        client = _FakeClient()
+        with count_lock:
+            created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(
+        "portfolio_tracker.gcs_catalog._build_default_storage_client",
+        _slow_build_client,
+    )
+    store = GcsCatalogStore("portfolio-bucket")
+
+    def _call_get_client() -> Any:
+        barrier.wait()
+        return store._get_client()
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        results = list(executor.map(lambda _: _call_get_client(), range(worker_count)))
+
+    assert len(created_clients) == 1
+    assert all(result is created_clients[0] for result in results)
 
 
 # ---------------------------------------------------------------------------

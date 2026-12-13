@@ -471,11 +471,10 @@ def create_app(
         return os.environ.get(MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR, "").strip()
 
     def _get_catalog_refresh_oidc_audience() -> str:
+        # Isolation stricte : aucun repli vers MONTHLY_JOB_OIDC_AUDIENCE.
         if catalog_refresh_oidc_audience is not None:
-            resolved = catalog_refresh_oidc_audience.strip()
-        else:
-            resolved = os.environ.get(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, "").strip()
-        return resolved or _get_monthly_job_oidc_audience()
+            return catalog_refresh_oidc_audience.strip()
+        return os.environ.get(CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR, "").strip()
 
     def _get_monthly_job_oidc_email() -> str:
         if monthly_job_oidc_email is not None:
@@ -680,8 +679,13 @@ def create_app(
         handler: TelegramUpdateHandler,
         payload: dict[str, Any],
         chat_id: str | None,
+        prepared_context: Any = None,
     ) -> None:
-        reply = handler.handle_update(payload)
+        handle_prepared_fn = getattr(handler, "handle_prepared_update", None)
+        if prepared_context is not None and callable(handle_prepared_fn):
+            reply = handle_prepared_fn(payload, prepared_context)
+        else:
+            reply = handler.handle_update(payload)
         if reply and chat_id is not None:
             try:
                 _get_telegram_client().send_message(chat_id, reply)
@@ -724,8 +728,13 @@ def create_app(
 
         chat_id = extract_chat_id(payload)
 
-        ack_fn = getattr(handler, "get_ack_message", None)
-        ack_message = ack_fn(payload) if callable(ack_fn) else None
+        prepare_fn = getattr(handler, "prepare_update", None)
+        prepared_context: Any = None
+        if callable(prepare_fn):
+            ack_message, prepared_context = prepare_fn(payload)
+        else:
+            ack_fn = getattr(handler, "get_ack_message", None)
+            ack_message = ack_fn(payload) if callable(ack_fn) else None
         if isinstance(ack_message, str) and chat_id is not None:
             try:
                 client = _get_telegram_client()
@@ -752,10 +761,12 @@ def create_app(
             # Sur Cloud Run avec CPU throttling, exécuter dans le cycle de la requête par défaut ;
             # la délégation en BackgroundTasks est opt-in pour les déploiements --no-cpu-throttling.
             if _is_webhook_background_eval_enabled():
-                background_tasks.add_task(_process_and_reply, handler, payload, chat_id)
+                background_tasks.add_task(
+                    _process_and_reply, handler, payload, chat_id, prepared_context
+                )
                 return {"ok": True}
 
-        _process_and_reply(handler, payload, chat_id)
+        _process_and_reply(handler, payload, chat_id, prepared_context)
         return {"ok": True}
 
     @application.post("/jobs/refresh-catalog", response_model=None)

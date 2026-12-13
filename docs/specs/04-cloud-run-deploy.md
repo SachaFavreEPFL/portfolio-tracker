@@ -63,8 +63,9 @@ Application **FastAPI** légère exposant 3 routes :
 | --- | --- | --- |
 | `PORTFOLIO_GCS_BUCKET` | *(obligatoire sur Cloud Run)* | Nom du bucket GCS hébergeant `preferences.json`. |
 | `PORTFOLIO_GCS_OBJECT` | `preferences.json` | Nom de l'objet JSON dans le bucket GCS. |
-| `MONTHLY_JOB_OIDC_AUDIENCE` | *(recommandé en prod)* | Audience OIDC attendue pour les jetons Cloud Scheduler (`https://<cloud-run-url>/jobs/monthly-run`). |
-| `MONTHLY_JOB_OIDC_EMAIL` | *(recommandé en prod)* | Email du Service Account Cloud Scheduler autorisé à déclencher `/jobs/monthly-run`. |
+| `MONTHLY_JOB_OIDC_AUDIENCE` | *(recommandé en prod)* | Audience OIDC attendue pour les jetons Cloud Scheduler sur `/jobs/monthly-run` (`https://<cloud-run-url>/jobs/monthly-run`). |
+| `CATALOG_REFRESH_OIDC_AUDIENCE` | *(recommandé en prod)* | Audience OIDC dédiée et isolée pour `/jobs/refresh-catalog` (`https://<cloud-run-url>/jobs/refresh-catalog`). Aucun repli vers `MONTHLY_JOB_OIDC_AUDIENCE` (*fail-closed* `403` si absente avec OIDC activé). |
+| `MONTHLY_JOB_OIDC_EMAIL` | *(recommandé en prod)* | Email du Service Account Cloud Scheduler autorisé à déclencher `/jobs/monthly-run` et `/jobs/refresh-catalog`. |
 | `GEMINI_MODEL` | `gemini-4-hydrogen` (`DEFAULT_GEMINI_MODEL`) | Modèle Gemini résolu automatiquement par `GeminiStockEvaluator` (repli sur le modèle par défaut si absent ou vide). |
 | `PORTFOLIO_TRACKER_CACHE_PATH` | `/tmp/stocks_cache.json` *(via `Dockerfile`)* | Chemin du cache JSON local des données `yfinance`. |
 | `PORTFOLIO_ENABLE_DOCS` | `false` | Active `/docs`, `/redoc` et `/openapi.json` uniquement si défini à `true`. |
@@ -101,7 +102,7 @@ gcloud projects add-iam-policy-binding "<gcp-project-id>" \
 ### Déploiement du service Cloud Run
 - `min-instances=0`, `max-instances=1` (suffisant pour un usage mono-utilisateur et limite les coûts).
 - `--service-account` pointe impérativement vers le Service Account dédié créé ci-dessus.
-- `--allow-unauthenticated` est requis si le service reçoit directement le webhook Telegram (protégé par `TELEGRAM_WEBHOOK_SECRET`), tout en protégeant `/jobs/monthly-run` par OIDC Google (`MONTHLY_JOB_OIDC_AUDIENCE` + `MONTHLY_JOB_OIDC_EMAIL`) et/ou `MONTHLY_JOB_SECRET`.
+- `--allow-unauthenticated` est requis si le service reçoit directement le webhook Telegram (protégé par `TELEGRAM_WEBHOOK_SECRET`), tout en protégeant `/jobs/monthly-run` et `/jobs/refresh-catalog` par OIDC Google avec audiences isolées (`MONTHLY_JOB_OIDC_AUDIENCE` et `CATALOG_REFRESH_OIDC_AUDIENCE` + `MONTHLY_JOB_OIDC_EMAIL`) et/ou `MONTHLY_JOB_SECRET`.
   - Si vous séparez le job mensuel sur un service privé dédié, déployez-le avec `--no-allow-unauthenticated` et accordez `roles/run.invoker` au Service Account de Cloud Scheduler.
 
 ```zsh
@@ -113,7 +114,7 @@ gcloud run deploy portfolio-tracker \
   --min-instances 0 \
   --max-instances 1 \
   --timeout 900 \
-  --set-env-vars "PORTFOLIO_GCS_BUCKET=<votre-bucket>,GEMINI_MODEL=gemini-4-hydrogen,PORTFOLIO_ENABLE_DOCS=false,PORTFOLIO_WEBHOOK_BACKGROUND_EVAL=false,MONTHLY_JOB_OIDC_AUDIENCE=https://<cloud-run-url>/jobs/monthly-run,MONTHLY_JOB_OIDC_EMAIL=<scheduler-sa>@<gcp-project-id>.iam.gserviceaccount.com" \
+  --set-env-vars "PORTFOLIO_GCS_BUCKET=<votre-bucket>,GEMINI_MODEL=gemini-4-hydrogen,PORTFOLIO_ENABLE_DOCS=false,PORTFOLIO_WEBHOOK_BACKGROUND_EVAL=false,MONTHLY_JOB_OIDC_AUDIENCE=https://<cloud-run-url>/jobs/monthly-run,CATALOG_REFRESH_OIDC_AUDIENCE=https://<cloud-run-url>/jobs/refresh-catalog,MONTHLY_JOB_OIDC_EMAIL=<scheduler-sa>@<gcp-project-id>.iam.gserviceaccount.com" \
   --set-secrets "GEMINI_API_KEY=GEMINI_API_KEY:latest,TELEGRAM_BOT_TOKEN=TELEGRAM_BOT_TOKEN:latest,TELEGRAM_WEBHOOK_SECRET=TELEGRAM_WEBHOOK_SECRET:latest"
 ```
 

@@ -8,12 +8,15 @@ import pytest
 from pydantic import ValidationError
 
 from portfolio_tracker.contracts import (
+    EvaluationBreakdown,
     MarketDataProvider,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
     PreferencesConfig,
     StockData,
+    StockEvaluation,
+    normalize_symbol,
 )
 from portfolio_tracker.json_store import (
     PREFERENCES_PATH_ENV_VAR,
@@ -154,11 +157,22 @@ def test_portfolio_position_accepts_valid_strict_symbols(raw_symbol: str, expect
         "<script>",
         "NVDA\nAAPL",
         "NVDA$1",
+        ".",
+        "..",
+        ".FOO",
+        " .foo ",
+        "A..B",
     ],
 )
 def test_portfolio_position_rejects_invalid_symbol_formats(bad_symbol: str) -> None:
     with pytest.raises(ValidationError, match="invalide"):
         PortfolioPosition(symbol=bad_symbol, shares=1.0)
+
+
+@pytest.mark.parametrize("bad_symbol", [".", "..", ".FOO", " .foo ", "A..B", "..A"])
+def test_normalize_symbol_rejects_hidden_and_dotdot_symbols(bad_symbol: str) -> None:
+    with pytest.raises(ValueError, match="invalide"):
+        normalize_symbol(bad_symbol)
 
 
 def test_portfolio_snapshot_rejects_duplicate_symbols_after_normalization() -> None:
@@ -843,3 +857,126 @@ def test_json_store_cleans_temp_file_when_replace_fails(
 
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+# --- 4. Rétrocompatibilité StockData / StockEvaluation et validation EvaluationBreakdown ---
+
+
+def test_stock_data_and_evaluation_backward_compatible_without_new_fields() -> None:
+    legacy_stock_json = json.dumps(
+        {
+            "symbol": "NVDA",
+            "name": "NVIDIA Corporation",
+            "currency": "USD",
+            "price": 140.5,
+            "forward_pe": 35.1,
+        }
+    )
+    stock = StockData.model_validate_json(legacy_stock_json)
+    assert stock.symbol == "NVDA"
+    assert stock.sector is None
+    assert stock.free_cash_flow is None
+    assert stock.operating_cash_flow is None
+    assert stock.return_on_equity is None
+    assert stock.earnings_growth is None
+
+    legacy_eval_json = json.dumps(
+        {
+            "symbol": "NVDA",
+            "verdict": "ACHAT",
+            "score": 82,
+            "comment": "Croissance IA solide.",
+            "summary": "Fondamentaux solides.",
+            "strengths": ["Moat logiciel"],
+            "risks": ["Valorisation exigeante"],
+            "model": "gemini-4-hydrogen",
+        }
+    )
+    evaluation = StockEvaluation.model_validate_json(legacy_eval_json)
+    assert evaluation.score == 82
+    assert evaluation.breakdown is None
+    assert evaluation.sources == []
+
+
+def test_evaluation_breakdown_bounds_and_immutability() -> None:
+    min_breakdown = EvaluationBreakdown(
+        fundamentals=0,
+        valuation=0,
+        catalysts_news=0,
+        risks_news=0,
+    )
+    assert min_breakdown.fundamentals == 0
+
+    max_breakdown = EvaluationBreakdown(
+        fundamentals=25,
+        valuation=25,
+        catalysts_news=25,
+        risks_news=25,
+    )
+    assert max_breakdown.risks_news == 25
+
+    with pytest.raises(ValidationError):
+        setattr(max_breakdown, "fundamentals", 10)
+
+
+@pytest.mark.parametrize("field_name", ["fundamentals", "valuation", "catalysts_news", "risks_news"])
+@pytest.mark.parametrize("bad_value", [-1, 26, True, False, 12.5, "abc"])
+def test_evaluation_breakdown_rejects_out_of_bounds_and_booleans(
+    field_name: str, bad_value: object
+) -> None:
+    payload: dict[str, object] = {
+        "fundamentals": 15,
+        "valuation": 15,
+        "catalysts_news": 15,
+        "risks_news": 15,
+    }
+    payload[field_name] = bad_value
+    with pytest.raises(ValidationError):
+        EvaluationBreakdown.model_validate(payload)
+
+
+def test_stock_evaluation_breakdown_coherence() -> None:
+    valid_breakdown = EvaluationBreakdown(
+        fundamentals=22,
+        valuation=18,
+        catalysts_news=21,
+        risks_news=19,
+    )
+    evaluation = StockEvaluation(
+        symbol="NVDA",
+        verdict="ACHAT",
+        score=80,
+        breakdown=valid_breakdown,
+        comment="Croissance soutenue.",
+        summary="Synthèse factuelle.",
+        strengths=["Marges"],
+        risks=["Cycle"],
+        model="gemini-4-hydrogen",
+    )
+    assert evaluation.breakdown == valid_breakdown
+
+    with pytest.raises(ValidationError, match="breakdown"):
+        StockEvaluation(
+            symbol="NVDA",
+            verdict="ACHAT",
+            score=81,
+            breakdown=valid_breakdown,
+            comment="Croissance soutenue.",
+            summary="Synthèse factuelle.",
+            strengths=["Marges"],
+            risks=["Cycle"],
+            model="gemini-4-hydrogen",
+        )
+
+    evaluation_without_breakdown = StockEvaluation(
+        symbol="NVDA",
+        verdict="CONSERVER",
+        score=60,
+        breakdown=None,
+        comment="Valorisation tendue.",
+        summary="Synthèse factuelle.",
+        strengths=["Solidité"],
+        risks=["Multiple élevé"],
+        model="gemini-4-hydrogen",
+    )
+    assert evaluation_without_breakdown.breakdown is None

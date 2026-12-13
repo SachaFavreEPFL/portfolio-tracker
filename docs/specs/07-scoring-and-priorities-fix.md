@@ -1,85 +1,110 @@
-# Étape 8 — Calibration du scoring Gemini et correction du Top 5 priorités
+# Étape 8 — Qualité des analyses Gemini et suppression du Top 5 priorités
 
 ## 1. Objectif
-Corriger les biais identifiés lors de l'audit des résultats d'évaluation et de priorisation sur le portefeuille réel :
-1. **Biais du Top 5 priorités** : la formule linéaire `score × (1 - weight_pct / max_pct)` avantage excessivement les petites lignes à conviction modérée (*ACHAT opportuniste*, 70-74) au détriment des plus fortes convictions (`≥ 80`) pourtant loin du plafond d'exposition.
-2. **Calibration hétérogène des Big Tech à fort CapEx IA** : écart excessif (~20 points) entre des profils aux risques similaires (ex. CapEx IA comprimant le FCF + procédures antitrust), faisant basculer certains dossiers en `CONSERVER sous surveillance` (`40-54`) tandis que des pairs comparables restent en `ACHAT` (`70-74`).
-3. **Gestion des multiples atypiques et écarts de `PER fwd`** : encadrer l'interprétation des `forward_pe` anormalement bas ou en décalage avec l'actualité récente.
+Recentrer le bilan Telegram à **100 % sur la qualité, la stabilité et la lisibilité des analyses Gemini**, en conservant un équilibre strict **50 % fondamentaux/valorisation + 50 % actualité récente/risques** :
+1. **Suppression de la section « Top 5 priorités »** *(fait)* : élimine les biais mécaniques des formules score × poids.
+2. **Scoring décomposé en 4 sous-scores explicites (`0-25` chacun)** : supprime le score « boîte noire » sujet aux écarts subjectifs de 20 points entre pairs, tout en calculant le score total de façon déterministe en Python.
+3. **Enrichissement léger de `StockData` (`yfinance`)** : fournit le contexte sectoriel et cash-flow de base sans remplacer la lecture de l'actualité Google Search, qui reste prioritaire en cas d'inflexion.
+4. **Stabilité et vérifiabilité** : `temperature: 0.2`, alerte log si `sources` (grounding web) est vide, et fiche détaillée sur `eval <SYMBOL>`.
 
 ---
 
-## 2. Correction du classement Top 5 priorités (`src/portfolio_tracker/telegram_bot.py`)
+## 2. Suppression du Top 5 priorités (`src/portfolio_tracker/telegram_bot.py`) *(fait)*
+- La section `🏆 Top 5 priorités` et les helpers associés (`compute_target_weight_pct`, `select_buy_priorities`) sont retirés de `format_portfolio_report`.
+- Le bilan complet affiche uniquement :
+  1. La répartition du portefeuille (`format_portfolio_display`) avec alertes d'exposition `⚠️`.
+  2. La liste `🧠 Analyses Gemini :` triée par score décroissant puis symbole alphabétique.
+  3. L'éventuelle section `⚠️ Symboles en erreur :`.
 
-### Problème constaté
-Dans `format_portfolio_evaluation`, la priorité d'achat est calculée par :
+---
+
+## 3. Contrats métier rétrocompatibles (`src/portfolio_tracker/contracts.py`)
+
+### 3.1 Enrichissement léger de `StockData`
+Ajout de 5 champs optionnels (tous `= None` par défaut pour préserver 100 % de rétrocompatibilité avec le cache local et les objets `catalog/<SYMBOL>.json` déjà sur GCS) :
+- `sector: str | None = None`
+- `free_cash_flow: float | None = None`
+- `operating_cash_flow: float | None = None`
+- `return_on_equity: float | None = None`
+- `earnings_growth: float | None = None`
+
+### 3.2 Décomposition du score (`EvaluationBreakdown`)
+Nouveau modèle Pydantic immuable (`ConfigDict(frozen=True)`) :
 ```python
-margin = max(0.0, 1.0 - (weight_pct / max_pct))
-priority = evaluation.score * margin
+class EvaluationBreakdown(BaseModel):
+    """Décomposition explicite du score en 4 piliers de 0 à 25."""
+
+    model_config = ConfigDict(frozen=True)
+
+    fundamentals: int = Field(ge=0, le=25)
+    valuation: int = Field(ge=0, le=25)
+    catalysts_news: int = Field(ge=0, le=25)
+    risks_news: int = Field(ge=0, le=25)
 ```
-Avec `max_pct = 15.0%`, une ligne à `72/100` pesant `3.5%` obtient `55.20`, alors qu'une ligne à `81/100` pesant `6.1%` tombe à `48.06`, et une ligne à `80/100` pesant `7.7%` tombe à `38.93`.
-
-### Spécification cible
-Remplacer la pondération par marge linéaire par une **règle de rééquilibrage sur poids cible** portée par deux fonctions pures et testables dans `src/portfolio_tracker/telegram_bot.py` :
-
-1. **`compute_target_weight_pct`** — calcul du poids cible d'équipondération plafonné :
-   - `target_pct = min(100.0 / N, max_position_pct)` où `N` est le nombre de positions réellement détenues (`shares > 0`).
-   - Si `max_position_pct <= 0`, retourner `0.0`.
-   - Si `N == 0` (aucune position détenue), se replier sur `max_position_pct`.
-
-2. **`select_buy_priorities`** — sélection et tri déterministe des priorités d'achat :
-   - **Sélection primaire (rééquilibrage)** : retenir les actions au verdict `ACHAT` non surpondérées (`not exceeds_max_weight`) vérifiant `weight_pct < target_pct`, triées par `(-score, weight_pct, symbol)`.
-   - **Repli propre (*fallback*)** : si aucune action `ACHAT` n'est sous `target_pct`, retenir les actions `ACHAT` non surpondérées (`not exceeds_max_weight`) vérifiant `weight_pct < max_position_pct`, triées par `(-score, weight_pct, symbol)`.
-
-- **Propriétés garanties** :
-  - Priorise d'abord les plus fortes convictions (`score` décroissant) parmi les lignes sous-pondérées par rapport au poids cible `target_pct`.
-  - À score égal, favorise la position la moins pondérée (`weight_pct` croissant), puis l'ordre alphabétique (`symbol`) pour un classement 100 % déterministe.
-  - Exclut systématiquement les titres surpondérés (`exceeds_max_weight`) ou au plafond (`weight_pct >= max_position_pct`).
-  - Garantit une restitution utile même lorsqu'aucun titre `ACHAT` ne se trouve sous `target_pct`, grâce au repli sous `max_position_pct`.
-
-- **Format d'affichage Telegram** :
-  - **Cas nominal** (sélection primaire sous `target_pct`) :
-    - En-tête : `🏆 Top 5 priorités (rééquilibrage < {target_pct:.1f}%) :`
-    - Ligne : `{rank}. {symbol} — {score}/100 | poids {w:.1f}% / cible {target_pct:.1f}%`
-  - **Cas repli** (aucune `ACHAT` sous `target_pct`, sélection sous `max_position_pct`) :
-    - En-tête : `🏆 Top 5 priorités (sous limite {max_pct:.1f}%) :`
-    - Ligne : `{rank}. {symbol} — {score}/100 | poids {w:.1f}% / {max_pct:.1f}%`
-  - **Cas vide** (aucune `ACHAT` non surpondérée sous `max_position_pct`) :
-    - En-tête : `🏆 Top 5 priorités :`
-    - Contenu : `Aucune priorité d'achat sous la limite d'exposition.`
+- Ajout d'un champ optionnel `breakdown: EvaluationBreakdown | None = None` sur `StockEvaluation` (optionnel pour relire sans casser les anciennes `CatalogEntry` GCS jusqu'au prochain refresh).
+- Rejeter les booléens (`isinstance(v, bool)`) sur les 4 champs de `EvaluationBreakdown`, comme sur `StockEvaluation.score`.
+- Si `breakdown is not None`, un `model_validator(mode="after")` vérifie que `self.score == breakdown.fundamentals + breakdown.valuation + breakdown.catalysts_news + breakdown.risks_news`.
 
 ---
 
-## 3. Calibration du prompt d'évaluation Gemini (`src/portfolio_tracker/evaluator.py`)
-
-Ajouter dans `_build_evaluation_prompt` trois règles d'arbitrage explicites :
-
-1. **CapEx d'infrastructure et FCF** :
-   - Distinguer un FCF temporairement comprimé ou négatif par des investissements de capacité volontaires et financés par une forte génération de trésorerie opérationnelle (sans dégradation du bilan) d'une détérioration structurelle du modèle économique.
-   - Ne réserver la tranche `40-54 (CONSERVER sous surveillance)` qu'aux dossiers présentant un risque critique non maîtrisé (gouvernance/contrôle interne, litige existentiel, perte d'avantage concurrentiel ou tension bilancielle), et appliquer un barème homogène entre pairs comparables exposés aux mêmes cycles CapEx ou procédures antitrust.
-2. **Multiples `PER fwd` atypiques** :
-   - Si le `forward_pe` issu des données fournies paraît anormalement bas au regard de la croissance ou des marges historiques (ex. `< 10x` sur une valeur de forte croissance) ou diverge sensiblement des données récentes issues de la recherche Google, privilégier le multiple prospectif cohérent avec l'actualité récente et mentionner l'anomalie de consensus dans `risks`.
-3. **Cohérence des arguments `ACHAT` opportuniste (`70-74`)** :
-   - Rappeler qu'un verdict `ACHAT` (même `70-74`) suppose une asymétrie rendement/risque positive : si les risques à court terme (ex. repli attendu du BNPA, dette élevée et rallye récent) dominent la thèse, privilégier `CONSERVER (55-69)`.
+## 4. Données marché (`src/portfolio_tracker/market_data.py`)
+Dans `YFinanceMarketDataProvider._extract_stock_data` (ou équivalent), extraire de `ticker.info` de manière défensive (`None` si absent/invalide/non fini) :
+- `sector` (`info.get("sector")`, chaîne non vide nettoyée)
+- `free_cash_flow` (`info.get("freeCashflow")`)
+- `operating_cash_flow` (`info.get("operatingCashflow")`)
+- `return_on_equity` (`info.get("returnOnEquity")`)
+- `earnings_growth` (`info.get("earningsGrowth")`)
 
 ---
 
-## 4. Impact technique
-- **`src/portfolio_tracker/telegram_bot.py`** :
-  - Ajout des fonctions pures `compute_target_weight_pct` et `select_buy_priorities` et utilisation dans `format_portfolio_evaluation` (avec formatage dédié pour les cas nominal, repli et vide).
-- **`src/portfolio_tracker/evaluator.py`** :
-  - Mise à jour de `_build_evaluation_prompt` avec les règles de calibration ci-dessus.
-- Aucune modification des contrats Pydantic (`contracts.py`), du stockage (`json_store.py` / `gcs_store.py`), ni des commandes Telegram existantes.
+## 5. Évaluation Gemini (`src/portfolio_tracker/evaluator.py`)
+
+### 5.1 Schéma JSON et calcul déterministe du score
+- Ajouter `breakdown` (objet requis avec `fundamentals`, `valuation`, `catalysts_news`, `risks_news`, chacun `INTEGER` `0..25`) dans `_EVALUATION_RESPONSE_SCHEMA`.
+- Côté Python, après décodage JSON :
+  - Valider les 4 sous-scores (`0..25`, non booléens).
+  - Calculer `computed_score = fundamentals + valuation + catalysts_news + risks_news` et l'utiliser comme score de référence (ou rejeter en retry si le `score` renvoyé par Gemini diverge de `computed_score`, afin d'éviter toute contradiction entre `verdict`, `score` et `breakdown`).
+  - Vérifier la cohérence stricte avec `expected_verdict_for_score(computed_score)`.
+
+### 5.2 Calibration du prompt (`_build_evaluation_prompt`)
+Conserver les règles d'arbitrage existantes et structurer la notation autour des 4 piliers (50 % fondamentaux/valorisation, 50 % actualité/risques) :
+1. **`fundamentals` (0-25)** : qualité du modèle économique, moat, marges, solidité du bilan (contextualisés par `sector`).
+2. **`valuation` (0-25)** : attractivité du `PER fwd` rapporté au secteur et aux perspectives actuelles.
+3. **`catalysts_news` (0-25)** : **actualité positive & dynamique récente** issue de Google Search (derniers résultats trimestriels, guidance, carnet de commandes, lancements produits/IA/M&A).
+4. **`risks_news` (0-25)** : **maîtrise des risques récents & structurels** issus de Google Search (25 = risques très faibles, 0 = risque critique non résolu : gouvernance, contrôle interne, antitrust, géopolitique, pression FCF/CapEx, exécution).
+- Rappeler explicitement que les chiffres `yfinance` peuvent avoir du retard et que **l'actualité récente prime en cas d'inflexion**.
+- Conserver les 3 garde-fous : distinction CapEx d'infrastructure volontaire vs détérioration structurelle du FCF (barème homogène entre pairs), signalement des `PER fwd` atypiques (`< 10x` sur valeur de croissance) dans `risks`, et exigence d'asymétrie positive pour `ACHAT` opportuniste (`70-74`).
+
+### 5.3 Stabilité & vérification du grounding
+- Ajouter `"temperature": 0.2` dans `generationConfig` (configurable via paramètre optionnel `temperature: float = 0.2` sur `GeminiStockEvaluator`, borné `0.0 <= temperature <= 2.0`).
+- Si `sources` extrait de `groundingMetadata` est vide, journaliser un `logger.warning("Aucune source Google Search retournée par Gemini pour %s.", stock.symbol)`.
 
 ---
 
-## 5. Critères d'acceptation
-- **`tests/test_telegram_bot.py`** :
-  - Vérifier `compute_target_weight_pct` : calcul `min(100.0 / N, max_position_pct)` pour `N > 0`, repli à `max_position_pct` si `N == 0`, et retour `0.0` si `max_position_pct <= 0`.
-  - Vérifier `select_buy_priorities` :
-    - sélection primaire des actions `ACHAT` non surpondérées (`not exceeds_max_weight`) avec `weight_pct < target_pct`, triées par `(-score, weight_pct, symbol)` ;
-    - repli propre sur les `ACHAT` non surpondérées avec `weight_pct < max_position_pct` (même ordre de tri) lorsqu'aucune ne passe sous `target_pct` ;
-    - exclusion des lignes non `ACHAT`, surpondérées ou à `weight_pct >= max_position_pct`.
-  - Vérifier l'affichage Telegram dans `format_portfolio_evaluation` pour les trois cas : nominal (`rééquilibrage < ...` et `cible ...%`), repli (`sous limite ...`), et vide (`Aucune priorité d'achat sous la limite d'exposition.`).
+## 6. Fiche détaillée sur `eval <SYMBOL>` (`src/portfolio_tracker/telegram_bot.py`)
+- **`eval` (portefeuille complet)** : reste compact (**1 ligne par action** dans `🧠 Analyses Gemini :`, inchangé).
+- **`eval <SYMBOL>` (un seul titre explicitement demandé)** : enrichir l'affichage de l'analyse avec :
+  - La ligne habituelle `{emoji} {symbol} — {verdict} ({score}/100) : {comment}`
+  - Si `evaluation.breakdown is not None` : une ligne lisible des 4 sous-scores, ex. :
+    `📊 Détail : Fondamentaux {f}/25 | Valorisation {v}/25 | Actualité {c}/25 | Risques {r}/25`
+  - `📝 Synthèse : {evaluation.summary}`
+  - `✅ Points forts :` (puces `• ...` si non vide)
+  - `⚠️ Risques :` (puces `• ...` si non vide)
+  - Si `not evaluation.sources` : une note discrète `ℹ️ Aucune source web récente citée.`
+
+---
+
+## 7. Critères d'acceptation
+- **`tests/test_portfolio_domain.py` / `tests/test_market_data.py`** :
+  - Rétrocompatibilité de `StockData` et `StockEvaluation` (désérialisation JSON sans les nouveaux champs).
+  - Validation `EvaluationBreakdown` (bornes `0..25`, rejet des booléens, cohérence `score == somme(breakdown)`).
+  - Extraction défensive des 5 nouveaux champs `yfinance` (`sector`, `free_cash_flow`, `operating_cash_flow`, `return_on_equity`, `earnings_growth`).
 - **`tests/test_evaluator.py`** :
-  - Vérifier que le prompt généré par `_build_evaluation_prompt` contient les consignes sur la distinction CapEx/FCF structurel vs cyclique et le signalement des `PER fwd` atypiques.
+  - Vérification de `temperature: 0.2` et du schéma `breakdown` dans le payload Gemini.
+  - Vérification du calcul/validation du score depuis `breakdown` (y compris retry en cas de somme incohérente ou hors bornes).
+  - Vérification du `WARNING` journalisé lorsque `groundingMetadata` ne retourne aucune source.
+  - Vérification des consignes 4 piliers et priorité à l'actualité dans `_build_evaluation_prompt`.
+- **`tests/test_telegram_bot.py`** :
+  - `eval` global reste compact (pas de fiche détaillée ni de Top 5).
+  - `eval <SYMBOL>` affiche les 4 sous-scores (si présents), `summary`, `strengths`, `risks`, et la mention d'absence de sources si `sources == []`, tout en restant rétrocompatible si `breakdown is None`.
 - `python3 harness/check.py` (`ruff`, `mypy`, `pytest`) entièrement vert.
