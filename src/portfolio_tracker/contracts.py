@@ -7,9 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 MAX_COMMENT_LENGTH = 200
 MAX_RATIONALE_LENGTH = 280
+MAX_DIAGNOSIS_LENGTH = 240
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
+AdviseActionType = Literal["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"]
 
 VERDICT_DISPLAY_LABELS: dict[Verdict, str] = {
     "ACHAT": "Achat",
@@ -477,6 +479,8 @@ class SuggestPositionContext(BaseModel):
     country: str | None = None
     currency: str | None = None
     score: int | None = None
+    verdict: str | None = None
+    summary: str | None = None
 
     @field_validator("symbol", mode="before")
     @classmethod
@@ -561,3 +565,133 @@ class StockSuggester(Protocol):
         strategy: str,
         max_position_pct: float,
     ) -> DiversificationSuggestions: ...
+
+
+ADVISE_BUY_ACTIONS: tuple[AdviseActionType, ...] = ("RENFORCER", "INITIER", "DIVERSIFIER")
+
+
+class PortfolioAdviceItem(BaseModel):
+    """Recommandation unitaire d'amélioration de portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    action: AdviseActionType
+    symbol: str
+    name: str
+    sector: str
+    allocation_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    rationale: str
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("name", "sector", mode="before")
+    @classmethod
+    def _validate_non_empty_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("allocation_pct", mode="before")
+    @classmethod
+    def _reject_bool_allocation(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="allocation_pct")
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _normalize_rationale(cls, value: Any) -> str:
+        return _normalize_bounded_text(
+            value,
+            max_length=MAX_RATIONALE_LENGTH,
+            field_name="La justification",
+        )
+
+
+class PortfolioAdvice(BaseModel):
+    """Conseil global d'amélioration du portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    diagnosis: str
+    recommendations: list[PortfolioAdviceItem]
+    budget_amount: float | None = Field(default=None, gt=0)
+    model: str
+    sources: list[str] = Field(default_factory=list)
+
+    @field_validator("diagnosis", mode="before")
+    @classmethod
+    def _normalize_diagnosis(cls, value: Any) -> str:
+        return _normalize_bounded_text(
+            value,
+            max_length=MAX_DIAGNOSIS_LENGTH,
+            field_name="Le diagnostic",
+        )
+
+    @field_validator("budget_amount", mode="before")
+    @classmethod
+    def _reject_bool_budget(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="budget_amount")
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _validate_model(cls, value: Any) -> str:
+        return _require_non_empty_str(value, field_name="model")
+
+    @model_validator(mode="after")
+    def _validate_recommendations(self) -> Self:
+        count = len(self.recommendations)
+        if not (3 <= count <= 5):
+            raise ValueError(
+                "Entre 3 et 5 recommandations sont attendues "
+                f"(reçu : {count})."
+            )
+
+        seen: set[str] = set()
+        for item in self.recommendations:
+            if item.symbol in seen:
+                raise ValueError(
+                    f"Symbole en doublon dans les recommandations : '{item.symbol}'."
+                )
+            seen.add(item.symbol)
+
+        if self.budget_amount is not None:
+            buy_allocations: list[float] = []
+            for item in self.recommendations:
+                if item.action in ADVISE_BUY_ACTIONS:
+                    if item.allocation_pct is None or item.allocation_pct <= 0:
+                        raise ValueError(
+                            f"La ligne d'achat '{item.symbol}' ({item.action}) doit avoir "
+                            "un allocation_pct strictement positif."
+                        )
+                    buy_allocations.append(item.allocation_pct)
+                elif item.allocation_pct is not None and item.allocation_pct != 0.0:
+                    raise ValueError(
+                        f"La ligne '{item.symbol}' ({item.action}) ne doit pas recevoir "
+                        "d'allocation budgétaire."
+                    )
+
+            if not buy_allocations:
+                raise ValueError(
+                    "Au moins une recommandation d'achat est requise lorsqu'un budget est fourni."
+                )
+            total = sum(buy_allocations)
+            if abs(total - 100.0) > 0.01:
+                raise ValueError(
+                    f"La somme des allocation_pct d'achat doit être égale à 100.0 (reçu : {total:.2f})."
+                )
+
+        return self
+
+
+class StockAdvisor(Protocol):
+    """Contrat d'interface pour tout conseiller d'amélioration de portefeuille."""
+
+    def advise_portfolio(
+        self,
+        *,
+        held_positions: Sequence[SuggestPositionContext],
+        watchlist_positions: Sequence[SuggestPositionContext],
+        strategy: str,
+        max_position_pct: float,
+        budget_amount: float | None = None,
+    ) -> PortfolioAdvice: ...

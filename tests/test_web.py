@@ -29,9 +29,15 @@ from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.telegram_bot import TelegramError
 from portfolio_tracker.web import (
     _GOOGLE_OIDC_REQUEST,
+    AI_COOLDOWN_SECONDS_ENV_VAR,
+    CATALOG_GEMINI_MAX_AGE_DAYS,
+    CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR,
+    CATALOG_GEMINI_PRICE_DELTA_PCT,
+    CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR,
     CATALOG_REFRESH_IN_PROGRESS_MESSAGE,
     CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR,
     CLOUD_RUN_SERVICE_ENV_VAR,
+    DEFAULT_AI_COOLDOWN_SECONDS,
     ENABLE_DOCS_ENV_VAR,
     LOG_LEVEL_ENV_VAR,
     MONTHLY_DEPENDENCIES_ERROR_MESSAGE,
@@ -45,11 +51,16 @@ from portfolio_tracker.web import (
     SYMBOL_EVALUATION_ERROR_MESSAGE,
     TELEGRAM_SECRET_HEADER,
     WEBHOOK_BACKGROUND_EVAL_ENV_VAR,
+    WEBHOOK_INTERNAL_ERROR_MESSAGE,
     _CachedGoogleAuthRequest,
     _verify_google_oidc_token,
     _WebStreamHandler,
     configure_web_logging,
     create_app,
+    resolve_ai_cooldown_seconds,
+    resolve_catalog_gemini_max_age_days,
+    resolve_catalog_gemini_price_delta_pct,
+    should_refresh_gemini,
 )
 
 
@@ -2066,6 +2077,256 @@ def test_refresh_catalog_short_circuits_on_gemini_auth_error_and_returns_500_if_
     assert catalog_store.list_symbols() == set()
 
 
+def test_resolve_catalog_gemini_env_params_valid_and_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, raising=False)
+    assert resolve_catalog_gemini_max_age_days() == CATALOG_GEMINI_MAX_AGE_DAYS
+    assert resolve_catalog_gemini_price_delta_pct() == CATALOG_GEMINI_PRICE_DELTA_PCT
+
+    monkeypatch.setenv(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, " 14 ")
+    monkeypatch.setenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, " 3.5 ")
+    assert resolve_catalog_gemini_max_age_days() == 14
+    assert resolve_catalog_gemini_price_delta_pct() == 3.5
+
+    monkeypatch.setenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, "0")
+    assert resolve_catalog_gemini_price_delta_pct() == 0.0
+
+    for invalid_days in ("0", "-3", "abc", "7.5", "true", "999999999999"):
+        monkeypatch.setenv(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, invalid_days)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR):
+            resolve_catalog_gemini_max_age_days()
+
+    for invalid_bool_or_days in (True, False, 0, -1, 10**12):
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR):
+            resolve_catalog_gemini_max_age_days(invalid_bool_or_days)
+
+    for invalid_delta in ("-0.1", "abc", "nan", "inf", "-inf", "false"):
+        monkeypatch.setenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, invalid_delta)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR):
+            resolve_catalog_gemini_price_delta_pct()
+
+    for invalid_arg in (True, False, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR):
+            resolve_catalog_gemini_price_delta_pct(invalid_arg)
+
+
+@pytest.mark.parametrize(
+    ("age", "old_price", "new_price", "expected_needs", "expected_reason"),
+    [
+        # TTL expiré exactement à 7 jours et au-delà, même sans variation de cours.
+        (timedelta(days=7), 100.0, 100.0, True, "ttl_expired"),
+        (timedelta(days=8), 100.0, 101.0, True, "ttl_expired"),
+        # Variation de cours >= 5.0% à la hausse et à la baisse (borne exacte incluse).
+        (timedelta(days=1), 100.0, 105.0, True, "price_delta"),
+        (timedelta(days=1), 100.0, 95.0, True, "price_delta"),
+        (timedelta(days=2), 100.0, 112.0, True, "price_delta"),
+        (timedelta(days=2), 100.0, 88.0, True, "price_delta"),
+        # Titre calme (< 7 jours et < 5 %).
+        (timedelta(days=6, hours=23, minutes=59), 100.0, 104.99, False, "fresh"),
+        (timedelta(days=1), 100.0, 95.01, False, "fresh"),
+    ],
+)
+def test_should_refresh_gemini_cases(
+    age: timedelta,
+    old_price: float,
+    new_price: float,
+    expected_needs: bool,
+    expected_reason: str,
+) -> None:
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    existing = _sample_catalog_entry("AAPL", price=old_price, updated_at=now - age)
+    fresh_stock = StockData(symbol="AAPL", name="Apple", price=new_price, currency="USD")
+
+    needs_gemini, reason = should_refresh_gemini(existing, fresh_stock, now=now)
+    assert (needs_gemini, reason) == (expected_needs, expected_reason)
+
+
+def test_should_refresh_gemini_missing_and_non_positive_existing_price() -> None:
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    fresh_stock = StockData(symbol="AAPL", name="Apple", price=120.0, currency="USD")
+
+    assert should_refresh_gemini(None, fresh_stock, now=now) == (True, "missing")
+
+    # Prix existant <= 0 : aucune division par zéro ni déclenchement price_delta.
+    for bad_price in (0.0, -5.0):
+        existing_fresh = _sample_catalog_entry(
+            "AAPL",
+            price=bad_price,
+            updated_at=now - timedelta(days=2),
+        )
+        assert should_refresh_gemini(existing_fresh, fresh_stock, now=now) == (False, "fresh")
+
+        existing_expired = _sample_catalog_entry(
+            "AAPL",
+            price=bad_price,
+            updated_at=now - timedelta(days=7),
+        )
+        assert should_refresh_gemini(existing_expired, fresh_stock, now=now) == (
+            True,
+            "ttl_expired",
+        )
+
+
+def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
+    tmp_path: Path,
+) -> None:
+    class _SpyCatalogStore(JsonCatalogStore):
+        def __init__(self, directory: Path) -> None:
+            super().__init__(directory)
+            self.save_calls: list[str] = []
+
+        def save_entry(self, entry: CatalogEntry) -> None:
+            self.save_calls.append(entry.symbol)
+            super().save_entry(entry)
+
+    catalog_store = _SpyCatalogStore(tmp_path / "catalog-all-fresh")
+    original_aapl_dt = datetime.now(UTC) - timedelta(days=2)
+    original_msft_dt = datetime.now(UTC) - timedelta(days=6, hours=12)
+    catalog_store.save_entry(
+        _sample_catalog_entry("AAPL", price=200.0, score=81, updated_at=original_aapl_dt)
+    )
+    catalog_store.save_entry(
+        _sample_catalog_entry("MSFT", price=400.0, score=74, updated_at=original_msft_dt)
+    )
+    catalog_store.save_calls.clear()
+
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="MSFT", shares=1.0),
+        ]
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            # Variations < 5 % (AAPL +2.5 %, MSFT -4.0 %).
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=205.0),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=384.0),
+        }
+    )
+    evaluator = _FakeContextEvaluator()
+    secret = "refresh-secret-all-fresh"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body == {
+        "status": "ok",
+        "active_count": 2,
+        "updated": [],
+        "gemini_updated": {"missing": 0, "ttl_expired": 0, "price_delta": 0},
+        "gemini_skipped": 2,
+        "deleted": [],
+        "errors": [],
+    }
+    assert evaluator.calls == []
+    assert catalog_store.save_calls == []
+
+    # L'updated_at et l'évaluation d'origine restent intacts sur disque.
+    aapl_entry = catalog_store.get_entry("AAPL")
+    msft_entry = catalog_store.get_entry("MSFT")
+    assert aapl_entry is not None and aapl_entry.updated_at == original_aapl_dt
+    assert aapl_entry.evaluation.score == 81
+    assert msft_entry is not None and msft_entry.updated_at == original_msft_dt
+    assert msft_entry.evaluation.score == 74
+
+
+def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
+    tmp_path: Path,
+) -> None:
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-smart-triggers")
+    recent_dt = datetime.now(UTC) - timedelta(days=1)
+    expired_dt = datetime.now(UTC) - timedelta(days=7, minutes=5)
+    catalog_store.save_entry(
+        _sample_catalog_entry("UP5", price=100.0, score=70, updated_at=recent_dt)
+    )
+    catalog_store.save_entry(
+        _sample_catalog_entry("DOWN6", price=100.0, score=75, updated_at=recent_dt)
+    )
+    catalog_store.save_entry(
+        _sample_catalog_entry(
+            "STALE",
+            price=50.0,
+            score=65,
+            verdict="CONSERVER",
+            updated_at=expired_dt,
+        )
+    )
+    catalog_store.save_entry(
+        _sample_catalog_entry("CALM", price=100.0, score=88, updated_at=recent_dt)
+    )
+
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="UP5", shares=1.0),
+            PortfolioPosition(symbol="DOWN6", shares=1.0),
+            PortfolioPosition(symbol="STALE", shares=1.0),
+            PortfolioPosition(symbol="CALM", shares=1.0),
+        ]
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "UP5": StockData(symbol="UP5", name="Up5 Corp", price=105.0),
+            "DOWN6": StockData(symbol="DOWN6", name="Down6 Corp", price=94.0),
+            "STALE": StockData(symbol="STALE", name="Stale Corp", price=50.0),
+            "CALM": StockData(symbol="CALM", name="Calm Corp", price=102.0),
+        }
+    )
+    evaluator = _FakeContextEvaluator()
+    secret = "refresh-secret-smart-triggers"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["active_count"] == 4
+    assert body["updated"] == ["DOWN6", "STALE", "UP5"]
+    assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 1, "price_delta": 2}
+    assert body["gemini_skipped"] == 1
+    assert body["deleted"] == []
+    assert body["errors"] == []
+
+    assert evaluator.calls == [("DOWN6", None), ("STALE", None), ("UP5", None)]
+
+    up5_entry = catalog_store.get_entry("UP5")
+    down6_entry = catalog_store.get_entry("DOWN6")
+    stale_entry = catalog_store.get_entry("STALE")
+    calm_entry = catalog_store.get_entry("CALM")
+    assert up5_entry is not None and up5_entry.stock.price == 105.0
+    assert up5_entry.evaluation.model == "gemini-test"
+    assert down6_entry is not None and down6_entry.stock.price == 94.0
+    assert down6_entry.evaluation.model == "gemini-test"
+    assert stale_entry is not None and stale_entry.stock.price == 50.0
+    assert stale_entry.updated_at > expired_dt
+    assert calm_entry is not None and calm_entry.updated_at == recent_dt
+    assert calm_entry.evaluation.score == 88
+
+
 def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
     tmp_path: Path,
 ) -> None:
@@ -2976,6 +3237,7 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
         market_data=fake_market_data,
         telegram_client=telegram,
         webhook_secret=secret,
+        ai_cooldown_seconds=0.0,
     )
     client = TestClient(app)
     headers = {TELEGRAM_SECRET_HEADER: secret}
@@ -3092,3 +3354,686 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
     assert created_instances[0].market_data is fake_market_data
     assert created_instances[0].suggest_calls == 1
     assert any("ASML.AS" in msg for _, msg in telegram.sent_messages)
+
+
+@pytest.mark.parametrize("background_eval", [False, True])
+@pytest.mark.parametrize("command_text", ["advise", "advise 1500"])
+def test_webhook_advise_sends_ack_typing_and_advice_read_only(
+    monkeypatch: pytest.MonkeyPatch,
+    background_eval: bool,
+    command_text: str,
+) -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    class _FakeAdvisor:
+        def __init__(self) -> None:
+            self.calls: list[float | None] = []
+
+        def advise_portfolio(
+            self,
+            *,
+            held_positions: Sequence[Any],
+            watchlist_positions: Sequence[Any],
+            strategy: str,
+            max_position_pct: float,
+            budget_amount: float | None = None,
+        ) -> PortfolioAdvice:
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            self.calls.append(budget_amount)
+            is_budget = budget_amount is not None
+            return PortfolioAdvice(
+                diagnosis="Portefeuille concentré sur la Tech US.",
+                recommendations=[
+                    PortfolioAdviceItem(
+                        action="ALLEGER",
+                        symbol="AAPL",
+                        name="Apple",
+                        sector="Technology",
+                        allocation_pct=0.0 if is_budget else None,
+                        rationale="Réduire le poids Apple.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="RENFORCER",
+                        symbol="MSFT",
+                        name="Microsoft",
+                        sector="Technology",
+                        allocation_pct=60.0 if is_budget else None,
+                        rationale="Renforcer Microsoft.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="DIVERSIFIER",
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Healthcare",
+                        allocation_pct=40.0 if is_budget else None,
+                        rationale="Exposition Santé défensive.",
+                    ),
+                ],
+                budget_amount=budget_amount,
+                model="gemini-2.5-flash",
+            )
+
+    monkeypatch.setenv(
+        WEBHOOK_BACKGROUND_EVAL_ENV_VAR,
+        "true" if background_eval else "false",
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=150.0, currency="USD"),
+        }
+    )
+    advisor = _FakeAdvisor()
+    telegram = _FakeTelegramClient()
+    secret = "advise-webhook-secret"
+
+    app = create_app(
+        store=store,
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        advisor=advisor,
+        telegram_client=telegram,
+        webhook_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/telegram/webhook",
+        headers={TELEGRAM_SECRET_HEADER: secret},
+        json=_telegram_update("1001", command_text, update_id=7901),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    expected_budget = 1500.0 if command_text == "advise 1500" else None
+    assert advisor.calls == [expected_budget]
+    assert store.save_calls == []
+    assert ("1001", "typing") in telegram.sent_actions
+    assert len(telegram.sent_messages) == 2
+    assert telegram.sent_messages[0] == (
+        "1001",
+        "⏳ Analyse globale du portefeuille et préparation des conseils en cours...",
+    )
+    reply_text = telegram.sent_messages[1][1]
+    assert "Diagnostic : Portefeuille concentré sur la Tech US." in reply_text
+    assert "JNJ" in reply_text
+    if expected_budget is not None:
+        assert "Budget à déployer : 1500.00 EUR" in reply_text
+        assert "900.00 EUR" in reply_text
+        assert "600.00 EUR" in reply_text
+
+
+def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    class _FakeGeminiAllInOne(_FakeContextEvaluator):
+        def __init__(self, *, market_data: Any = None) -> None:
+            super().__init__()
+            self.market_data = market_data
+            self.advise_calls: int = 0
+
+        def advise_portfolio(
+            self,
+            *,
+            held_positions: Sequence[Any],
+            watchlist_positions: Sequence[Any],
+            strategy: str,
+            max_position_pct: float,
+            budget_amount: float | None = None,
+        ) -> PortfolioAdvice:
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct, budget_amount)
+            self.advise_calls += 1
+            return PortfolioAdvice(
+                diagnosis="Portefeuille équilibré à diversifier en Santé.",
+                recommendations=[
+                    PortfolioAdviceItem(
+                        action="ALLEGER",
+                        symbol="AAPL",
+                        name="Apple",
+                        sector="Technology",
+                        rationale="Alléger légèrement.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="RENFORCER",
+                        symbol="MSFT",
+                        name="Microsoft",
+                        sector="Technology",
+                        rationale="Renforcer MSFT.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="DIVERSIFIER",
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Healthcare",
+                        rationale="Ajouter Santé.",
+                    ),
+                ],
+                model="gemini-test",
+            )
+
+    init_kwargs: list[dict[str, Any]] = []
+    created_instances: list[_FakeGeminiAllInOne] = []
+
+    def _fake_gemini_factory(*args: Any, **kwargs: Any) -> _FakeGeminiAllInOne:
+        assert args == ()
+        init_kwargs.append(kwargs)
+        instance = _FakeGeminiAllInOne(market_data=kwargs.get("market_data"))
+        created_instances.append(instance)
+        return instance
+
+    monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _fake_gemini_factory)
+
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
+    fake_market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
+        }
+    )
+    telegram = _FakeTelegramClient()
+    secret = "lazy-advisor-single-instance-secret"
+
+    app = create_app(
+        store=store,
+        market_data=fake_market_data,
+        telegram_client=telegram,
+        webhook_secret=secret,
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app)
+    headers = {TELEGRAM_SECRET_HEADER: secret}
+
+    resp_eval = client.post(
+        "/telegram/webhook",
+        headers=headers,
+        json=_telegram_update("1001", "eval NVDA", update_id=7910),
+    )
+    assert resp_eval.status_code == 200
+    assert len(init_kwargs) == 1
+
+    resp_advise = client.post(
+        "/telegram/webhook",
+        headers=headers,
+        json=_telegram_update("1001", "advise", update_id=7911),
+    )
+    assert resp_advise.status_code == 200
+    assert len(init_kwargs) == 1
+    assert created_instances[0].advise_calls == 1
+    assert any("Diagnostic : Portefeuille équilibré" in msg for _, msg in telegram.sent_messages)
+
+
+def test_resolve_ai_cooldown_seconds_valid_and_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(AI_COOLDOWN_SECONDS_ENV_VAR, raising=False)
+    assert DEFAULT_AI_COOLDOWN_SECONDS == 30.0
+    assert resolve_ai_cooldown_seconds() == 30.0
+
+    # Surcharge par argument explicite (prioritaire sur l'environnement).
+    monkeypatch.setenv(AI_COOLDOWN_SECONDS_ENV_VAR, "60")
+    assert resolve_ai_cooldown_seconds(12.5) == 12.5
+    assert resolve_ai_cooldown_seconds(0) == 0.0
+
+    # Surcharge par variable d'environnement.
+    monkeypatch.setenv(AI_COOLDOWN_SECONDS_ENV_VAR, " 45.5 ")
+    assert resolve_ai_cooldown_seconds() == 45.5
+
+    monkeypatch.setenv(AI_COOLDOWN_SECONDS_ENV_VAR, "0")
+    assert resolve_ai_cooldown_seconds() == 0.0
+
+    for invalid_env in ("-0.1", "-10", "nan", "inf", "-inf", "abc", "true", "false"):
+        monkeypatch.setenv(AI_COOLDOWN_SECONDS_ENV_VAR, invalid_env)
+        with pytest.raises(ValueError, match=AI_COOLDOWN_SECONDS_ENV_VAR):
+            resolve_ai_cooldown_seconds()
+
+    for invalid_arg in (True, False, -0.1, -30.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match=AI_COOLDOWN_SECONDS_ENV_VAR):
+            resolve_ai_cooldown_seconds(invalid_arg)
+
+
+def test_webhook_ai_cooldown_blocks_second_suggest_without_ack() -> None:
+    from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
+
+    class _CountingSuggester:
+        def __init__(self) -> None:
+            self.calls: int = 0
+
+        def suggest_diversification(
+            self,
+            *,
+            held_positions: Sequence[Any],
+            watchlist_positions: Sequence[Any],
+            strategy: str,
+            max_position_pct: float,
+        ) -> DiversificationSuggestions:
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            self.calls += 1
+            return DiversificationSuggestions(
+                ideas=[
+                    DiversificationIdea(
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        rationale="Exposition défensive.",
+                    ),
+                    DiversificationIdea(
+                        symbol="ASML.AS",
+                        name="ASML",
+                        sector="Tech EU",
+                        rationale="Leader lithographie.",
+                    ),
+                    DiversificationIdea(
+                        symbol="MC.PA",
+                        name="LVMH",
+                        sector="Luxe",
+                        rationale="Luxe mondial.",
+                    ),
+                ],
+                model="gemini-test",
+            )
+
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+        }
+    )
+    suggester = _CountingSuggester()
+    telegram = _FakeTelegramClient()
+    secret = "cooldown-webhook-secret"
+
+    app = create_app(
+        store=store,
+        market_data=market_data,
+        evaluator=_FakeContextEvaluator(),
+        suggester=suggester,
+        telegram_client=telegram,
+        webhook_secret=secret,
+        ai_cooldown_seconds=30.0,
+    )
+    client = TestClient(app)
+    headers = {TELEGRAM_SECRET_HEADER: secret}
+
+    # 1er appel suggest : accusé immédiat + réponse IA.
+    resp1 = client.post(
+        "/telegram/webhook",
+        headers=headers,
+        json=_telegram_update("1001", "suggest", update_id=8101),
+    )
+    assert resp1.status_code == 200
+    assert resp1.json() == {"ok": True}
+    assert suggester.calls == 1
+    assert len(telegram.sent_messages) == 2
+    assert telegram.sent_messages[0] == (
+        "1001",
+        "⏳ Recherche de 3 idées de diversification en cours...",
+    )
+    assert "JNJ" in telegram.sent_messages[1][1]
+
+    # 2e appel suggest rapproché sur le même chat_id : bloqué sans accusé "en cours...".
+    resp2 = client.post(
+        "/telegram/webhook",
+        headers=headers,
+        json=_telegram_update("1001", "suggest", update_id=8102),
+    )
+    assert resp2.status_code == 200
+    assert resp2.json() == {"ok": True}
+    assert suggester.calls == 1
+    assert len(telegram.sent_messages) == 3
+    assert telegram.sent_messages[2][0] == "1001"
+    assert "Merci de patienter" in telegram.sent_messages[2][1]
+    assert "en cours..." not in telegram.sent_messages[2][1]
+
+
+def test_webhook_sync_handle_update_unexpected_error_returns_200_and_notifies_user(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _ExplodingHandler:
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            raise RuntimeError("boom-sync-handle-update")
+
+    telegram = _FakeTelegramClient()
+    secret = "super-secret-webhook-sync-1"
+    app = create_app(
+        command_handler=_ExplodingHandler(),
+        telegram_client=telegram,
+        webhook_secret=secret,
+        webhook_background_eval=False,
+    )
+    client = TestClient(app)
+
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        response = client.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "display", update_id=9101),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert telegram.sent_messages == [("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE)]
+    assert any(
+        "RuntimeError" in record.getMessage() and "1001" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_webhook_sync_handle_prepared_update_unexpected_error_returns_200_and_notifies_user(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _ExplodingPreparedHandler:
+        def prepare_update(self, update: dict[str, Any]) -> tuple[str | None, Any]:
+            _ = update
+            return "⏳ Évaluation en cours pour NVDA...", {"prepared": True}
+
+        def handle_prepared_update(
+            self,
+            update: dict[str, Any],
+            prepared_context: Any,
+        ) -> str | None:
+            _ = (update, prepared_context)
+            raise ValueError("boom-sync-prepared")
+
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            raise AssertionError("handle_update ne doit pas être appelé si prepared_context est fourni")
+
+    telegram = _FakeTelegramClient()
+    secret = "super-secret-webhook-sync-2"
+    app = create_app(
+        command_handler=_ExplodingPreparedHandler(),
+        telegram_client=telegram,
+        webhook_secret=secret,
+        webhook_background_eval=False,
+    )
+    client = TestClient(app)
+
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        response = client.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "eval NVDA", update_id=9102),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert telegram.sent_messages == [
+        ("1001", "⏳ Évaluation en cours pour NVDA..."),
+        ("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE),
+    ]
+    assert any(
+        "ValueError" in record.getMessage() and "1001" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_webhook_background_eval_unexpected_error_sends_internal_error_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _ExplodingBackgroundHandler:
+        def prepare_update(self, update: dict[str, Any]) -> tuple[str | None, Any]:
+            _ = update
+            return "⏳ Analyse du portefeuille en cours...", {"mode": "bg"}
+
+        def handle_prepared_update(
+            self,
+            update: dict[str, Any],
+            prepared_context: Any,
+        ) -> str | None:
+            _ = (update, prepared_context)
+            raise RuntimeError("boom-background-prepared")
+
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            raise AssertionError("handle_update ne doit pas être appelé si prepared_context est fourni")
+
+    telegram = _FakeTelegramClient()
+    secret = "super-secret-webhook-bg-1"
+    app = create_app(
+        command_handler=_ExplodingBackgroundHandler(),
+        telegram_client=telegram,
+        webhook_secret=secret,
+        webhook_background_eval=True,
+    )
+    client = TestClient(app)
+
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        response = client.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "advise 1000", update_id=9103),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert telegram.sent_actions == [("1001", "typing")]
+    assert telegram.sent_messages == [
+        ("1001", "⏳ Analyse du portefeuille en cours..."),
+        ("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE),
+    ]
+    assert any(
+        "RuntimeError" in record.getMessage() and "1001" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_webhook_background_ack_only_handle_update_error_sends_internal_error_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _ExplodingAckOnlyBackgroundHandler:
+        def get_ack_message(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            return "⏳ Évaluation en cours pour AAPL..."
+
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            raise RuntimeError("boom-background-handle-update")
+
+    telegram = _FakeTelegramClient()
+    secret = "super-secret-webhook-bg-2"
+    app = create_app(
+        command_handler=_ExplodingAckOnlyBackgroundHandler(),
+        telegram_client=telegram,
+        webhook_secret=secret,
+        webhook_background_eval=True,
+    )
+    client = TestClient(app)
+
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        response = client.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "eval AAPL", update_id=9104),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert telegram.sent_actions == [("1001", "typing")]
+    assert telegram.sent_messages == [
+        ("1001", "⏳ Évaluation en cours pour AAPL..."),
+        ("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE),
+    ]
+    assert any(
+        "RuntimeError" in record.getMessage() and "1001" in record.getMessage()
+        for record in caplog.records
+    )
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_webhook_prepare_update_error_falls_back_to_handle_update_without_ack(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _FailingPrepareHandler:
+        def __init__(self, *, fail_handle: bool) -> None:
+            self.fail_handle = fail_handle
+            self.handle_calls: int = 0
+            self.prepared_calls: int = 0
+
+        def prepare_update(self, update: dict[str, Any]) -> tuple[str | None, Any]:
+            _ = update
+            raise RuntimeError("boom-prepare")
+
+        def handle_prepared_update(
+            self,
+            update: dict[str, Any],
+            prepared_context: Any,
+        ) -> str | None:
+            _ = (update, prepared_context)
+            self.prepared_calls += 1
+            return "ne-doit-pas-etre-appele"
+
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            self.handle_calls += 1
+            if self.fail_handle:
+                raise RuntimeError("boom-handle-after-prepare")
+            return "Réponse normale après échec de préparation."
+
+    secret = "super-secret-webhook-prepare"
+
+    # Cas 1 : prepare_update échoue, mais handle_update réussit.
+    handler_ok = _FailingPrepareHandler(fail_handle=False)
+    telegram_ok = _FakeTelegramClient()
+    client_ok = TestClient(
+        create_app(
+            command_handler=handler_ok,
+            telegram_client=telegram_ok,
+            webhook_secret=secret,
+            webhook_background_eval=True,
+        )
+    )
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        resp_ok = client_ok.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "eval NVDA", update_id=9105),
+        )
+
+    assert resp_ok.status_code == 200
+    assert resp_ok.json() == {"ok": True}
+    assert handler_ok.handle_calls == 1
+    assert handler_ok.prepared_calls == 0
+    assert telegram_ok.sent_actions == []
+    assert telegram_ok.sent_messages == [
+        ("1001", "Réponse normale après échec de préparation."),
+    ]
+    assert any("préparation" in record.getMessage() for record in caplog.records)
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+    # Cas 2 : prepare_update échoue et handle_update échoue aussi -> message d'erreur interne.
+    caplog.clear()
+    handler_fail = _FailingPrepareHandler(fail_handle=True)
+    telegram_fail = _FakeTelegramClient()
+    client_fail = TestClient(
+        create_app(
+            command_handler=handler_fail,
+            telegram_client=telegram_fail,
+            webhook_secret=secret,
+            webhook_background_eval=False,
+        )
+    )
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        resp_fail = client_fail.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "eval NVDA", update_id=9106),
+        )
+
+    assert resp_fail.status_code == 200
+    assert resp_fail.json() == {"ok": True}
+    assert handler_fail.handle_calls == 1
+    assert handler_fail.prepared_calls == 0
+    assert telegram_fail.sent_actions == []
+    assert telegram_fail.sent_messages == [("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE)]
+    assert len(caplog.records) >= 2
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_webhook_get_ack_message_error_falls_back_to_handle_update_without_ack(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _FailingAckHandler:
+        def __init__(self) -> None:
+            self.handle_calls: int = 0
+
+        def get_ack_message(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            raise RuntimeError("boom-get-ack")
+
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            self.handle_calls += 1
+            return "Réponse normale après échec get_ack_message."
+
+    handler = _FailingAckHandler()
+    telegram = _FakeTelegramClient()
+    secret = "super-secret-webhook-ack-err"
+    client = TestClient(
+        create_app(
+            command_handler=handler,
+            telegram_client=telegram,
+            webhook_secret=secret,
+            webhook_background_eval=True,
+        )
+    )
+
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        response = client.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json=_telegram_update("1001", "eval MSFT", update_id=9107),
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert handler.handle_calls == 1
+    assert telegram.sent_actions == []
+    assert telegram.sent_messages == [
+        ("1001", "Réponse normale après échec get_ack_message."),
+    ]
+    assert any("préparation" in record.getMessage() for record in caplog.records)
+    assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_webhook_unexpected_error_without_chat_id_does_not_call_send_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _ExplodingHandler:
+        def handle_update(self, update: dict[str, Any]) -> str | None:
+            _ = update
+            raise RuntimeError("boom-no-chat-id")
+
+    telegram = _FakeTelegramClient()
+    secret = "super-secret-webhook-no-chat"
+    client = TestClient(
+        create_app(
+            command_handler=_ExplodingHandler(),
+            telegram_client=telegram,
+            webhook_secret=secret,
+            webhook_background_eval=False,
+        )
+    )
+
+    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
+        response = client.post(
+            "/telegram/webhook",
+            headers={TELEGRAM_SECRET_HEADER: secret},
+            json={"update_id": 9108},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert telegram.sent_messages == []
+    assert telegram.sent_actions == []
+    assert any("RuntimeError" in record.getMessage() for record in caplog.records)
+    assert all(secret not in record.getMessage() for record in caplog.records)

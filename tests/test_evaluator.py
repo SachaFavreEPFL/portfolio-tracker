@@ -2277,3 +2277,413 @@ def test_suggest_diversification_sanitizes_gemini_errors(error_message: str) -> 
 
     assert "AIza_TOP_SECRET" not in str(exc_info.value)
     assert "***" in str(exc_info.value)
+
+
+# --- Conseil global du portefeuille (advise_portfolio) ---
+
+
+def _valid_advise_payload(
+    recommendations: list[dict[str, Any]] | None = None,
+    *,
+    diagnosis: str = "Trop exposé à la Tech US, il faut rééquilibrer vers la Santé.",
+) -> dict[str, Any]:
+    if recommendations is None:
+        recommendations = [
+            {
+                "action": "ALLEGER",
+                "symbol": "NVDA",
+                "name": "NVIDIA",
+                "sector": "Technology",
+                "allocation_pct": None,
+                "rationale": "Poids supérieur au seuil maximal cible.",
+            },
+            {
+                "action": "INITIER",
+                "symbol": "AAPL",
+                "name": "Apple",
+                "sector": "Technology",
+                "allocation_pct": None,
+                "rationale": "Titre suivi en watchlist avec un meilleur profil défensif.",
+            },
+            {
+                "action": "DIVERSIFIER",
+                "symbol": "JNJ",
+                "name": "Johnson & Johnson",
+                "sector": "Healthcare",
+                "allocation_pct": None,
+                "rationale": "Apporte une exposition défensive hors Tech.",
+            },
+        ]
+    return {
+        "diagnosis": diagnosis,
+        "recommendations": recommendations,
+    }
+
+
+def test_advise_portfolio_without_budget_and_prompt_privacy() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, SuggestPositionContext
+
+    captured: dict[str, Any] = {}
+    api_response: dict[str, Any] = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": json.dumps(_valid_advise_payload())}],
+                },
+                "groundingMetadata": {
+                    "groundingChunks": [
+                        {"web": {"title": "Yahoo Finance", "uri": "https://finance.yahoo.com"}}
+                    ]
+                },
+            }
+        ]
+    }
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured["payload"] = payload
+        return api_response
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-secret-key",
+        model="gemini-2.5-flash",
+        http_client=fake_http_client,
+    )
+
+    result = evaluator.advise_portfolio(
+        held_positions=[
+            SuggestPositionContext(
+                symbol="NVDA",
+                weight_pct=42.5,
+                sector="Technology",
+                country="United States",
+                currency="USD",
+                score=84,
+            )
+        ],
+        watchlist_positions=[
+            SuggestPositionContext(
+                symbol="AAPL",
+                sector="Technology",
+                country="United States",
+                currency="USD",
+                score=78,
+            )
+        ],
+        strategy="Croissance équilibrée",
+        max_position_pct=25.0,
+    )
+
+    assert isinstance(result, PortfolioAdvice)
+    assert result.budget_amount is None
+    assert [item.symbol for item in result.recommendations] == ["NVDA", "AAPL", "JNJ"]
+    assert result.sources == ["Yahoo Finance (https://finance.yahoo.com)"]
+
+    sent_payload = captured["payload"]
+    assert sent_payload["tools"] == [{"google_search": {}}]
+    gen_config = sent_payload["generationConfig"]
+    assert gen_config["responseMimeType"] == "application/json"
+    schema = gen_config["responseSchema"]
+    assert schema["properties"]["recommendations"]["minItems"] == 3
+    assert schema["properties"]["recommendations"]["maxItems"] == 5
+
+    prompt_text = sent_payload["contents"][0]["parts"][0]["text"]
+    assert "NVDA" in prompt_text
+    assert "42.5%" in prompt_text
+    assert "exceeds_max_weight" in prompt_text
+    assert "AAPL" in prompt_text
+    # Confidentialité stricte : aucune donnée absolue dans le prompt
+    for forbidden in ("shares", "avg_cost", "cash", "EUR", "Principal", "12345"):
+        assert forbidden not in prompt_text
+
+
+def test_advise_portfolio_with_budget_normalizes_allocations_and_hides_budget_from_prompt() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    captured: dict[str, Any] = {}
+    payload = _valid_advise_payload(
+        [
+            {
+                "action": "ALLEGER",
+                "symbol": "NVDA",
+                "name": "NVIDIA",
+                "sector": "Technology",
+                "allocation_pct": 0.0,
+                "rationale": "Réduire l'exposition Tech US.",
+            },
+            {
+                "action": "RENFORCER",
+                "symbol": "ASML.AS",
+                "name": "ASML",
+                "sector": "Technology",
+                "allocation_pct": 40.0,
+                "rationale": "Sous-pondérée par rapport au potentiel.",
+            },
+            {
+                "action": "INITIER",
+                "symbol": "AAPL",
+                "name": "Apple",
+                "sector": "Technology",
+                "allocation_pct": 35.0,
+                "rationale": "Entrée progressive depuis la watchlist.",
+            },
+            {
+                "action": "DIVERSIFIER",
+                "symbol": "JNJ",
+                "name": "Johnson & Johnson",
+                "sector": "Healthcare",
+                "allocation_pct": 25.0,
+                "rationale": "Ajouter de la Santé défensive.",
+            },
+        ]
+    )
+
+    def fake_http_client(
+        url: str,
+        req_payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured["payload"] = req_payload
+        return _gemini_response_from_text(json.dumps(payload))
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+    )
+
+    result = evaluator.advise_portfolio(
+        held_positions=[
+            SuggestPositionContext(symbol="NVDA", weight_pct=45.0),
+            SuggestPositionContext(symbol="ASML.AS", weight_pct=10.0),
+        ],
+        watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+        strategy="Croissance internationale",
+        max_position_pct=25.0,
+        budget_amount=2345.67,
+    )
+
+    assert result.budget_amount == 2345.67
+    assert sum(r.allocation_pct or 0.0 for r in result.recommendations if r.action != "ALLEGER") == 100.0
+    prompt_text = captured["payload"]["contents"][0]["parts"][0]["text"]
+    assert "2345.67" not in prompt_text
+    assert "2345" not in prompt_text
+    assert "EUR" not in prompt_text
+
+
+@pytest.mark.parametrize(
+    "bad_recommendations",
+    [
+        # RENFORCER sur un titre non détenu
+        [
+            {"action": "RENFORCER", "symbol": "MSFT", "name": "Microsoft", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ],
+        # ALLEGER sur un titre non détenu
+        [
+            {"action": "ALLEGER", "symbol": "MSFT", "name": "Microsoft", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ],
+        # INITIER sur un titre déjà détenu
+        [
+            {"action": "INITIER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ],
+        # DIVERSIFIER sur un titre déjà détenu
+        [
+            {"action": "DIVERSIFIER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ],
+        # DIVERSIFIER sur un titre en watchlist
+        [
+            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "DIVERSIFIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ],
+        # Doublon de symbole
+        [
+            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "RENFORCER", "symbol": "nvda", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ],
+    ],
+)
+def test_advise_portfolio_rejects_inconsistent_actions_and_retries(
+    bad_recommendations: list[dict[str, Any]],
+) -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    prompts: list[str] = []
+    responses = [
+        _gemini_response_from_text(json.dumps(_valid_advise_payload(bad_recommendations))),
+        _gemini_response_from_text(json.dumps(_valid_advise_payload())),
+    ]
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return responses.pop(0)
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=fake_http_client,
+        max_validation_retries=1,
+    )
+
+    result = evaluator.advise_portfolio(
+        held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=45.0)],
+        watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+        strategy="Croissance",
+        max_position_pct=25.0,
+    )
+
+    assert len(prompts) == 2
+    assert "ATTENTION" in prompts[1]
+    assert [item.symbol for item in result.recommendations] == ["NVDA", "AAPL", "JNJ"]
+
+
+def test_advise_portfolio_retries_on_bad_budget_sum_and_raises_when_exhausted() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    bad_budget_recs = [
+        {"action": "RENFORCER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": 50.0, "rationale": "R1."},
+        {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": 20.0, "rationale": "R2."},
+        {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": 10.0, "rationale": "R3."},
+    ]
+    good_budget_recs = [
+        {"action": "RENFORCER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": 40.0, "rationale": "R1."},
+        {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": 35.0, "rationale": "R2."},
+        {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": 25.0, "rationale": "R3."},
+    ]
+
+    responses = [
+        _gemini_response_from_text(json.dumps(_valid_advise_payload(bad_budget_recs))),
+        _gemini_response_from_text(json.dumps(_valid_advise_payload(good_budget_recs))),
+    ]
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=lambda *_args, **_kwargs: responses.pop(0),
+        max_validation_retries=1,
+    )
+    result = evaluator.advise_portfolio(
+        held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=20.0)],
+        watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+        strategy="Croissance",
+        max_position_pct=25.0,
+        budget_amount=1000.0,
+    )
+    assert result.budget_amount == 1000.0
+    assert [r.allocation_pct for r in result.recommendations] == [40.0, 35.0, 25.0]
+
+    # Échec définitif si la seconde tentative échoue aussi
+    always_bad = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=lambda *_args, **_kwargs: _gemini_response_from_text(
+            json.dumps(_valid_advise_payload(bad_budget_recs))
+        ),
+        max_validation_retries=1,
+    )
+    with pytest.raises(EvaluationError):
+        always_bad.advise_portfolio(
+            held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=20.0)],
+            watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+            strategy="Croissance",
+            max_position_pct=25.0,
+            budget_amount=1000.0,
+        )
+
+
+def test_advise_portfolio_market_data_validation_and_graceful_degradation() -> None:
+    from portfolio_tracker.contracts import StockData, SuggestPositionContext
+    from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
+
+    class _FakeMarketData:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            _ = force_refresh
+            self.calls.append(symbol)
+            if symbol == "FAKE99":
+                raise StockNotFoundError("Ticker inconnu")
+            if symbol == "ERRMKT":
+                raise MarketDataError("Yahoo Finance indisponible")
+            return StockData(symbol=symbol, name=f"{symbol} Corp")
+
+    bad_ticker_payload = _valid_advise_payload(
+        [
+            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "FAKE99", "name": "Fake", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ]
+    )
+    degraded_payload = _valid_advise_payload(
+        [
+            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "ERRMKT", "name": "Err Corp", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+        ]
+    )
+
+    responses = [
+        _gemini_response_from_text(json.dumps(bad_ticker_payload)),
+        _gemini_response_from_text(json.dumps(degraded_payload)),
+    ]
+    market_data = _FakeMarketData()
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=lambda *_args, **_kwargs: responses.pop(0),
+        market_data=market_data,
+        max_validation_retries=1,
+    )
+
+    result = evaluator.advise_portfolio(
+        held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=40.0)],
+        watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+        strategy="Croissance",
+        max_position_pct=25.0,
+    )
+
+    assert market_data.calls == ["FAKE99", "ERRMKT"]
+    assert [item.symbol for item in result.recommendations] == ["NVDA", "AAPL", "ERRMKT"]
+
+
+def test_advise_portfolio_rejects_invalid_budget_amount() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    called = False
+
+    def fail_if_called(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return {}
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fail_if_called)
+
+    for bad_budget in (True, 0, -100.0, float("nan")):
+        with pytest.raises(EvaluationError):
+            evaluator.advise_portfolio(
+                held_positions=[SuggestPositionContext(symbol="NVDA", weight_pct=50.0)],
+                watchlist_positions=[],
+                strategy="Croissance",
+                max_position_pct=25.0,
+                budget_amount=bad_budget,  # type: ignore[arg-type]
+            )
+    assert not called

@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -755,6 +756,129 @@ def test_valuate_snapshot_raises_when_no_valid_fx_rate_available(
         valuate_snapshot(snapshot, provider, profile_id="no-fx", fx_rates=fx_rates)
 
 
+@pytest.mark.parametrize("pence_currency", ["GBp", "GBX", "GBx"])
+def test_valuate_snapshot_normalizes_pence_currencies_to_gbp(pence_currency: str) -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=50.0,
+        positions=[PortfolioPosition(symbol="AZN.L", shares=2.0)],
+    )
+    provider = _FakeMarketDataProvider(
+        {"AZN.L": _make_stock("AZN.L", 10000.0, currency=pence_currency)}
+    )
+
+    valuation = valuate_snapshot(snapshot, provider, profile_id="uk-pence")
+
+    assert valuation.currency == "GBP"
+    assert len(valuation.lines) == 1
+    assert valuation.lines[0].price == pytest.approx(100.0)
+    assert valuation.lines[0].market_value == pytest.approx(200.0)
+    assert valuation.total_equity_value == pytest.approx(200.0)
+    assert valuation.total_value == pytest.approx(250.0)
+    assert valuation.lines[0].weight_pct == pytest.approx(80.0)
+
+
+def test_valuate_snapshot_keeps_gbp_unscaled() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=50.0,
+        positions=[PortfolioPosition(symbol="AZN.L", shares=2.0)],
+    )
+    provider = _FakeMarketDataProvider(
+        {"AZN.L": _make_stock("AZN.L", 100.0, currency="GBP")}
+    )
+
+    valuation = valuate_snapshot(snapshot, provider, profile_id="uk-gbp")
+
+    assert valuation.currency == "GBP"
+    assert len(valuation.lines) == 1
+    assert valuation.lines[0].price == pytest.approx(100.0)
+    assert valuation.lines[0].market_value == pytest.approx(200.0)
+    assert valuation.total_equity_value == pytest.approx(200.0)
+    assert valuation.total_value == pytest.approx(250.0)
+
+
+def test_valuate_portfolio_multi_currency_pence_with_explicit_fx_rates() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    profile = PortfolioProfile(
+        id="sacha-uk",
+        name="Sacha",
+        telegram_chat_id="100001",
+        strategy="Qualité Europe",
+        base_currency="EUR",
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            cash=100.0,
+            positions=[
+                PortfolioPosition(symbol="AZN.L", shares=2.0),
+                PortfolioPosition(symbol="MC.PA", shares=1.0),
+            ],
+        ),
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "AZN.L": _make_stock("AZN.L", 10000.0, currency="GBp"),
+            "MC.PA": _make_stock("MC.PA", 200.0, currency="EUR"),
+        }
+    )
+
+    valuation = valuate_portfolio(profile, provider, fx_rates={"GBPEUR": 1.15})
+
+    assert valuation.currency == "EUR"
+    assert valuation.total_equity_value == pytest.approx(430.0)
+    assert valuation.total_value == pytest.approx(530.0)
+    by_symbol = {line.symbol: line for line in valuation.lines}
+    assert by_symbol["AZN.L"].price == pytest.approx(115.0)
+    assert by_symbol["AZN.L"].market_value == pytest.approx(230.0)
+    assert by_symbol["MC.PA"].price == pytest.approx(200.0)
+    assert by_symbol["MC.PA"].market_value == pytest.approx(200.0)
+
+
+@pytest.mark.parametrize(
+    ("fx_stocks", "expected_gbp_to_eur"),
+    [
+        (
+            {"GBPEUR=X": _make_stock("GBPEUR=X", 1.2, currency="EUR")},
+            1.2,
+        ),
+        (
+            {"EURGBP=X": _make_stock("EURGBP=X", 0.8, currency="GBP")},
+            1.25,
+        ),
+    ],
+)
+def test_valuate_snapshot_multi_currency_pence_via_provider_fx(
+    fx_stocks: dict[str, StockData],
+    expected_gbp_to_eur: float,
+) -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=0.0,
+        positions=[
+            PortfolioPosition(symbol="AZN.L", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "AZN.L": _make_stock("AZN.L", 10000.0, currency="GBX"),
+            "MC.PA": _make_stock("MC.PA", 200.0, currency="EUR"),
+            **fx_stocks,
+        }
+    )
+
+    valuation = valuate_snapshot(snapshot, provider, profile_id="uk-provider-fx")
+
+    assert valuation.currency == "EUR"
+    by_symbol = {line.symbol: line for line in valuation.lines}
+    assert by_symbol["AZN.L"].price == pytest.approx(100.0 * expected_gbp_to_eur)
+    assert by_symbol["AZN.L"].market_value == pytest.approx(100.0 * expected_gbp_to_eur)
+    assert by_symbol["MC.PA"].price == pytest.approx(200.0)
+
+
 # --- 3. Stockage JSON atomique (JsonPortfolioStore) ---
 
 
@@ -857,6 +981,87 @@ def test_json_store_cleans_temp_file_when_replace_fails(
 
     assert not target.exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_json_store_thread_safe_concurrent_reads_and_writes(tmp_path: Path) -> None:
+    target = tmp_path / "preferences.json"
+    store = JsonPortfolioStore(path=target)
+
+    def _build_config(cash_value: float, shares_value: float) -> PreferencesConfig:
+        return PreferencesConfig(
+            profiles=[
+                PortfolioProfile(
+                    id="sacha",
+                    name="Sacha",
+                    telegram_chat_id="100001",
+                    strategy="Croissance",
+                    snapshot=PortfolioSnapshot(
+                        updated_at=datetime(2026, 12, 10, 20, 0, tzinfo=UTC),
+                        cash=cash_value,
+                        positions=[PortfolioPosition(symbol="NVDA", shares=shares_value)],
+                    ),
+                )
+            ]
+        )
+
+    store.save_preferences(_build_config(100.0, 1.0))
+
+    num_writers = 4
+    num_readers = 4
+    barrier = threading.Barrier(num_writers + num_readers)
+    errors: list[BaseException] = []
+    errors_lock = threading.Lock()
+    read_count = 0
+    read_count_lock = threading.Lock()
+
+    def _writer(worker_id: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for iteration in range(1, 21):
+                cfg = _build_config(
+                    cash_value=float(worker_id * 100 + iteration),
+                    shares_value=float(iteration),
+                )
+                store.save_preferences(cfg)
+        except BaseException as exc:  # pragma: no cover - ne doit pas se produire
+            with errors_lock:
+                errors.append(exc)
+
+    def _reader() -> None:
+        nonlocal read_count
+        try:
+            barrier.wait(timeout=5.0)
+            for _ in range(30):
+                loaded, token = store.load_preferences()
+                assert token is None
+                assert len(loaded.profiles) == 1
+                assert loaded.profiles[0].id == "sacha"
+                assert len(loaded.profiles[0].snapshot.positions) == 1
+                with read_count_lock:
+                    read_count += 1
+        except BaseException as exc:  # pragma: no cover - ne doit pas se produire
+            with errors_lock:
+                errors.append(exc)
+
+    threads = [
+        *[threading.Thread(target=_writer, args=(idx,)) for idx in range(num_writers)],
+        *[threading.Thread(target=_reader) for _ in range(num_readers)],
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15.0)
+        assert not thread.is_alive()
+
+    assert errors == []
+    assert read_count == num_readers * 30
+
+    final_config, final_token = store.load_preferences()
+    assert final_token is None
+    assert len(final_config.profiles) == 1
+    assert final_config.profiles[0].id == "sacha"
+    # Aucun fichier temporaire résiduel après écritures concurrentes.
+    assert [path.name for path in tmp_path.iterdir()] == ["preferences.json"]
 
 
 # --- 4. Rétrocompatibilité StockData / StockEvaluation et validation EvaluationBreakdown ---

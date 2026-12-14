@@ -31,8 +31,9 @@ if str(ROOT / "src") not in sys.path:
 
 from portfolio_tracker.contracts import (  # noqa: E402
     PortfolioStore,
+    StockAdvisor,
     StockCatalogStore,
-    StockEvaluator,
+    StockSuggester,
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator  # noqa: E402
 from portfolio_tracker.gcs_catalog import create_catalog_store  # noqa: E402
@@ -176,18 +177,30 @@ def create_command_handler(
     """Construit le routeur Telegram avec fournisseur marché, catalogue et évaluateur Gemini (mode dégradé si absent)."""
     market_data = YFinanceMarketDataProvider()
     resolved_catalog = catalog_store if catalog_store is not None else create_catalog_store()
-    evaluator: StockEvaluator | None = None
+    evaluator: GeminiStockEvaluator | None = None
     try:
-        evaluator = GeminiStockEvaluator(env_path=env_path)
+        evaluator = GeminiStockEvaluator(env_path=env_path, market_data=market_data)
     except EvaluationError as exc:
         logger.warning(
-            "Évaluateur Gemini non configuré au démarrage (commande eval désactivée) : %s",
+            "Évaluateur Gemini non configuré au démarrage (commandes IA désactivées) : %s",
             exc,
         )
+    suggester: StockSuggester | None = (
+        evaluator
+        if evaluator is not None and callable(getattr(evaluator, "suggest_diversification", None))
+        else None
+    )
+    advisor: StockAdvisor | None = (
+        evaluator
+        if evaluator is not None and callable(getattr(evaluator, "advise_portfolio", None))
+        else None
+    )
     return TelegramCommandHandler(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
+        suggester=suggester,
+        advisor=advisor,
         catalog_store=resolved_catalog,
     )
 

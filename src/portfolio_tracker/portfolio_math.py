@@ -20,6 +20,22 @@ def _normalize_currency(currency: str | None) -> str | None:
     return cleaned or None
 
 
+def normalize_price_and_currency(
+    price: float,
+    currency: str | None,
+) -> tuple[float, str | None]:
+    """Normalise le cours et la devise (convertit les pence GBp/GBX en GBP)."""
+    if currency is None:
+        return price, None
+    raw = currency.strip()
+    if not raw:
+        return price, None
+    # Yahoo Finance cote les titres de Londres en pence (GBp / GBX / GBx) : 100 pence = 1 GBP.
+    if raw in {"GBp", "GBX", "GBx"}:
+        return price / 100.0, "GBP"
+    return price, raw.upper()
+
+
 def _extract_valid_rate(value: float | None) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -126,12 +142,12 @@ def valuate_snapshot(
 
     for position in snapshot.positions:
         stock = provider.get(position.symbol, force_refresh=force_refresh)
-        price = stock.price
-        if price is None or not math.isfinite(price) or price < 0:
+        raw_price = stock.price
+        if raw_price is None or not math.isfinite(raw_price) or raw_price < 0:
             raise PortfolioMathError(
-                f"Cours indisponible ou invalide pour le symbole {position.symbol} : {price!r}."
+                f"Cours indisponible ou invalide pour le symbole {position.symbol} : {raw_price!r}."
             )
-        currency = _normalize_currency(stock.currency)
+        price, currency = normalize_price_and_currency(raw_price, stock.currency)
         if currency is not None:
             position_currencies.add(currency)
         fetched_positions.append((position.symbol, position.shares, price, currency))

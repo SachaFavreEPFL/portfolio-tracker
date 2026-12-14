@@ -30,6 +30,7 @@ from portfolio_tracker.contracts import (
     PortfolioProfile,
     PortfolioStore,
     PortfolioValuation,
+    StockAdvisor,
     StockCatalogStore,
     StockData,
     StockEvaluation,
@@ -38,6 +39,7 @@ from portfolio_tracker.contracts import (
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
 from portfolio_tracker.gcs_catalog import (
+    _to_utc,
     create_catalog_store,
     is_catalog_entry_fresh,
     resolve_catalog_max_age,
@@ -68,6 +70,12 @@ ENABLE_DOCS_ENV_VAR = "PORTFOLIO_ENABLE_DOCS"
 WEBHOOK_BACKGROUND_EVAL_ENV_VAR = "PORTFOLIO_WEBHOOK_BACKGROUND_EVAL"
 LOG_LEVEL_ENV_VAR = "PORTFOLIO_LOG_LEVEL"
 CLOUD_RUN_SERVICE_ENV_VAR = "K_SERVICE"
+CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR = "PORTFOLIO_CATALOG_MAX_AGE_DAYS"
+CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR = "PORTFOLIO_CATALOG_PRICE_DELTA_PCT"
+CATALOG_GEMINI_MAX_AGE_DAYS = 7
+CATALOG_GEMINI_PRICE_DELTA_PCT = 5.0
+AI_COOLDOWN_SECONDS_ENV_VAR = "PORTFOLIO_AI_COOLDOWN_SECONDS"
+DEFAULT_AI_COOLDOWN_SECONDS = 30.0
 
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 MAX_PROCESSED_UPDATE_IDS = 1000
@@ -84,6 +92,9 @@ CATALOG_DELETE_ERROR_MESSAGE = "Erreur lors de la suppression de l'entrée catal
 CATALOG_SAVE_ERROR_MESSAGE = "Erreur lors de l'enregistrement de l'entrée catalogue."
 SYMBOL_EVALUATION_ERROR_MESSAGE = "Erreur lors de l'évaluation du titre."
 PROFILE_PROCESSING_ERROR_MESSAGE = "Erreur lors du traitement du profil."
+WEBHOOK_INTERNAL_ERROR_MESSAGE = (
+    "❌ Erreur interne lors du traitement de votre commande. Réessayez plus tard."
+)
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
@@ -156,6 +167,162 @@ def _is_env_truthy(var_name: str) -> bool:
 def _constant_time_equals(actual: str, expected: str) -> bool:
     """Compare deux chaînes en temps constant sans échouer sur des caractères non-ASCII."""
     return hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
+
+
+def resolve_catalog_gemini_max_age_days(max_age_days: int | None = None) -> int:
+    """Résout le TTL maximal (en jours) avant réévaluation Gemini depuis l'argument, l'env ou le défaut."""
+    if max_age_days is not None:
+        if isinstance(max_age_days, bool) or not isinstance(max_age_days, int) or max_age_days <= 0:
+            raise ValueError(
+                f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} doit être un entier strictement positif "
+                f"(reçu : {max_age_days!r})."
+            )
+        try:
+            timedelta(days=max_age_days)
+        except OverflowError as exc:
+            raise ValueError(
+                f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} dépasse la durée maximale supportée "
+                f"(reçu : {max_age_days!r})."
+            ) from exc
+        return max_age_days
+
+    raw_days = os.environ.get(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, "").strip()
+    if not raw_days:
+        return CATALOG_GEMINI_MAX_AGE_DAYS
+
+    try:
+        days = int(raw_days)
+    except ValueError as exc:
+        raise ValueError(
+            f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} doit être un entier strictement positif "
+            f"(reçu : {raw_days!r})."
+        ) from exc
+
+    if days <= 0:
+        raise ValueError(
+            f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} doit être un entier strictement positif "
+            f"(reçu : {raw_days!r})."
+        )
+
+    try:
+        timedelta(days=days)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} dépasse la durée maximale supportée "
+            f"(reçu : {raw_days!r})."
+        ) from exc
+
+    return days
+
+
+def resolve_catalog_gemini_price_delta_pct(price_delta_pct: float | None = None) -> float:
+    """Résout le seuil de variation de cours (%) déclenchant Gemini depuis l'argument, l'env ou le défaut."""
+    if price_delta_pct is not None:
+        if isinstance(price_delta_pct, bool) or not isinstance(price_delta_pct, (int, float)):
+            raise ValueError(
+                f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
+                f"(reçu : {price_delta_pct!r})."
+            )
+        delta = float(price_delta_pct)
+        if not math.isfinite(delta) or delta < 0.0:
+            raise ValueError(
+                f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
+                f"(reçu : {price_delta_pct!r})."
+            )
+        return delta
+
+    raw_delta = os.environ.get(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, "").strip()
+    if not raw_delta:
+        return CATALOG_GEMINI_PRICE_DELTA_PCT
+
+    try:
+        delta = float(raw_delta)
+    except ValueError as exc:
+        raise ValueError(
+            f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
+            f"(reçu : {raw_delta!r})."
+        ) from exc
+
+    if not math.isfinite(delta) or delta < 0.0:
+        raise ValueError(
+            f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
+            f"(reçu : {raw_delta!r})."
+        )
+
+    return delta
+
+
+def resolve_ai_cooldown_seconds(cooldown_seconds: float | None = None) -> float:
+    """Résout le délai minimal (en secondes) entre deux commandes IA par utilisateur."""
+    if cooldown_seconds is not None:
+        if isinstance(cooldown_seconds, bool) or not isinstance(cooldown_seconds, (int, float)):
+            raise ValueError(
+                f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
+                f"(reçu : {cooldown_seconds!r})."
+            )
+        seconds = float(cooldown_seconds)
+        if not math.isfinite(seconds) or seconds < 0.0:
+            raise ValueError(
+                f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
+                f"(reçu : {cooldown_seconds!r})."
+            )
+        return seconds
+
+    raw_seconds = os.environ.get(AI_COOLDOWN_SECONDS_ENV_VAR, "").strip()
+    if not raw_seconds:
+        return DEFAULT_AI_COOLDOWN_SECONDS
+
+    try:
+        seconds = float(raw_seconds)
+    except ValueError as exc:
+        raise ValueError(
+            f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
+            f"(reçu : {raw_seconds!r})."
+        ) from exc
+
+    if not math.isfinite(seconds) or seconds < 0.0:
+        raise ValueError(
+            f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
+            f"(reçu : {raw_seconds!r})."
+        )
+
+    return seconds
+
+
+def should_refresh_gemini(
+    existing: CatalogEntry | None,
+    fresh_stock: StockData,
+    now: datetime,
+    max_age_days: int = CATALOG_GEMINI_MAX_AGE_DAYS,
+    price_delta_pct: float = CATALOG_GEMINI_PRICE_DELTA_PCT,
+) -> tuple[bool, str]:
+    """Détermine si un titre nécessite une réévaluation Gemini et retourne ``(needs_refresh, reason)``.
+
+    Motifs possibles : ``"missing"``, ``"ttl_expired"``, ``"price_delta"`` ou ``"fresh"``.
+    """
+    resolved_max_age_days = resolve_catalog_gemini_max_age_days(max_age_days)
+    resolved_price_delta_pct = resolve_catalog_gemini_price_delta_pct(price_delta_pct)
+
+    if existing is None:
+        return True, "missing"
+
+    # Normalisation UTC pour comparer sans erreur des datetimes naïfs ou avec fuseau.
+    if _to_utc(now) - _to_utc(existing.updated_at) >= timedelta(days=resolved_max_age_days):
+        return True, "ttl_expired"
+
+    # Un cours de référence <= 0 ou non fini empêche le calcul d'un écart relatif valide.
+    if (
+        existing.stock.price is not None
+        and fresh_stock.price is not None
+        and existing.stock.price > 0
+        and math.isfinite(existing.stock.price)
+        and math.isfinite(fresh_stock.price)
+    ):
+        delta_pct = abs(fresh_stock.price - existing.stock.price) / existing.stock.price * 100.0
+        if delta_pct >= resolved_price_delta_pct:
+            return True, "price_delta"
+
+    return False, "fresh"
 
 
 def _parse_cache_control_max_age(headers: Mapping[str, Any] | None) -> float | None:
@@ -381,6 +548,7 @@ def create_app(
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
     suggester: StockSuggester | None = None,
+    advisor: StockAdvisor | None = None,
     telegram_client: TelegramMessenger | None = None,
     webhook_secret: str | None = None,
     monthly_job_secret: str | None = None,
@@ -390,6 +558,7 @@ def create_app(
     oidc_verifier: OidcTokenVerifier | None = None,
     command_handler: TelegramUpdateHandler | None = None,
     catalog_max_age: timedelta | None = None,
+    ai_cooldown_seconds: float | None = None,
     enable_docs: bool | None = None,
     webhook_background_eval: bool | None = None,
     max_webhook_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
@@ -414,10 +583,13 @@ def create_app(
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
     cached_suggester: StockSuggester | None = suggester
+    cached_advisor: StockAdvisor | None = advisor
+    cached_gemini_fallback: Any = None
     cached_telegram_client: TelegramMessenger | None = telegram_client
     cached_command_handler: TelegramUpdateHandler | None = command_handler
     command_handler_has_evaluator = command_handler is not None or evaluator is not None
     command_handler_has_suggester = command_handler is not None or suggester is not None
+    command_handler_has_advisor = command_handler is not None or advisor is not None
     deps_lock = threading.RLock()
     monthly_run_lock = threading.Lock()
     catalog_refresh_lock = threading.Lock()
@@ -445,14 +617,21 @@ def create_app(
                 cached_market_data = YFinanceMarketDataProvider()
             return cached_market_data
 
+    def _get_gemini_fallback() -> Any:
+        nonlocal cached_gemini_fallback
+        with deps_lock:
+            if cached_gemini_fallback is None:
+                cached_gemini_fallback = GeminiStockEvaluator(market_data=_get_market_data())
+            return cached_gemini_fallback
+
     def _get_evaluator() -> StockEvaluator:
         nonlocal cached_evaluator
         with deps_lock:
             if cached_evaluator is None:
-                cached_evaluator = GeminiStockEvaluator(market_data=_get_market_data())
+                cached_evaluator = cast(StockEvaluator, _get_gemini_fallback())
             return cached_evaluator
 
-    def _get_suggester() -> StockSuggester:
+    def _get_suggester() -> StockSuggester | None:
         nonlocal cached_suggester
         with deps_lock:
             if cached_suggester is None:
@@ -460,9 +639,33 @@ def create_app(
                     getattr(cached_evaluator, "suggest_diversification", None)
                 ):
                     cached_suggester = cast(StockSuggester, cached_evaluator)
+                elif cached_advisor is not None and callable(
+                    getattr(cached_advisor, "suggest_diversification", None)
+                ):
+                    cached_suggester = cast(StockSuggester, cached_advisor)
                 else:
-                    cached_suggester = GeminiStockEvaluator(market_data=_get_market_data())
+                    fallback = _get_gemini_fallback()
+                    if callable(getattr(fallback, "suggest_diversification", None)):
+                        cached_suggester = cast(StockSuggester, fallback)
             return cached_suggester
+
+    def _get_advisor() -> StockAdvisor | None:
+        nonlocal cached_advisor
+        with deps_lock:
+            if cached_advisor is None:
+                if cached_evaluator is not None and callable(
+                    getattr(cached_evaluator, "advise_portfolio", None)
+                ):
+                    cached_advisor = cast(StockAdvisor, cached_evaluator)
+                elif cached_suggester is not None and callable(
+                    getattr(cached_suggester, "advise_portfolio", None)
+                ):
+                    cached_advisor = cast(StockAdvisor, cached_suggester)
+                else:
+                    fallback = _get_gemini_fallback()
+                    if callable(getattr(fallback, "advise_portfolio", None)):
+                        cached_advisor = cast(StockAdvisor, fallback)
+            return cached_advisor
 
     def _get_telegram_client() -> TelegramMessenger:
         nonlocal cached_telegram_client
@@ -499,6 +702,9 @@ def create_app(
 
     def _get_catalog_max_age() -> timedelta:
         return resolve_catalog_max_age(catalog_max_age)
+
+    def _get_ai_cooldown_seconds() -> float:
+        return resolve_ai_cooldown_seconds(ai_cooldown_seconds)
 
     def _is_webhook_background_eval_enabled() -> bool:
         if webhook_background_eval is not None:
@@ -651,11 +857,15 @@ def create_app(
     )
 
     def _get_command_handler() -> TelegramUpdateHandler:
-        nonlocal cached_command_handler, command_handler_has_evaluator, command_handler_has_suggester
+        nonlocal cached_command_handler, command_handler_has_evaluator, command_handler_has_suggester, command_handler_has_advisor
         with deps_lock:
             if cached_command_handler is not None and (
                 command_handler is not None
-                or (command_handler_has_evaluator and command_handler_has_suggester)
+                or (
+                    command_handler_has_evaluator
+                    and command_handler_has_suggester
+                    and command_handler_has_advisor
+                )
             ):
                 return cached_command_handler
 
@@ -681,10 +891,27 @@ def create_app(
                     except EvaluationError:
                         resolved_suggester = None
 
+            resolved_advisor = cached_advisor
+            if "advisor" in init_params and resolved_advisor is None:
+                if resolved_evaluator is not None and callable(
+                    getattr(resolved_evaluator, "advise_portfolio", None)
+                ):
+                    resolved_advisor = cast(StockAdvisor, resolved_evaluator)
+                elif resolved_suggester is not None and callable(
+                    getattr(resolved_suggester, "advise_portfolio", None)
+                ):
+                    resolved_advisor = cast(StockAdvisor, resolved_suggester)
+                else:
+                    try:
+                        resolved_advisor = _get_advisor()
+                    except EvaluationError:
+                        resolved_advisor = None
+
             if (
                 cached_command_handler is not None
                 and resolved_evaluator is None
                 and resolved_suggester is None
+                and resolved_advisor is None
             ):
                 return cached_command_handler
 
@@ -695,16 +922,27 @@ def create_app(
                 kwargs["evaluator"] = resolved_evaluator
             if "suggester" in init_params:
                 kwargs["suggester"] = resolved_suggester
+            if "advisor" in init_params:
+                kwargs["advisor"] = resolved_advisor
             if "catalog_store" in init_params:
                 kwargs["catalog_store"] = _get_catalog_store()
             if "catalog_max_age" in init_params:
                 kwargs["catalog_max_age"] = _get_catalog_max_age()
+            if "ai_cooldown_seconds" in init_params:
+                kwargs["ai_cooldown_seconds"] = _get_ai_cooldown_seconds()
             cached_command_handler = TelegramCommandHandler(_get_store(), **kwargs)
             command_handler_has_evaluator = (
                 "evaluator" not in init_params or resolved_evaluator is not None
             )
             command_handler_has_suggester = (
-                "suggester" not in init_params or resolved_suggester is not None
+                "suggester" not in init_params
+                or resolved_suggester is not None
+                or cached_gemini_fallback is not None
+            )
+            command_handler_has_advisor = (
+                "advisor" not in init_params
+                or resolved_advisor is not None
+                or cached_gemini_fallback is not None
             )
             return cached_command_handler
 
@@ -720,10 +958,21 @@ def create_app(
         prepared_context: Any = None,
     ) -> None:
         handle_prepared_fn = getattr(handler, "handle_prepared_update", None)
-        if prepared_context is not None and callable(handle_prepared_fn):
-            reply = handle_prepared_fn(payload, prepared_context)
-        else:
-            reply = handler.handle_update(payload)
+        reply: str | None
+        try:
+            if prepared_context is not None and callable(handle_prepared_fn):
+                reply = handle_prepared_fn(payload, prepared_context)
+            else:
+                reply = handler.handle_update(payload)
+        except Exception as exc:
+            # L'update_id est déjà réclamé : éviter un 500 silencieux et notifier l'utilisateur.
+            logger.error(
+                "Erreur interne lors du traitement de l'update Telegram pour le chat %s (%s) : %s",
+                chat_id,
+                type(exc).__name__,
+                exc,
+            )
+            reply = WEBHOOK_INTERNAL_ERROR_MESSAGE
         if reply and chat_id is not None:
             try:
                 _get_telegram_client().send_message(chat_id, reply)
@@ -767,12 +1016,23 @@ def create_app(
         chat_id = extract_chat_id(payload)
 
         prepare_fn = getattr(handler, "prepare_update", None)
+        ack_message: Any = None
         prepared_context: Any = None
-        if callable(prepare_fn):
-            ack_message, prepared_context = prepare_fn(payload)
-        else:
-            ack_fn = getattr(handler, "get_ack_message", None)
-            ack_message = ack_fn(payload) if callable(ack_fn) else None
+        try:
+            if callable(prepare_fn):
+                ack_message, prepared_context = prepare_fn(payload)
+            else:
+                ack_fn = getattr(handler, "get_ack_message", None)
+                ack_message = ack_fn(payload) if callable(ack_fn) else None
+        except Exception as exc:
+            logger.error(
+                "Erreur interne lors de la préparation de l'update Telegram pour le chat %s (%s) : %s",
+                chat_id,
+                type(exc).__name__,
+                exc,
+            )
+            ack_message = None
+            prepared_context = None
         if isinstance(ack_message, str) and chat_id is not None:
             try:
                 client = _get_telegram_client()
@@ -841,6 +1101,8 @@ def create_app(
             active_symbols.update(collect_profile_symbols(profile))
 
         try:
+            max_age_days = resolve_catalog_gemini_max_age_days()
+            price_delta_pct = resolve_catalog_gemini_price_delta_pct()
             resolved_catalog_store = _get_catalog_store()
             resolved_market_data = _get_market_data() if active_symbols else None
             resolved_evaluator = _get_evaluator() if active_symbols else None
@@ -871,6 +1133,13 @@ def create_app(
         obsolete_symbols = sorted(existing_symbols - active_symbols)
         deleted: list[str] = []
         updated: list[str] = []
+        gemini_updated: dict[str, int] = {
+            "missing": 0,
+            "ttl_expired": 0,
+            "price_delta": 0,
+        }
+        gemini_skipped = 0
+        daily_views: dict[str, CatalogEntry] = {}
         errors: list[str] = []
 
         for symbol in obsolete_symbols:
@@ -887,17 +1156,30 @@ def create_app(
                 )
 
         if active_symbols and resolved_market_data is not None and resolved_evaluator is not None:
+            now = datetime.now(UTC)
             for symbol in sorted(active_symbols):
                 try:
-                    stock = resolved_market_data.get(symbol, force_refresh=True)
+                    existing = resolved_catalog_store.get_entry(symbol)
+                except Exception as exc:
+                    errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
+                    logger.warning(
+                        "Impossible de lire l'entrée catalogue pour %s (%s) : %s",
+                        symbol,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    continue
+
+                try:
+                    fresh_stock = resolved_market_data.get(symbol, force_refresh=True)
                     if (
-                        stock.price is None
-                        or not math.isfinite(stock.price)
-                        or stock.price < 0
+                        fresh_stock.price is None
+                        or not math.isfinite(fresh_stock.price)
+                        or fresh_stock.price < 0
                     ):
                         raise MarketDataError(
                             f"Cours indisponible ou invalide pour le symbole {symbol} : "
-                            f"{stock.price!r}."
+                            f"{fresh_stock.price!r}."
                         )
                 except (StockNotFoundError, MarketDataError) as exc:
                     # Garde-fou anti-pollution : aucun appel Gemini ni écriture catalogue si yfinance échoue.
@@ -919,8 +1201,29 @@ def create_app(
                     )
                     continue
 
+                needs_gemini, reason = should_refresh_gemini(
+                    existing,
+                    fresh_stock,
+                    now=now,
+                    max_age_days=max_age_days,
+                    price_delta_pct=price_delta_pct,
+                )
+
+                if not needs_gemini:
+                    assert existing is not None
+                    # Journée calme : 0 appel Gemini et 0 écriture disque pour préserver updated_at,
+                    # tout en conservant le cours frais du jour en mémoire pour les règles marché.
+                    daily_views[symbol] = CatalogEntry(
+                        symbol=symbol,
+                        stock=fresh_stock,
+                        evaluation=existing.evaluation,
+                        updated_at=existing.updated_at,
+                    )
+                    gemini_skipped += 1
+                    continue
+
                 try:
-                    evaluation = resolved_evaluator.evaluate(stock)
+                    evaluation = resolved_evaluator.evaluate(fresh_stock)
                 except Exception as exc:
                     errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
                     logger.warning(
@@ -936,12 +1239,14 @@ def create_app(
                 try:
                     entry = CatalogEntry(
                         symbol=symbol,
-                        stock=stock,
+                        stock=fresh_stock,
                         evaluation=evaluation,
-                        updated_at=datetime.now(UTC),
+                        updated_at=now,
                     )
                     resolved_catalog_store.save_entry(entry)
                     updated.append(symbol)
+                    gemini_updated[reason] += 1
+                    daily_views[symbol] = entry
                 except Exception as exc:
                     errors.append(f"{symbol}: {CATALOG_SAVE_ERROR_MESSAGE}")
                     logger.warning(
@@ -951,11 +1256,15 @@ def create_app(
                         exc,
                     )
 
-        all_active_failed = len(active_symbols) > 0 and len(updated) == 0
+        # Un run où tous les titres actifs sont "fresh" (gemini_skipped > 0) reste un succès HTTP 200.
+        succeeded_count = len(updated) + gemini_skipped
+        all_active_failed = len(active_symbols) > 0 and succeeded_count == 0
         payload: dict[str, Any] = {
             "status": "error" if all_active_failed else ("ok" if not errors else "partial_error"),
             "active_count": len(active_symbols),
             "updated": updated,
+            "gemini_updated": gemini_updated,
+            "gemini_skipped": gemini_skipped,
             "deleted": deleted,
             "errors": errors,
         }

@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -37,37 +38,39 @@ class JsonPortfolioStore(PortfolioStore):
 
     def __init__(self, path: Path | None = None) -> None:
         self._path = path if path is not None else _resolve_default_preferences_path()
+        self._lock = threading.Lock()
 
     @property
     def path(self) -> Path:
         return self._path
 
     def load_preferences(self) -> tuple[PreferencesConfig, str | int | None]:
-        if not self._path.exists():
-            return PreferencesConfig(profiles=[]), None
+        with self._lock:
+            if not self._path.exists():
+                return PreferencesConfig(profiles=[]), None
 
-        try:
-            raw = self._path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise JsonStoreError(
-                f"Impossible de lire le fichier de préférences {self._path} : {exc}"
-            ) from exc
+            try:
+                raw = self._path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise JsonStoreError(
+                    f"Impossible de lire le fichier de préférences {self._path} : {exc}"
+                ) from exc
 
-        try:
-            payload = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise JsonStoreError(
-                f"Contenu JSON invalide dans {self._path} : {exc}"
-            ) from exc
+            try:
+                payload = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise JsonStoreError(
+                    f"Contenu JSON invalide dans {self._path} : {exc}"
+                ) from exc
 
-        try:
-            config = PreferencesConfig.model_validate(payload)
-        except ValidationError as exc:
-            raise JsonStoreError(
-                f"Configuration invalide dans {self._path} : {exc}"
-            ) from exc
+            try:
+                config = PreferencesConfig.model_validate(payload)
+            except ValidationError as exc:
+                raise JsonStoreError(
+                    f"Configuration invalide dans {self._path} : {exc}"
+                ) from exc
 
-        return config, None
+            return config, None
 
     def save_preferences(
         self,
@@ -91,26 +94,27 @@ class JsonPortfolioStore(PortfolioStore):
                 f"Impossible de sérialiser la configuration en JSON : {exc}"
             ) from exc
 
-        tmp_path: str | None = None
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            # Écriture dans un fichier temporaire du même dossier puis remplacement atomique.
-            fd, tmp_path = tempfile.mkstemp(
-                dir=self._path.parent,
-                prefix=f".{self._path.name}.",
-                suffix=".tmp",
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(tmp_path, self._path)
-            tmp_path = None
-        except OSError as exc:
-            raise JsonStoreError(
-                f"Impossible d'enregistrer le fichier de préférences {self._path} : {exc}"
-            ) from exc
-        finally:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        with self._lock:
+            tmp_path: str | None = None
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                # Écriture dans un fichier temporaire du même dossier puis remplacement atomique.
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=self._path.parent,
+                    prefix=f".{self._path.name}.",
+                    suffix=".tmp",
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                os.replace(tmp_path, self._path)
+                tmp_path = None
+            except OSError as exc:
+                raise JsonStoreError(
+                    f"Impossible d'enregistrer le fichier de préférences {self._path} : {exc}"
+                ) from exc
+            finally:
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass

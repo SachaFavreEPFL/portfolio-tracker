@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 import traceback
 import urllib.error
 from datetime import UTC, datetime, timedelta
@@ -27,12 +28,14 @@ from portfolio_tracker.contracts import (
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
+from portfolio_tracker.gcs_store import GcsPreconditionError
 from portfolio_tracker.market_data import (
     MarketDataError,
     StockNotFoundError,
     YFinanceMarketDataProvider,
 )
 from portfolio_tracker.telegram_bot import (
+    AI_IN_FLIGHT_MESSAGE,
     INVALID_SYMBOL_MESSAGE,
     TELEGRAM_BOT_TOKEN_ENV_VAR,
     TELEGRAM_MAX_MESSAGE_LENGTH,
@@ -91,6 +94,7 @@ def _make_profile(
     max_position_pct: float = 25.0,
     positions: list[PortfolioPosition] | None = None,
     cash: float = 0.0,
+    base_currency: str | None = None,
     updated_at: datetime | None = None,
 ) -> PortfolioProfile:
     return PortfolioProfile(
@@ -99,6 +103,7 @@ def _make_profile(
         telegram_chat_id=chat_id,
         strategy="Croissance tech long terme",
         max_position_pct=max_position_pct,
+        base_currency=base_currency,
         snapshot=PortfolioSnapshot(
             updated_at=updated_at or datetime(2026, 3, 1, 10, 0, tzinfo=UTC),
             positions=positions if positions is not None else [],
@@ -443,17 +448,13 @@ def test_handler_help_and_start_without_slash_and_with_slash_fallback() -> None:
         assert "• buy <SYMBOL> <QTY>" in reply
         assert "• sell <SYMBOL> <QTY>" in reply
         assert "• eval [SYMBOL]" in reply
-        assert (
-            "• seval [SYMBOL] — Évaluation directe en temps réel avec contexte profil (temporaire)"
-            in reply
-        )
         assert "/display" not in reply
         assert "/watch" not in reply
         assert "/remove" not in reply
         assert "/buy" not in reply
         assert "/sell" not in reply
         assert "/eval" not in reply
-        assert "/seval" not in reply
+        assert "seval" not in reply.lower()
 
 
 def test_handler_display_returns_raw_snapshot_without_market_calls() -> None:
@@ -1333,7 +1334,7 @@ def test_handler_rejects_invalid_symbols_for_buy_sell_eval_and_ack(bad_symbol: s
 
 
 # ---------------------------------------------------------------------------
-# Catalogue partagé (Étape 7) : eval sur cache hit/miss, zéro pollution, seval
+# Catalogue partagé (Étape 7) : eval sur cache hit/miss, zéro pollution
 # ---------------------------------------------------------------------------
 
 
@@ -1569,35 +1570,17 @@ def test_handler_eval_catalog_zero_pollution_on_market_errors(
     assert symbol not in catalog.entries
 
 
-def test_handler_seval_bypasses_catalog_uses_portfolio_context_and_returns_ack() -> None:
+def test_handler_seval_is_rejected_as_unknown_command() -> None:
     profile = _make_profile(
         chat_id="123456",
-        max_position_pct=25.0,
-        positions=[
-            PortfolioPosition(symbol="NVDA", shares=5.0),
-            PortfolioPosition(symbol="AAPL", shares=0.0),
-        ],
-        cash=500.0,
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
     )
     store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
     catalog = _InMemoryCatalogStore(
-        entries={
-            "NVDA": _make_catalog_entry("NVDA", price=100.0, score=99),
-            "AAPL": _make_catalog_entry("AAPL", price=150.0, score=99),
-        }
+        entries={"NVDA": _make_catalog_entry("NVDA", price=100.0, score=85)}
     )
-    market_data = _FakeMarketDataProvider(
-        stocks={
-            "NVDA": _make_stock("NVDA", price=100.0),
-            "AAPL": _make_stock("AAPL", price=150.0),
-        }
-    )
-    evaluator = _FakeContextualEvaluator(
-        evaluations={
-            "NVDA": _make_evaluation("NVDA", 81),
-            "AAPL": _make_evaluation("AAPL", 62),
-        }
-    )
+    market_data = _FakeMarketDataProvider(stocks={"NVDA": _make_stock("NVDA", price=100.0)})
+    evaluator = _FakeContextualEvaluator(evaluations={"NVDA": _make_evaluation("NVDA", 85)})
     handler = TelegramCommandHandler(
         store=store,
         market_data=market_data,
@@ -1605,45 +1588,21 @@ def test_handler_seval_bypasses_catalog_uses_portfolio_context_and_returns_ack()
         catalog_store=catalog,
     )
 
-    # get_ack_message retourne toujours l'accusé pour seval sans lire le catalogue.
-    assert (
-        handler.get_ack_message(_make_update("123456", "seval"))
-        == "⏳ Évaluation en cours (2 titres)..."
-    )
-    assert (
-        handler.get_ack_message(_make_update("123456", "seval nvda"))
-        == "⏳ Évaluation en cours pour NVDA..."
-    )
-    assert catalog.get_calls == []
+    help_reply = handler.handle_update(_make_update("123456", "help"))
+    assert help_reply is not None
+    assert "seval" not in help_reply.lower()
 
-    # seval (portefeuille complet) : direct avec portfolio_context, 0 lecture/écriture catalogue.
-    reply_all = handler.handle_update(_make_update("123456", "seval"))
-    assert reply_all is not None
-    assert "NVDA — ACHAT (81/100)" in reply_all
-    assert "AAPL — CONSERVER (62/100)" in reply_all
-    assert [sym for sym, _ in evaluator.calls] == ["NVDA", "AAPL"]
-    assert evaluator.calls[0][1] is not None
-    assert "Croissance tech long terme" in evaluator.calls[0][1]
-    assert "50.0%" in evaluator.calls[0][1]
-    assert evaluator.calls[1][1] is not None
-    assert "0.0% (action suivie, position non détenue)" in evaluator.calls[1][1]
+    for raw_command in ("seval", "/seval", "seval NVDA", "/seval NVDA"):
+        update = _make_update("123456", raw_command)
+        assert handler.prepare_update(update) == (None, None)
+        assert handler.get_ack_message(update) is None
+        reply = handler.handle_update(update)
+        assert reply == "Commande inconnue. Envoyez help pour afficher les commandes disponibles."
+
+    assert market_data.calls == []
+    assert evaluator.calls == []
     assert catalog.get_calls == []
     assert catalog.save_calls == []
-
-    # seval <SYMBOL> : direct sur un titre précis, 0 lecture/écriture catalogue.
-    reply_one = handler.handle_update(_make_update("123456", "seval nvda"))
-    assert reply_one is not None
-    assert "NVDA — ACHAT (81/100)" in reply_one
-    assert len(evaluator.calls) == 3
-    assert evaluator.calls[2][0] == "NVDA"
-    assert evaluator.calls[2][1] is not None
-    assert catalog.get_calls == []
-    assert catalog.save_calls == []
-
-    # Syntaxe invalide sur seval
-    bad_syntax = handler.handle_update(_make_update("123456", "seval NVDA AAPL"))
-    assert bad_syntax is not None
-    assert "seval [SYMBOL]" in bad_syntax
 
 
 @pytest.mark.parametrize(
@@ -2693,3 +2652,1235 @@ def test_handler_suggest_handles_gemini_auth_and_generic_errors() -> None:
     generic_reply = generic_handler.handle_update(_make_update("123456", "suggest"))
     assert generic_reply is not None
     assert "❌ Impossible de générer des suggestions pour le moment" in generic_reply
+
+
+# ---------------------------------------------------------------------------
+# Commande advise (conseil global d'amélioration du portefeuille)
+# ---------------------------------------------------------------------------
+
+
+class _FakeAdvisor:
+    """Faux StockAdvisor enregistrant exactement les arguments reçus."""
+
+    def __init__(
+        self,
+        advice: Any = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+        self.calls: list[dict[str, Any]] = []
+        self._error = error
+        self._custom_advice = advice
+        self._default_items = [
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Technology",
+                allocation_pct=None,
+                rationale="Poids supérieur à la limite cible.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="ASML.AS",
+                name="ASML Holding",
+                sector="Semiconductors",
+                allocation_pct=60.0,
+                rationale="Valorisation attractive en Europe.",
+            ),
+            PortfolioAdviceItem(
+                action="DIVERSIFIER",
+                symbol="JNJ",
+                name="Johnson & Johnson",
+                sector="Healthcare",
+                allocation_pct=40.0,
+                rationale="Exposition défensive hors Tech.",
+            ),
+        ]
+        self._PortfolioAdvice = PortfolioAdvice
+        self._PortfolioAdviceItem = PortfolioAdviceItem
+
+    def advise_portfolio(
+        self,
+        *,
+        held_positions: Any,
+        watchlist_positions: Any,
+        strategy: str,
+        max_position_pct: float,
+        budget_amount: float | None = None,
+    ) -> Any:
+        self.calls.append(
+            {
+                "held_positions": list(held_positions),
+                "watchlist_positions": list(watchlist_positions),
+                "strategy": strategy,
+                "max_position_pct": max_position_pct,
+                "budget_amount": budget_amount,
+            }
+        )
+        if self._error is not None:
+            raise self._error
+        if self._custom_advice is not None:
+            return self._custom_advice
+        if budget_amount is None:
+            items = [
+                item.model_copy(update={"allocation_pct": None})
+                for item in self._default_items
+            ]
+        else:
+            items = list(self._default_items)
+        return self._PortfolioAdvice(
+            diagnosis="Trop exposé à la Tech US, il faut rééquilibrer vers la Santé.",
+            recommendations=items,
+            budget_amount=budget_amount,
+            model="gemini-2.5-flash",
+            sources=["Reuters (https://reuters.com/markets)"],
+        )
+
+
+def test_handler_help_includes_advise_and_rejects_invalid_syntax() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    advisor = _FakeAdvisor()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        advisor=advisor,
+    )
+
+    help_reply = handler.handle_update(_make_update("123456", "help"))
+    assert help_reply is not None
+    assert "advise [MONTANT]" in help_reply
+
+    for bad_cmd in ("advise 0", "advise -10", "advise abc", "advise 100 200", "/advise 0"):
+        bad_reply = handler.handle_update(_make_update("123456", bad_cmd))
+        assert bad_reply == "Syntaxe attendue : advise [MONTANT]"
+        ack, ctx = handler.prepare_update(_make_update("123456", bad_cmd))
+        assert ack is None
+        assert ctx is None
+
+    assert advisor.calls == []
+    assert store.saved_calls == []
+
+
+def test_handler_advise_ack_and_unconfigured() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    handler_without = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        advisor=None,
+    )
+    assert handler_without.get_ack_message(_make_update("123456", "advise")) is None
+    ack_none, ctx_none = handler_without.prepare_update(_make_update("123456", "advise 2000"))
+    assert ack_none is None
+    assert ctx_none is None
+    reply_without = handler_without.handle_update(_make_update("123456", "advise"))
+    assert reply_without is not None
+    assert "GEMINI_API_KEY" in reply_without
+
+    handler_with = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        advisor=_FakeAdvisor(),
+    )
+    expected_ack = "⏳ Analyse globale du portefeuille et préparation des conseils en cours..."
+    for cmd in ("advise", "/advise", "advise 2000", "/advise 1500,50"):
+        ack, ctx = handler_with.prepare_update(_make_update("123456", cmd))
+        assert ack == expected_ack
+        assert ctx is not None
+        assert handler_with.get_ack_message(_make_update("123456", cmd)) == expected_ack
+
+
+def test_handler_advise_without_budget_and_with_decimal_or_comma_budget() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0),
+            PortfolioPosition(symbol="ASML.AS", shares=1.0, avg_cost=700.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=150.0, currency="USD"),
+            "ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=600.0, currency="EUR"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=160.0, currency="USD"),
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.8, currency="EUR"),
+        }
+    )
+    advisor = _FakeAdvisor()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        advisor=advisor,
+    )
+
+    # 1. Sans budget
+    reply_no_budget = handler.handle_update(_make_update("123456", "/advise"))
+    assert reply_no_budget is not None
+    assert "Diagnostic : Trop exposé à la Tech US" in reply_no_budget
+    assert "➖ ALLÉGER — NVDA" in reply_no_budget
+    assert "➕ RENFORCER — ASML.AS" in reply_no_budget
+    assert "🆕 DIVERSIFIER — JNJ" in reply_no_budget
+    assert "Budget à déployer" not in reply_no_budget
+    assert advisor.calls[-1]["budget_amount"] is None
+
+    # 2. Avec budget entier (2000) : calcul EUR + estimation actions convertie via USDEUR=X
+    # JNJ = 160 USD * 0.8 = 128 EUR -> 800 EUR / 128 EUR = 6.25 actions
+    reply_budget = handler.handle_update(_make_update("123456", "advise 2000"))
+    assert reply_budget is not None
+    assert "Budget à déployer : 2000.00 EUR" in reply_budget
+    assert "Diagnostic : Trop exposé à la Tech US" in reply_budget
+    assert "Allocation : 0 % (hors budget)" in reply_budget
+    assert "Allocation : 60.0% -> 1200.00 EUR (~2.00 actions)" in reply_budget
+    assert "Allocation : 40.0% -> 800.00 EUR (~6.25 actions)" in reply_budget
+    assert advisor.calls[-1]["budget_amount"] == 2000.0
+
+    # 3. Avec virgule décimale (1500,50)
+    reply_comma = handler.handle_update(_make_update("123456", "advise 1500,50"))
+    assert reply_comma is not None
+    assert "Budget à déployer : 1500.50 EUR" in reply_comma
+    assert advisor.calls[-1]["budget_amount"] == 1500.5
+
+    # Lecture seule stricte
+    assert store.saved_calls == []
+
+
+def test_handler_advise_budget_degrades_gracefully_when_price_lookup_fails() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0),
+            PortfolioPosition(symbol="ASML.AS", shares=1.0, avg_cost=700.0),
+        ],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    failing_market = _FakeMarketDataProvider(
+        errors={
+            "NVDA": MarketDataError("Yahoo Finance indisponible"),
+            "ASML.AS": MarketDataError("Yahoo Finance indisponible"),
+            "JNJ": MarketDataError("Yahoo Finance indisponible"),
+        }
+    )
+    advisor = _FakeAdvisor()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=failing_market,
+        advisor=advisor,
+    )
+
+    reply = handler.handle_update(_make_update("123456", "advise 2000"))
+    assert reply is not None
+    assert "Budget à déployer : 2000.00 EUR" in reply
+    assert "Allocation : 60.0% -> 1200.00 EUR" in reply
+    assert "Allocation : 40.0% -> 800.00 EUR" in reply
+    assert "actions)" not in reply
+    assert store.saved_calls == []
+
+
+def test_handler_advise_uses_profile_base_currency_and_defaults_to_eur() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    # 1. base_currency explicite "USD" : affichage USD + conversion EUR->USD pour ASML.AS
+    profile_usd = _make_profile(
+        chat_id="123456",
+        base_currency="USD",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0),
+            PortfolioPosition(symbol="ASML.AS", shares=1.0, avg_cost=700.0),
+        ],
+    )
+    market_usd = _FakeMarketDataProvider(
+        stocks={
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=150.0, currency="USD"),
+            "ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=600.0, currency="EUR"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=160.0, currency="USD"),
+            "EURUSD=X": StockData(symbol="EURUSD=X", name="EUR/USD", price=1.25, currency="USD"),
+        }
+    )
+    handler_usd = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile_usd])),
+        market_data=market_usd,
+        advisor=_FakeAdvisor(),
+    )
+    reply_usd = handler_usd.handle_update(_make_update("123456", "advise 2000"))
+    assert reply_usd is not None
+    assert "Budget à déployer : 2000.00 USD" in reply_usd
+    # ASML.AS : 600 EUR * 1.25 = 750 USD -> 1200 / 750 = 1.60 actions
+    assert "Allocation : 60.0% -> 1200.00 USD (~1.60 actions)" in reply_usd
+    # JNJ : 160 USD (même devise que le budget) -> 800 / 160 = 5.00 actions
+    assert "Allocation : 40.0% -> 800.00 USD (~5.00 actions)" in reply_usd
+    assert "EUR" not in reply_usd
+
+    # 2. base_currency explicite " chf " (normalisation casse/espaces)
+    chf_advice = PortfolioAdvice(
+        diagnosis="Portefeuille suisse équilibré.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Technology",
+                allocation_pct=None,
+                rationale="Réduire la concentration tech.",
+            ),
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NOVN.SW",
+                name="Novartis",
+                sector="Healthcare",
+                allocation_pct=None,
+                rationale="Cœur défensif.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="NESN.SW",
+                name="Nestlé",
+                sector="Consumer Defensive",
+                allocation_pct=100.0,
+                rationale="Défensive de qualité en CHF.",
+            ),
+        ],
+        budget_amount=1000.0,
+        model="gemini-2.5-flash",
+    )
+    profile_chf = _make_profile(chat_id="123456", base_currency=" chf ")
+    handler_chf = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile_chf])),
+        market_data=_FakeMarketDataProvider(
+            stocks={"NESN.SW": StockData(symbol="NESN.SW", name="Nestlé", price=250.0, currency="CHF")}
+        ),
+        advisor=_FakeAdvisor(advice=chf_advice),
+    )
+    reply_chf = handler_chf.handle_update(_make_update("123456", "advise 1000"))
+    assert reply_chf is not None
+    assert "Budget à déployer : 1000.00 CHF" in reply_chf
+    assert "Allocation : 100.0% -> 1000.00 CHF (~4.00 actions)" in reply_chf
+
+    # 3. Repli sur "EUR" quand base_currency est None
+    eur_advice = PortfolioAdvice(
+        diagnosis="Exposition européenne.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Technology",
+                allocation_pct=None,
+                rationale="Prendre des profits.",
+            ),
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="MC.PA",
+                name="LVMH",
+                sector="Consumer Cyclical",
+                allocation_pct=None,
+                rationale="Position équilibrée.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="ASML.AS",
+                name="ASML Holding",
+                sector="Semiconductors",
+                allocation_pct=100.0,
+                rationale="Leader européen.",
+            ),
+        ],
+        budget_amount=1200.0,
+        model="gemini-2.5-flash",
+    )
+    profile_none = _make_profile(chat_id="123456", base_currency=None)
+    handler_none = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile_none])),
+        market_data=_FakeMarketDataProvider(
+            stocks={"ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=600.0, currency="EUR")}
+        ),
+        advisor=_FakeAdvisor(advice=eur_advice),
+    )
+    reply_none = handler_none.handle_update(_make_update("123456", "advise 1200"))
+    assert reply_none is not None
+    assert "Budget à déployer : 1200.00 EUR" in reply_none
+    assert "Allocation : 100.0% -> 1200.00 EUR (~2.00 actions)" in reply_none
+
+
+def test_handler_advise_fx_direct_and_inverse_pairs() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    usd_two_items_advice = PortfolioAdvice(
+        diagnosis="Rééquilibrage vers deux titres US.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Technology",
+                allocation_pct=None,
+                rationale="Poids élevé.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="MSFT",
+                name="Microsoft",
+                sector="Technology",
+                allocation_pct=60.0,
+                rationale="Croissance cloud.",
+            ),
+            PortfolioAdviceItem(
+                action="DIVERSIFIER",
+                symbol="JNJ",
+                name="Johnson & Johnson",
+                sector="Healthcare",
+                allocation_pct=40.0,
+                rationale="Santé défensive.",
+            ),
+        ],
+        budget_amount=2000.0,
+        model="gemini-2.5-flash",
+    )
+    profile = _make_profile(chat_id="123456", base_currency="EUR")
+
+    # 1. Paire directe USDEUR=X (avec cache FX sur les 2 titres USD)
+    direct_market = _FakeMarketDataProvider(
+        stocks={
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=160.0, currency="USD"),
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.8, currency="EUR"),
+        }
+    )
+    direct_handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=direct_market,
+        advisor=_FakeAdvisor(advice=usd_two_items_advice),
+    )
+    direct_reply = direct_handler.handle_update(_make_update("123456", "advise 2000"))
+    assert direct_reply is not None
+    # MSFT : 400 USD * 0.8 = 320 EUR -> 1200 / 320 = 3.75 actions
+    assert "Allocation : 60.0% -> 1200.00 EUR (~3.75 actions)" in direct_reply
+    # JNJ : 160 USD * 0.8 = 128 EUR -> 800 / 128 = 6.25 actions
+    assert "Allocation : 40.0% -> 800.00 EUR (~6.25 actions)" in direct_reply
+    assert direct_market.calls.count("USDEUR=X") == 1
+
+    # 2. Paire inverse EURUSD=X uniquement (1 / 1.25 = 0.8)
+    inverse_market = _FakeMarketDataProvider(
+        stocks={
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=160.0, currency="USD"),
+            "EURUSD=X": StockData(symbol="EURUSD=X", name="EUR/USD", price=1.25, currency="USD"),
+        }
+    )
+    inverse_handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=inverse_market,
+        advisor=_FakeAdvisor(advice=usd_two_items_advice),
+    )
+    inverse_reply = inverse_handler.handle_update(_make_update("123456", "advise 2000"))
+    assert inverse_reply is not None
+    assert "Allocation : 60.0% -> 1200.00 EUR (~3.75 actions)" in inverse_reply
+    assert "Allocation : 40.0% -> 800.00 EUR (~6.25 actions)" in inverse_reply
+    assert inverse_market.calls.count("EURUSD=X") == 1
+
+
+def test_handler_advise_same_currency_skips_fx_lookup() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    eur_advice = PortfolioAdvice(
+        diagnosis="Allocation 100% zone euro.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="AI.PA",
+                name="Air Liquide",
+                sector="Basic Materials",
+                allocation_pct=None,
+                rationale="Cœur industriel stable.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="ASML.AS",
+                name="ASML Holding",
+                sector="Semiconductors",
+                allocation_pct=60.0,
+                rationale="Semi-conducteurs.",
+            ),
+            PortfolioAdviceItem(
+                action="DIVERSIFIER",
+                symbol="MC.PA",
+                name="LVMH",
+                sector="Consumer Cyclical",
+                allocation_pct=40.0,
+                rationale="Luxe européen.",
+            ),
+        ],
+        budget_amount=2000.0,
+        model="gemini-2.5-flash",
+    )
+    profile = _make_profile(chat_id="123456", base_currency="EUR")
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            "ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=600.0, currency="EUR"),
+            "MC.PA": StockData(symbol="MC.PA", name="LVMH", price=400.0, currency="EUR"),
+        }
+    )
+    handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=market_data,
+        advisor=_FakeAdvisor(advice=eur_advice),
+    )
+
+    reply = handler.handle_update(_make_update("123456", "advise 2000"))
+    assert reply is not None
+    assert "Allocation : 60.0% -> 1200.00 EUR (~2.00 actions)" in reply
+    assert "Allocation : 40.0% -> 800.00 EUR (~2.00 actions)" in reply
+    assert not any(sym.endswith("=X") for sym in market_data.calls)
+
+
+def test_handler_advise_normalizes_gbp_pence_before_fx_conversion() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    uk_advice = PortfolioAdvice(
+        diagnosis="Diversification Londres (pence GBp et GBX).",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="ASML.AS",
+                name="ASML Holding",
+                sector="Semiconductors",
+                allocation_pct=None,
+                rationale="Base européenne.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="AZN.L",
+                name="AstraZeneca",
+                sector="Healthcare",
+                allocation_pct=50.0,
+                rationale="Pharma UK.",
+            ),
+            PortfolioAdviceItem(
+                action="DIVERSIFIER",
+                symbol="SHEL.L",
+                name="Shell",
+                sector="Energy",
+                allocation_pct=50.0,
+                rationale="Énergie UK.",
+            ),
+        ],
+        budget_amount=1000.0,
+        model="gemini-2.5-flash",
+    )
+    profile = _make_profile(chat_id="123456", base_currency="EUR")
+    market_data = _FakeMarketDataProvider(
+        stocks={
+            # 10000 GBp = 100 GBP -> * 1.25 = 125 EUR -> 500 / 125 = 4.00 actions
+            "AZN.L": StockData(symbol="AZN.L", name="AstraZeneca", price=10000.0, currency="GBp"),
+            # 2500 GBX = 25 GBP -> * 1.25 = 31.25 EUR -> 500 / 31.25 = 16.00 actions
+            "SHEL.L": StockData(symbol="SHEL.L", name="Shell", price=2500.0, currency="GBX"),
+            "GBPEUR=X": StockData(symbol="GBPEUR=X", name="GBP/EUR", price=1.25, currency="EUR"),
+        }
+    )
+    handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=market_data,
+        advisor=_FakeAdvisor(advice=uk_advice),
+    )
+
+    reply = handler.handle_update(_make_update("123456", "advise 1000"))
+    assert reply is not None
+    assert "Budget à déployer : 1000.00 EUR" in reply
+    assert "Allocation : 50.0% -> 500.00 EUR (~4.00 actions)" in reply
+    assert "Allocation : 50.0% -> 500.00 EUR (~16.00 actions)" in reply
+    assert market_data.calls.count("GBPEUR=X") == 1
+
+
+def test_handler_advise_degrades_gracefully_when_fx_unavailable_or_market_data_none() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    # 1. Taux FX indisponible pour JNJ (USD -> EUR) : ASML.AS garde son estimation, JNJ l'omet
+    profile = _make_profile(
+        chat_id="123456",
+        base_currency="EUR",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0),
+            PortfolioPosition(symbol="ASML.AS", shares=1.0, avg_cost=700.0),
+        ],
+    )
+    market_without_fx = _FakeMarketDataProvider(
+        stocks={
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=150.0, currency="USD"),
+            "ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=600.0, currency="EUR"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=160.0, currency="USD"),
+        }
+    )
+    handler_no_fx = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=market_without_fx,
+        advisor=_FakeAdvisor(),
+    )
+    reply_no_fx = handler_no_fx.handle_update(_make_update("123456", "advise 2000"))
+    assert reply_no_fx is not None
+    assert "Budget à déployer : 2000.00 EUR" in reply_no_fx
+    assert "Allocation : 60.0% -> 1200.00 EUR (~2.00 actions)" in reply_no_fx
+    assert "Allocation : 40.0% -> 800.00 EUR\n" in reply_no_fx
+    assert "800.00 EUR (~" not in reply_no_fx
+
+    # 2. market_data is None : un titre en devise différente (USD vs EUR) est exclu
+    advice = PortfolioAdvice(
+        diagnosis="Test sans fournisseur marché.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Technology",
+                allocation_pct=None,
+                rationale="Réduction.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="ASML.AS",
+                name="ASML Holding",
+                sector="Semiconductors",
+                allocation_pct=60.0,
+                rationale="Euro.",
+            ),
+            PortfolioAdviceItem(
+                action="DIVERSIFIER",
+                symbol="JNJ",
+                name="Johnson & Johnson",
+                sector="Healthcare",
+                allocation_pct=40.0,
+                rationale="US.",
+            ),
+        ],
+        budget_amount=2000.0,
+        model="gemini-2.5-flash",
+    )
+    handler_none_market = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=None,
+        advisor=_FakeAdvisor(advice=advice),
+    )
+    resolved = handler_none_market._resolve_advice_prices(
+        advice,
+        cached_stocks={
+            "ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=600.0, currency="EUR"),
+            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=160.0, currency="USD"),
+        },
+        target_currency="EUR",
+    )
+    assert resolved == {"ASML.AS": 600.0}
+
+
+def test_handler_advise_preserves_estimate_when_stock_currency_is_none() -> None:
+    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
+
+    advice = PortfolioAdvice(
+        diagnosis="Compatibilité devise absente.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Technology",
+                allocation_pct=None,
+                rationale="Réduction.",
+            ),
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="ASML.AS",
+                name="ASML Holding",
+                sector="Semiconductors",
+                allocation_pct=None,
+                rationale="Maintien.",
+            ),
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="CUSTOM",
+                name="Custom Asset",
+                sector="Diversified",
+                allocation_pct=100.0,
+                rationale="Cours sans devise renseignée.",
+            ),
+        ],
+        budget_amount=1000.0,
+        model="gemini-2.5-flash",
+    )
+    profile = _make_profile(chat_id="123456", base_currency="EUR")
+    market_data = _FakeMarketDataProvider(
+        stocks={"CUSTOM": StockData(symbol="CUSTOM", name="Custom Asset", price=200.0, currency=None)}
+    )
+    handler = TelegramCommandHandler(
+        store=_InMemoryStore(PreferencesConfig(profiles=[profile])),
+        market_data=market_data,
+        advisor=_FakeAdvisor(advice=advice),
+    )
+
+    reply = handler.handle_update(_make_update("123456", "advise 1000"))
+    assert reply is not None
+    assert "Budget à déployer : 1000.00 EUR" in reply
+    assert "Allocation : 100.0% -> 1000.00 EUR (~5.00 actions)" in reply
+    assert not any(sym.endswith("=X") for sym in market_data.calls)
+
+
+def test_handler_advise_handles_gemini_auth_and_generic_errors() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    auth_handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        advisor=_FakeAdvisor(error=EvaluationError("Erreur HTTP 403 lors de l'appel à l'API Gemini")),
+    )
+    auth_reply = auth_handler.handle_update(_make_update("123456", "advise"))
+    assert auth_reply is not None
+    assert "clé API Gemini invalide ou non autorisée" in auth_reply
+
+    generic_handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        advisor=_FakeAdvisor(error=EvaluationError("Timeout réseau")),
+    )
+    generic_reply = generic_handler.handle_update(_make_update("123456", "advise 500"))
+    assert generic_reply is not None
+    assert "❌ Impossible de générer des conseils pour le moment" in generic_reply
+    assert store.saved_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Retry optimiste GCS (GcsPreconditionError) sur buy / sell / watch / remove
+# ---------------------------------------------------------------------------
+
+
+class _ConflictStore:
+    """Faux PortfolioStore simulant des conflits de version GCS (GcsPreconditionError)."""
+
+    def __init__(
+        self,
+        initial_config: PreferencesConfig,
+        *,
+        initial_token: str = "gen-1",
+        fail_times: int = 1,
+        concurrent_config: PreferencesConfig | None = None,
+        concurrent_token: str = "gen-2",
+    ) -> None:
+        self.config = initial_config
+        self.version_token: str | int | None = initial_token
+        self._remaining_failures = fail_times
+        self._concurrent_config = concurrent_config
+        self._concurrent_token = concurrent_token
+        self.load_calls: int = 0
+        self.save_attempts: list[tuple[PreferencesConfig, str | int | None]] = []
+
+    def load_preferences(self) -> tuple[PreferencesConfig, str | int | None]:
+        self.load_calls += 1
+        return self.config, self.version_token
+
+    def save_preferences(
+        self,
+        config: PreferencesConfig,
+        *,
+        version_token: str | int | None = None,
+    ) -> None:
+        self.save_attempts.append((config, version_token))
+        if self._remaining_failures > 0:
+            self._remaining_failures -= 1
+            if self._concurrent_config is not None:
+                self.config = self._concurrent_config
+            self.version_token = self._concurrent_token
+            raise GcsPreconditionError("Conflit de génération GCS simulé")
+        self.config = config
+        self.version_token = f"gen-saved-{len(self.save_attempts)}"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_snippet", "expected_symbol", "expected_shares"),
+    [
+        ("buy NVDA 3", "✅ Achat enregistré : +3 NVDA (nouveau total : 8 actions)", "NVDA", 8.0),
+        ("sell NVDA 2", "✅ Vente enregistrée : -2 NVDA (restant : 3 actions)", "NVDA", 3.0),
+        ("watch ASML.AS", "👀 ASML.AS ajouté à la watchlist.", "ASML.AS", 0.0),
+        ("remove MSFT", "🗑️ MSFT retiré de la watchlist.", "MSFT", None),
+    ],
+)
+def test_handler_retries_gcs_precondition_error_and_preserves_concurrent_changes(
+    command: str,
+    expected_snippet: str,
+    expected_symbol: str,
+    expected_shares: float | None,
+) -> None:
+    initial_sacha = _make_profile(
+        profile_id="sacha",
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0),
+            PortfolioPosition(symbol="MSFT", shares=0.0),
+        ],
+    )
+    initial_alex = _make_profile(
+        profile_id="alex",
+        name="Alex",
+        chat_id="999999",
+        positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+    )
+    # Modification concurrente survenue avant le 1er save : autre profil modifié + nouvelle position sur sacha.
+    concurrent_sacha = _make_profile(
+        profile_id="sacha",
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0),
+            PortfolioPosition(symbol="MSFT", shares=0.0),
+            PortfolioPosition(symbol="GOOGL", shares=2.0),
+        ],
+    )
+    concurrent_alex = _make_profile(
+        profile_id="alex",
+        name="Alex",
+        chat_id="999999",
+        positions=[PortfolioPosition(symbol="AAPL", shares=4.0)],
+    )
+
+    store = _ConflictStore(
+        PreferencesConfig(profiles=[initial_sacha, initial_alex]),
+        initial_token="gen-1",
+        fail_times=1,
+        concurrent_config=PreferencesConfig(profiles=[concurrent_sacha, concurrent_alex]),
+        concurrent_token="gen-2",
+    )
+    handler = TelegramCommandHandler(store=store)
+
+    reply = handler.handle_update(_make_update("123456", command))
+
+    assert reply == expected_snippet
+    assert store.load_calls == 2
+    assert [token for _, token in store.save_attempts] == ["gen-1", "gen-2"]
+
+    saved_sacha = next(p for p in store.config.profiles if p.id == "sacha")
+    saved_alex = next(p for p in store.config.profiles if p.id == "alex")
+    # Préservation des modifications concurrentes (autre profil + autre position).
+    assert [(p.symbol, p.shares) for p in saved_alex.snapshot.positions] == [("AAPL", 4.0)]
+    positions_map = {p.symbol: p.shares for p in saved_sacha.snapshot.positions}
+    assert positions_map["GOOGL"] == 2.0
+    if expected_shares is None:
+        assert expected_symbol not in positions_map
+    else:
+        assert positions_map[expected_symbol] == expected_shares
+
+
+def test_handler_reevaluates_business_logic_after_gcs_precondition_reload() -> None:
+    initial_profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=5.0)],
+    )
+    # Entre-temps, une vente concurrente a ramené NVDA à 2 actions.
+    reloaded_profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _ConflictStore(
+        PreferencesConfig(profiles=[initial_profile]),
+        initial_token="gen-10",
+        fail_times=1,
+        concurrent_config=PreferencesConfig(profiles=[reloaded_profile]),
+        concurrent_token="gen-11",
+    )
+    handler = TelegramCommandHandler(store=store)
+
+    reply = handler.handle_update(_make_update("123456", "sell NVDA 5"))
+
+    assert reply == "Quantité insuffisante pour NVDA : vous détenez 2 actions."
+    # Une seule tentative d'écriture (échouée), puis abandon propre après réévaluation.
+    assert len(store.save_attempts) == 1
+    assert store.load_calls == 2
+
+    # Cas où le profil disparaît après rechargement.
+    removed_store = _ConflictStore(
+        PreferencesConfig(profiles=[initial_profile]),
+        initial_token="gen-20",
+        fail_times=1,
+        concurrent_config=PreferencesConfig(profiles=[]),
+        concurrent_token="gen-21",
+    )
+    removed_handler = TelegramCommandHandler(store=removed_store)
+    assert removed_handler.handle_update(_make_update("123456", "buy NVDA 1")) == "Accès non autorisé."
+    assert len(removed_store.save_attempts) == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_error"),
+    [
+        ("buy NVDA 1", "Impossible d'enregistrer l'achat pour le moment. Réessayez."),
+        ("sell NVDA 1", "Impossible d'enregistrer la vente pour le moment. Réessayez."),
+        ("watch AAPL", "Impossible d'enregistrer l'ajout à la watchlist pour le moment. Réessayez."),
+        ("remove MSFT", "Impossible de retirer le titre de la watchlist pour le moment. Réessayez."),
+    ],
+)
+def test_handler_returns_error_when_gcs_precondition_retries_exhausted(
+    command: str,
+    expected_error: str,
+) -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=5.0),
+            PortfolioPosition(symbol="MSFT", shares=0.0),
+        ],
+    )
+    store = _ConflictStore(
+        PreferencesConfig(profiles=[profile]),
+        fail_times=10,
+    )
+    handler = TelegramCommandHandler(store=store, max_save_retries=2)
+
+    reply = handler.handle_update(_make_update("123456", command))
+
+    assert reply == expected_error
+    # 1 tentative initiale + 2 retries = 3 tentatives au total.
+    assert len(store.save_attempts) == 3
+
+
+def test_handler_validates_max_save_retries() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    for invalid_retries in (-1, -5, True, False):
+        with pytest.raises(ValueError, match="max_save_retries"):
+            TelegramCommandHandler(store=store, max_save_retries=invalid_retries)
+
+    # 0 est autorisé : exactement 1 tentative sans retry.
+    conflict_store = _ConflictStore(PreferencesConfig(profiles=[profile]), fail_times=5)
+    handler = TelegramCommandHandler(store=conflict_store, max_save_retries=0)
+    reply = handler.handle_update(_make_update("123456", "buy NVDA 1"))
+    assert reply == "Impossible d'enregistrer l'achat pour le moment. Réessayez."
+    assert len(conflict_store.save_attempts) == 1
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting IA par utilisateur (ai_cooldown_seconds + garde-fou en cours)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_snippet"),
+    [
+        ("suggest", "💡 Idées de diversification"),
+        ("advise", "🧭 Conseil global"),
+        ("eval NVDA", "NVDA — ACHAT"),
+    ],
+)
+def test_handler_ai_cooldown_blocks_ai_commands_until_elapsed(
+    tmp_path: Path,
+    command: str,
+    expected_snippet: str,
+) -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(stocks={"NVDA": _make_stock("NVDA", 120.0)})
+    evaluator = _FakeContextualEvaluator()
+    suggester = _FakeSuggester()
+    advisor = _FakeAdvisor()
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = [100.0]
+
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        suggester=suggester,
+        advisor=advisor,
+        catalog_store=catalog_store,
+        ai_cooldown_seconds=30.0,
+        monotonic_clock=lambda: now[0],
+    )
+
+    # 1er appel à t=100s : autorisé.
+    first_reply = handler.handle_update(_make_update("123456", command))
+    assert first_reply is not None
+    assert expected_snippet in first_reply
+
+    # Pour eval NVDA, on vide le catalogue afin que le 2e appel soit aussi un cache miss.
+    if command == "eval NVDA":
+        catalog_store.delete_entry("NVDA")
+
+    # 2e appel à t=110s (20s restantes) : bloqué par le cooldown.
+    now[0] = 110.0
+    blocked_reply = handler.handle_update(_make_update("123456", command))
+    assert blocked_reply == "⏳ Merci de patienter 20s avant de relancer une analyse IA."
+
+    # Vérifie que le backend IA n'a pas été rappelé pendant le cooldown.
+    if command == "suggest":
+        assert len(suggester.calls) == 1
+    elif command == "advise":
+        assert len(advisor.calls) == 1
+    else:
+        assert len(evaluator.calls) == 1
+
+    # 3e appel à t=130s (délai écoulé) : autorisé à nouveau.
+    now[0] = 130.0
+    third_reply = handler.handle_update(_make_update("123456", command))
+    assert third_reply is not None
+    assert expected_snippet in third_reply
+    if command == "suggest":
+        assert len(suggester.calls) == 2
+    elif command == "advise":
+        assert len(advisor.calls) == 2
+    else:
+        assert len(evaluator.calls) == 2
+
+
+def test_handler_catalog_eval_cache_hit_bypasses_and_does_not_consume_cooldown(
+    tmp_path: Path,
+) -> None:
+    fixed_utc = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(stocks={"NVDA": _make_stock("NVDA", 120.0)})
+    evaluator = _FakeContextualEvaluator()
+    suggester = _FakeSuggester()
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="NVDA",
+            stock=_make_stock("NVDA", 120.0),
+            evaluation=_make_evaluation("NVDA", 84),
+            updated_at=fixed_utc,
+        )
+    )
+    now = [200.0]
+
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        suggester=suggester,
+        catalog_store=catalog_store,
+        clock=lambda: fixed_utc,
+        ai_cooldown_seconds=30.0,
+        monotonic_clock=lambda: now[0],
+    )
+
+    # 1. Un eval 100 % cache hit ne consomme pas le cooldown.
+    hit_reply = handler.handle_update(_make_update("123456", "eval NVDA"))
+    assert hit_reply is not None
+    assert "NVDA — ACHAT (84/100)" in hit_reply
+    assert evaluator.calls == []
+
+    now[0] = 201.0
+    suggest_reply = handler.handle_update(_make_update("123456", "suggest"))
+    assert suggest_reply is not None
+    assert "💡 Idées de diversification" in suggest_reply
+    assert len(suggester.calls) == 1
+
+    # 2. Pendant le cooldown actif, un eval 100 % cache hit reste autorisé sans blocage.
+    now[0] = 205.0
+    hit_during_cooldown = handler.handle_update(_make_update("123456", "eval NVDA"))
+    assert hit_during_cooldown is not None
+    assert "NVDA — ACHAT (84/100)" in hit_during_cooldown
+    assert evaluator.calls == []
+
+
+def test_handler_non_ai_commands_never_blocked_by_cooldown() -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    suggester = _FakeSuggester()
+    now = [50.0]
+
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=suggester,
+        ai_cooldown_seconds=60.0,
+        monotonic_clock=lambda: now[0],
+    )
+
+    # Active le cooldown via suggest.
+    first_reply = handler.handle_update(_make_update("123456", "suggest"))
+    assert first_reply is not None
+    assert "💡 Idées de diversification" in first_reply
+
+    # Toutes les commandes sans IA passent immédiatement pendant le cooldown.
+    now[0] = 51.0
+    display_reply = handler.handle_update(_make_update("123456", "display"))
+    assert display_reply is not None and "Portefeuille" in display_reply
+
+    buy_reply = handler.handle_update(_make_update("123456", "buy MSFT 2"))
+    assert buy_reply is not None and "Achat enregistré" in buy_reply
+
+    sell_reply = handler.handle_update(_make_update("123456", "sell MSFT 1"))
+    assert sell_reply is not None and "Vente enregistrée" in sell_reply
+
+    watch_reply = handler.handle_update(_make_update("123456", "watch AAPL"))
+    assert watch_reply is not None and "ajouté à la watchlist" in watch_reply
+
+    remove_reply = handler.handle_update(_make_update("123456", "remove AAPL"))
+    assert remove_reply is not None and "retiré de la watchlist" in remove_reply
+
+    help_reply = handler.handle_update(_make_update("123456", "help"))
+    assert help_reply is not None and "Commandes disponibles" in help_reply
+
+
+def test_handler_ai_cooldown_is_independent_per_chat_id() -> None:
+    profile_a = _make_profile(profile_id="alice", name="Alice", chat_id="1001")
+    profile_b = _make_profile(profile_id="bob", name="Bob", chat_id="2002")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile_a, profile_b]))
+    suggester = _FakeSuggester()
+    now = [100.0]
+
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=suggester,
+        ai_cooldown_seconds=30.0,
+        monotonic_clock=lambda: now[0],
+    )
+
+    reply_a1 = handler.handle_update(_make_update("1001", "suggest"))
+    assert reply_a1 is not None and "Alice" in reply_a1
+
+    now[0] = 105.0
+    reply_a2 = handler.handle_update(_make_update("1001", "suggest"))
+    assert reply_a2 == "⏳ Merci de patienter 25s avant de relancer une analyse IA."
+
+    # Bob n'est pas impacté par le cooldown d'Alice.
+    reply_b1 = handler.handle_update(_make_update("2002", "suggest"))
+    assert reply_b1 is not None and "Bob" in reply_b1
+    assert len(suggester.calls) == 2
+
+
+def test_handler_ai_in_flight_guard_rejects_concurrent_call_and_releases_on_exception() -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    class _BlockingSuggester(_FakeSuggester):
+        def __init__(self, *, raise_base_exc: bool = False) -> None:
+            super().__init__()
+            self._raise_base_exc = raise_base_exc
+
+        def suggest_diversification(
+            self,
+            *,
+            held_positions: Any,
+            watchlist_positions: Any,
+            strategy: str,
+            max_position_pct: float,
+        ) -> Any:
+            started.set()
+            release.wait(timeout=5.0)
+            if self._raise_base_exc:
+                raise KeyboardInterrupt("Interruption simulée")
+            return super().suggest_diversification(
+                held_positions=held_positions,
+                watchlist_positions=watchlist_positions,
+                strategy=strategy,
+                max_position_pct=max_position_pct,
+            )
+
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    blocking_suggester = _BlockingSuggester()
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=blocking_suggester,
+        ai_cooldown_seconds=0.0,
+    )
+
+    first_result: list[str | None] = []
+
+    def _run_first() -> None:
+        first_result.append(handler.handle_update(_make_update("123456", "suggest")))
+
+    worker = threading.Thread(target=_run_first)
+    worker.start()
+    assert started.wait(timeout=5.0)
+
+    # Pendant l'exécution en cours, un second appel IA pour le même chat_id est refusé immédiatement.
+    ack_during, ctx_during = handler.prepare_update(_make_update("123456", "suggest"))
+    assert ack_during is None
+    assert ctx_during is not None
+    concurrent_reply = handler.handle_update(_make_update("123456", "suggest"))
+    assert concurrent_reply == AI_IN_FLIGHT_MESSAGE
+
+    release.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert len(first_result) == 1
+    assert first_result[0] is not None and "💡 Idées de diversification" in first_result[0]
+
+    # Vérifie que le verrou _in_flight_ai_chats est bien libéré même sur exception non interceptée.
+    started.clear()
+    release.set()
+    failing_handler = TelegramCommandHandler(
+        store=store,
+        market_data=_FakeMarketDataProvider(),
+        suggester=_BlockingSuggester(raise_base_exc=True),
+        ai_cooldown_seconds=0.0,
+    )
+    with pytest.raises(KeyboardInterrupt, match="Interruption simulée"):
+        failing_handler.handle_update(_make_update("123456", "suggest"))
+
+    # Le chat_id n'est plus bloqué comme "en cours" après l'exception.
+    ack_after, _ = failing_handler.prepare_update(_make_update("123456", "suggest"))
+    assert ack_after == "⏳ Recherche de 3 idées de diversification en cours..."
+
+
+def test_handler_prepare_update_skips_ack_during_cooldown_without_consuming_it(
+    tmp_path: Path,
+) -> None:
+    profile = _make_profile(
+        chat_id="123456",
+        positions=[PortfolioPosition(symbol="NVDA", shares=2.0)],
+    )
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    market_data = _FakeMarketDataProvider(stocks={"NVDA": _make_stock("NVDA", 120.0)})
+    evaluator = _FakeContextualEvaluator()
+    suggester = _FakeSuggester()
+    advisor = _FakeAdvisor()
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = [300.0]
+
+    handler = TelegramCommandHandler(
+        store=store,
+        market_data=market_data,
+        evaluator=evaluator,
+        suggester=suggester,
+        advisor=advisor,
+        catalog_store=catalog_store,
+        ai_cooldown_seconds=30.0,
+        monotonic_clock=lambda: now[0],
+    )
+
+    # prepare_update avant tout appel retourne l'accusé et ne consomme pas le cooldown.
+    ack_before, ctx_before = handler.prepare_update(_make_update("123456", "suggest"))
+    assert ack_before == "⏳ Recherche de 3 idées de diversification en cours..."
+    assert ctx_before is not None
+
+    reply = handler.handle_prepared_update(_make_update("123456", "suggest"), ctx_before)
+    assert reply is not None and "💡 Idées de diversification" in reply
+
+    # Pendant le cooldown, prepare_update retourne (None, context) pour toutes les commandes IA.
+    now[0] = 310.0
+    for ai_cmd in ("suggest", "advise", "eval NVDA"):
+        ack_blocked, ctx_blocked = handler.prepare_update(_make_update("123456", ai_cmd))
+        assert ack_blocked is None
+        assert ctx_blocked is not None
+
+
+def test_handler_validates_ai_cooldown_seconds() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    for invalid_cooldown in (-0.1, -30.0, float("nan"), float("inf"), float("-inf"), True, False):
+        with pytest.raises(ValueError, match="ai_cooldown_seconds"):
+            TelegramCommandHandler(store=store, ai_cooldown_seconds=invalid_cooldown)

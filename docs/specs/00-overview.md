@@ -21,7 +21,10 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 | **8. Qualité des analyses & suppression du Top 5** | Suppression du Top 5, scoring décomposé en 4 sous-scores (`0-25`, 50 % fondamentaux/valo + 50 % actualité/risques), `StockData` enrichi, `temperature: 0.2` et fiche détaillée sur `eval <SYMBOL>` | [`07-scoring-and-priorities-fix.md`](07-scoring-and-priorities-fix.md) |
 | **9. Gestion de la watchlist** | Ajout des commandes Telegram `watch` / `remove` et conservation en watchlist (`shares=0`) lors d'une vente totale (`sell`) | [`08-watchlist-commands.md`](08-watchlist-commands.md) |
 | **10. Propositions de diversification** | Commande Telegram `suggest` interrogeant Gemini (sans quantités ni montants) pour proposer 3 nouvelles actions hors portefeuille/watchlist | [`09-diversification-suggestions.md`](09-diversification-suggestions.md) |
-| **11. Alertes passives** | Détection déterministe (verdict, score, prix, 52 sem., exposition) lors de `/jobs/refresh-catalog`, ciblage possesseurs/watchers, cooldown anti-spam et `alerts on/off` | [`10-passive-alerts.md`](10-passive-alerts.md) |
+| **11. Conseil global (`advise`)** | *(Brouillon)* Commande Telegram `advise` analysant le portefeuille global (renforcement, allègement, initiation, diversification) | [`10-portfolio-advise.md`](10-portfolio-advise.md) |
+| **12. Rafraîchissement journalier découplé** | Job journalier `yfinance` + réévaluation Gemini conditionnelle (TTL 7 jours ou variation ≥ ±5 %) pour diviser les coûts tout en gardant la réactivité | [`11-smart-catalog-refresh.md`](11-smart-catalog-refresh.md) |
+| **13. Nettoyage `seval`** | *(Basse priorité)* Suppression de la commande temporaire `seval` devenue obsolète avec le job catalogue | [`12-cleanup-seval.md`](12-cleanup-seval.md) |
+| **14. Alertes passives** | Détection déterministe (verdict, score, prix, 52 sem., exposition) lors de `/jobs/refresh-catalog`, ciblage possesseurs/watchers, cooldown anti-spam et `alerts on/off` | [`13-passive-alerts.md`](13-passive-alerts.md) |
 
 ## 3. Principes d'architecture conservés
 - **Contrats séparés** : tous les modèles Pydantic (`frozen=True`) et `Protocol` restent dans `src/portfolio_tracker/contracts.py`.

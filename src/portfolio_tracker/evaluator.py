@@ -19,12 +19,17 @@ from portfolio_tracker._http import (
     sanitize_error_message,
 )
 from portfolio_tracker.contracts import (
+    ADVISE_BUY_ACTIONS,
     MAX_COMMENT_LENGTH,
+    MAX_DIAGNOSIS_LENGTH,
     MAX_RATIONALE_LENGTH,
     DiversificationIdea,
     DiversificationSuggestions,
     EvaluationBreakdown,
     MarketDataProvider,
+    PortfolioAdvice,
+    PortfolioAdviceItem,
+    StockAdvisor,
     StockData,
     StockEvaluation,
     StockEvaluator,
@@ -146,6 +151,34 @@ _SUGGEST_RESPONSE_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["ideas"],
+}
+
+_ADVISE_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "diagnosis": {"type": "STRING"},
+        "recommendations": {
+            "type": "ARRAY",
+            "minItems": 3,
+            "maxItems": 5,
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {
+                        "type": "STRING",
+                        "enum": ["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"],
+                    },
+                    "symbol": {"type": "STRING"},
+                    "name": {"type": "STRING"},
+                    "sector": {"type": "STRING"},
+                    "allocation_pct": {"type": "NUMBER", "nullable": True},
+                    "rationale": {"type": "STRING"},
+                },
+                "required": ["action", "symbol", "name", "sector", "rationale"],
+            },
+        },
+    },
+    "required": ["diagnosis", "recommendations"],
 }
 
 
@@ -328,8 +361,13 @@ def _build_evaluation_prompt(
     )
 
 
-def _format_suggest_position(position: SuggestPositionContext, *, include_weight: bool) -> str:
-    """Formate une ligne de contexte non confidentiel pour le prompt de diversification."""
+def _format_suggest_position(
+    position: SuggestPositionContext,
+    *,
+    include_weight: bool,
+    include_analysis: bool = False,
+) -> str:
+    """Formate une ligne de contexte non confidentiel pour les prompts portefeuille."""
     details: list[str] = []
     if include_weight and position.weight_pct is not None:
         details.append(f"poids={position.weight_pct:.1f}%")
@@ -341,9 +379,134 @@ def _format_suggest_position(position: SuggestPositionContext, *, include_weight
         details.append(f"devise={position.currency}")
     if position.score is not None:
         details.append(f"note={position.score}/100")
+    if include_analysis and position.verdict:
+        details.append(f"verdict={position.verdict}")
+    if include_analysis and position.summary:
+        cleaned_summary = " ".join(position.summary.split())
+        if len(cleaned_summary) > 140:
+            cleaned_summary = f"{cleaned_summary[:139].rstrip()}…"
+        details.append(f"résumé={cleaned_summary}")
     if not details:
         return f"- {position.symbol}"
     return f"- {position.symbol} ({', '.join(details)})"
+
+
+def _aggregate_exposure(
+    positions: Sequence[SuggestPositionContext],
+    *,
+    attr: str,
+) -> list[tuple[str, float, int]]:
+    """Agrège le poids relatif (%) et le nombre de lignes par attribut catégoriel."""
+    weights: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for pos in positions:
+        raw_val = getattr(pos, attr)
+        label = (
+            raw_val.strip()
+            if isinstance(raw_val, str) and raw_val.strip()
+            else "Non renseigné"
+        )
+        counts[label] = counts.get(label, 0) + 1
+        if pos.weight_pct is not None:
+            weights[label] = weights.get(label, 0.0) + pos.weight_pct
+        else:
+            weights.setdefault(label, 0.0)
+    return sorted(
+        ((label, weights[label], counts[label]) for label in counts),
+        key=lambda item: (-item[1], -item[2], item[0]),
+    )
+
+
+def _format_aggregates(items: list[tuple[str, float, int]]) -> str:
+    if not items:
+        return "aucune donnée"
+    return ", ".join(
+        f"{label}: {weight:.1f}% ({count} ligne{'s' if count > 1 else ''})"
+        for label, weight, count in items
+    )
+
+
+def _build_advise_prompt(
+    *,
+    held_positions: Sequence[SuggestPositionContext],
+    watchlist_positions: Sequence[SuggestPositionContext],
+    strategy: str,
+    max_position_pct: float,
+    has_budget: bool,
+    analysis_date: str | None = None,
+) -> str:
+    """Construit un prompt strictement anonymisé pour le conseil global d'amélioration."""
+    date_line = f"Date d'analyse : {analysis_date}\n" if analysis_date else ""
+    cleaned_strategy = strategy.strip() or "Diversification équilibrée long terme."
+
+    held_block = (
+        "\n".join(
+            _format_suggest_position(position, include_weight=True, include_analysis=True)
+            for position in held_positions
+        )
+        if held_positions
+        else "- Aucune position détenue actuellement."
+    )
+    watchlist_block = (
+        "\n".join(
+            _format_suggest_position(position, include_weight=False, include_analysis=True)
+            for position in watchlist_positions
+        )
+        if watchlist_positions
+        else "- Aucune action en watchlist."
+    )
+
+    sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
+    country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
+    currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
+    exceeding = [
+        f"{pos.symbol} ({pos.weight_pct:.1f}% > {max_position_pct:.1f}%)"
+        for pos in held_positions
+        if pos.weight_pct is not None and pos.weight_pct > max_position_pct
+    ]
+    exceeds_summary = ", ".join(exceeding) if exceeding else "aucune"
+
+    budget_instructions = (
+        "- Mode déploiement de budget : l'utilisateur souhaite investir un nouveau budget. "
+        "Propose au moins une recommandation d'achat (`RENFORCER`, `INITIER` ou `DIVERSIFIER`). "
+        "Chaque ligne d'achat doit recevoir un `allocation_pct` (> 0) dont la somme totale vaut "
+        "EXACTEMENT 100.0. Toute éventuelle ligne `ALLEGER` doit avoir `allocation_pct` à 0 ou null.\n"
+        if has_budget
+        else "- Mode diagnostic global (sans nouveau budget à déployer) : mets `allocation_pct` à null "
+        "pour chaque recommandation.\n"
+    )
+
+    return (
+        "Tu es un conseiller financier rigoureux. À partir de l'état anonymisé du portefeuille "
+        "ci-dessous et d'une recherche Google sur l'actualité boursière récente, établis un diagnostic "
+        "global et propose entre 3 et 5 recommandations prioritaires et concrètes pour améliorer le portefeuille.\n"
+        f"{date_line}"
+        f"Stratégie du portefeuille : {cleaned_strategy}\n"
+        f"Exposition maximale cible par position : {max_position_pct:.1f}%\n"
+        f"Nombre de lignes détenues : {len(held_positions)} | En watchlist : {len(watchlist_positions)}\n\n"
+        "Agrégats calculés sur les positions détenues :\n"
+        f"- Répartition sectorielle : {sector_summary}\n"
+        f"- Répartition géographique : {country_summary}\n"
+        f"- Répartition par devise : {currency_summary}\n"
+        f"- Alertes dépassement seuil max (exceeds_max_weight) : {exceeds_summary}\n\n"
+        f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
+        f"Actions suivies en watchlist (non détenues) :\n{watchlist_block}\n\n"
+        "Contraintes impératives :\n"
+        "- Réponds en français au format JSON strict conforme au schéma : "
+        '{"diagnosis": "...", "recommendations": [{"action", "symbol", "name", "sector", "allocation_pct", "rationale"}]}.\n'
+        f"- `diagnosis` : UNE seule brève phrase en français ({MAX_DIAGNOSIS_LENGTH} caractères maximum) "
+        "expliquant directement ce qui déséquilibre le portefeuille ou ce qu'il faut améliorer.\n"
+        "- `recommendations` : entre 3 et 5 recommandations distinctes (aucun symbole en doublon).\n"
+        "- Règles strictes pour `action` :\n"
+        "  * `RENFORCER` : uniquement pour un symbole déjà présent dans les positions détenues.\n"
+        "  * `ALLEGER` : uniquement pour un symbole déjà présent dans les positions détenues.\n"
+        "  * `INITIER` : uniquement pour un symbole non détenu (en watchlist ou absent du portefeuille).\n"
+        "  * `DIVERSIFIER` : uniquement pour une nouvelle idée absente à la fois des positions détenues et de la watchlist.\n"
+        f"{budget_instructions}"
+        "- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules (ex. MSFT, ASML.AS, MC.PA).\n"
+        f"- Chaque `rationale` justifie la décision en français en la reliant au portefeuille ({MAX_RATIONALE_LENGTH} caractères maximum).\n"
+        "- Utilise Google Search pour vérifier les fondamentaux et l'actualité récente des entreprises citées."
+    )
 
 
 def _build_suggest_prompt(
@@ -492,8 +655,8 @@ def _extract_candidate_text(
     return combined
 
 
-class GeminiStockEvaluator(StockEvaluator, StockSuggester):
-    """Évalue une action et propose des idées de diversification via l'API Gemini generateContent."""
+class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
+    """Évalue une action et conseille sur le portefeuille via l'API Gemini generateContent."""
 
     def __init__(
         self,
@@ -728,6 +891,241 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester):
                 ) from exc
 
         raise EvaluationError("Échec inattendu lors de la génération des suggestions Gemini.")
+
+    def _validate_portfolio_advice(
+        self,
+        parsed: Any,
+        *,
+        held_symbols: set[str],
+        watchlist_symbols: set[str],
+        budget_amount: float | None,
+        sources: list[str],
+    ) -> PortfolioAdvice:
+        """Valide le diagnostic et les recommandations contre le portefeuille, le budget et Yahoo Finance."""
+        if not isinstance(parsed, dict):
+            raise ValueError(f"objet JSON attendu, reçu {type(parsed).__name__}")
+
+        raw_diagnosis = parsed.get("diagnosis")
+        if not isinstance(raw_diagnosis, str) or not raw_diagnosis.strip():
+            raise ValueError("champ 'diagnosis' absent ou invalide dans la réponse JSON")
+
+        raw_recommendations = parsed.get("recommendations")
+        if not isinstance(raw_recommendations, list):
+            raise ValueError("champ 'recommendations' absent ou non-liste dans la réponse JSON")
+        if not (3 <= len(raw_recommendations) <= 5):
+            raise ValueError(
+                f"nombre de recommandations invalide : {len(raw_recommendations)} reçue(s), "
+                "entre 3 et 5 attendues"
+            )
+
+        items: list[PortfolioAdviceItem] = []
+        seen_symbols: set[str] = set()
+        for raw_item in raw_recommendations:
+            item = PortfolioAdviceItem.model_validate(raw_item)
+            if item.symbol in seen_symbols:
+                raise ValueError(f"symbole en doublon dans les recommandations : '{item.symbol}'")
+
+            if item.action in ("RENFORCER", "ALLEGER"):
+                if item.symbol not in held_symbols:
+                    raise ValueError(
+                        f"action {item.action} invalide pour '{item.symbol}' : "
+                        "titre absent des positions détenues"
+                    )
+            elif item.action == "INITIER":
+                if item.symbol in held_symbols:
+                    raise ValueError(
+                        f"action INITIER invalide pour '{item.symbol}' : "
+                        "titre déjà détenu en portefeuille"
+                    )
+            elif item.action == "DIVERSIFIER":
+                if item.symbol in held_symbols or item.symbol in watchlist_symbols:
+                    raise ValueError(
+                        f"action DIVERSIFIER invalide pour '{item.symbol}' : "
+                        "titre déjà présent dans le portefeuille ou la watchlist"
+                    )
+
+            seen_symbols.add(item.symbol)
+            items.append(item)
+
+        if budget_amount is not None:
+            buy_indices: list[int] = []
+            for idx, item in enumerate(items):
+                if item.action in ADVISE_BUY_ACTIONS:
+                    if item.allocation_pct is None or item.allocation_pct <= 0:
+                        raise ValueError(
+                            f"la ligne d'achat '{item.symbol}' ({item.action}) doit avoir "
+                            "un allocation_pct strictement positif"
+                        )
+                    buy_indices.append(idx)
+                elif item.allocation_pct is not None and item.allocation_pct != 0.0:
+                    raise ValueError(
+                        f"la ligne '{item.symbol}' ({item.action}) ne doit pas recevoir "
+                        "d'allocation budgétaire"
+                    )
+
+            if not buy_indices:
+                raise ValueError(
+                    "au moins une recommandation d'achat (RENFORCER, INITIER, DIVERSIFIER) "
+                    "est requise en mode budget"
+                )
+
+            total = sum(items[idx].allocation_pct or 0.0 for idx in buy_indices)
+            if abs(total - 100.0) > 0.5:
+                raise ValueError(
+                    f"somme des allocation_pct d'achat ({total:.2f}%) trop éloignée de 100%"
+                )
+
+            if abs(total - 100.0) > 1e-9:
+                # Normalisation déterministe à 100 % exact pour absorber les écarts d'arrondi Gemini.
+                scale = 100.0 / total
+                running_sum = 0.0
+                for pos_in_buys, idx in enumerate(buy_indices):
+                    if pos_in_buys < len(buy_indices) - 1:
+                        normalized_pct = round((items[idx].allocation_pct or 0.0) * scale, 2)
+                        running_sum += normalized_pct
+                    else:
+                        normalized_pct = round(100.0 - running_sum, 2)
+                    items[idx] = items[idx].model_copy(
+                        update={"allocation_pct": normalized_pct}
+                    )
+
+        if self._market_data is not None:
+            known_symbols = held_symbols | watchlist_symbols
+            for item in items:
+                if item.symbol in known_symbols:
+                    continue
+                try:
+                    self._market_data.get(item.symbol)
+                except StockNotFoundError as exc:
+                    raise ValueError(
+                        f"ticker introuvable sur Yahoo Finance : '{item.symbol}'"
+                    ) from exc
+                except MarketDataError as exc:
+                    logger.warning(
+                        "Vérification marché ignorée pour %s (%s).", item.symbol, exc
+                    )
+
+        return PortfolioAdvice(
+            diagnosis=raw_diagnosis,
+            recommendations=items,
+            budget_amount=budget_amount,
+            model=self._model,
+            sources=sources,
+        )
+
+    def advise_portfolio(
+        self,
+        *,
+        held_positions: Sequence[SuggestPositionContext],
+        watchlist_positions: Sequence[SuggestPositionContext],
+        strategy: str,
+        max_position_pct: float,
+        budget_amount: float | None = None,
+    ) -> PortfolioAdvice:
+        """Analyse le portefeuille et propose 3 à 5 actions concrètes sans fuiter de données absolues."""
+        if budget_amount is not None:
+            if (
+                isinstance(budget_amount, bool)
+                or not isinstance(budget_amount, (int, float))
+                or not math.isfinite(budget_amount)
+                or budget_amount <= 0
+            ):
+                raise EvaluationError(
+                    "budget_amount doit être un nombre fini strictement positif."
+                )
+            budget_amount = float(budget_amount)
+
+        held_symbols = {
+            normalize_symbol(position.symbol, field_name="symbol")
+            for position in held_positions
+        }
+        watchlist_symbols = {
+            normalize_symbol(position.symbol, field_name="symbol")
+            for position in watchlist_positions
+        }
+        analysis_date = self._clock().date().isoformat()
+        base_prompt = _build_advise_prompt(
+            held_positions=held_positions,
+            watchlist_positions=watchlist_positions,
+            strategy=strategy,
+            max_position_pct=max_position_pct,
+            has_budget=budget_amount is not None,
+            analysis_date=analysis_date,
+        )
+
+        last_validation_note: str | None = None
+        for attempt in range(self._max_validation_retries + 1):
+            prompt = base_prompt
+            if last_validation_note is not None:
+                budget_reminder = (
+                    " En mode budget, la somme des allocation_pct sur les lignes d'achat "
+                    "(RENFORCER, INITIER, DIVERSIFIER) doit valoir 100.0 et ALLEGER doit valoir 0 ou null."
+                    if budget_amount is not None
+                    else ""
+                )
+                prompt = (
+                    f"{base_prompt}\n\n"
+                    "ATTENTION : ta réponse précédente a échoué à la validation "
+                    f"({last_validation_note}). Respecte strictement le schéma JSON, "
+                    "la cohérence entre chaque action et les listes détenues/watchlist, "
+                    f"l'absence de doublons et les longueurs maximales.{budget_reminder}"
+                )
+
+            logger.info(
+                "Conseil portefeuille Gemini via %s (tentative %d/%d).",
+                self._model,
+                attempt + 1,
+                self._max_validation_retries + 1,
+            )
+            raw_text, sources = self._request_gemini_json(
+                prompt=prompt,
+                response_schema=_ADVISE_RESPONSE_SCHEMA,
+                target_label="le conseil portefeuille",
+            )
+
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                if attempt < self._max_validation_retries:
+                    last_validation_note = f"JSON invalide : {exc}"
+                    logger.warning(
+                        "Réponse JSON Gemini invalide pour advise (tentative %d/%d), nouvelle tentative.",
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Réponse JSON invalide reçue de Gemini pour le conseil portefeuille : {exc}"
+                ) from exc
+
+            try:
+                return self._validate_portfolio_advice(
+                    parsed,
+                    held_symbols=held_symbols,
+                    watchlist_symbols=watchlist_symbols,
+                    budget_amount=budget_amount,
+                    sources=sources,
+                )
+            except (ValidationError, ValueError) as exc:
+                if isinstance(exc, ValidationError):
+                    first_err = exc.errors()[0].get("msg", str(exc)) if exc.errors() else str(exc)
+                    detail = first_err
+                else:
+                    detail = str(exc)
+                if attempt < self._max_validation_retries:
+                    last_validation_note = detail
+                    logger.warning(
+                        "Conseil portefeuille Gemini invalide (tentative %d/%d) : %s — nouvelle tentative.",
+                        attempt + 1,
+                        self._max_validation_retries + 1,
+                        detail,
+                    )
+                    continue
+                raise EvaluationError(
+                    f"Conseil portefeuille invalide reçu de Gemini : {detail}."
+                ) from exc
+
+        raise EvaluationError("Échec inattendu lors de la génération du conseil portefeuille Gemini.")
 
     def evaluate(
         self,

@@ -8,13 +8,19 @@ import pytest
 from pydantic import ValidationError
 
 from portfolio_tracker.contracts import (
+    MAX_DIAGNOSIS_LENGTH,
     MAX_RATIONALE_LENGTH,
+    AdviseActionType,
     DiversificationIdea,
     DiversificationSuggestions,
+    PortfolioAdvice,
+    PortfolioAdviceItem,
+    StockAdvisor,
     StockData,
     StockSuggester,
     SuggestPositionContext,
 )
+from portfolio_tracker.evaluator import GeminiStockEvaluator
 
 
 def _idea(symbol: str, *, name: str | None = None, sector: str = "Santé") -> DiversificationIdea:
@@ -161,3 +167,208 @@ def test_stock_suggester_protocol_signature_is_compatible() -> None:
         max_position_pct=25.0,
     )
     assert len(result.ideas) == 3
+
+
+def _advice_item(
+    symbol: str,
+    *,
+    action: AdviseActionType = "RENFORCER",
+    allocation_pct: float | None = None,
+    sector: str = "Santé",
+) -> PortfolioAdviceItem:
+    return PortfolioAdviceItem(
+        action=action,
+        symbol=symbol,
+        name=f"{symbol} Corp",
+        sector=sector,
+        allocation_pct=allocation_pct,
+        rationale="Action cohérente avec la stratégie du portefeuille.",
+    )
+
+
+def test_portfolio_advice_item_validates_action_symbol_allocation_and_rationale() -> None:
+    for valid_action in ("RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"):
+        item = PortfolioAdviceItem(
+            action=valid_action,  # type: ignore[arg-type]
+            symbol="  mc.pa ",
+            name="  LVMH ",
+            sector="  Luxe ",
+            allocation_pct=33.3,
+            rationale="Justification concise. " + ("mot " * 80),
+        )
+        assert item.action == valid_action
+        assert item.symbol == "MC.PA"
+        assert item.name == "LVMH"
+        assert item.sector == "Luxe"
+        assert item.allocation_pct == 33.3
+        assert len(item.rationale) <= MAX_RATIONALE_LENGTH == 280
+        assert item.rationale.endswith("…")
+
+    with pytest.raises(ValidationError):
+        setattr(item, "symbol", "AAPL")
+
+    # Rejet d'une action non autorisée (ex. VENDRE)
+    with pytest.raises(ValidationError):
+        PortfolioAdviceItem(
+            action="VENDRE",  # type: ignore[arg-type]
+            symbol="NVDA",
+            name="NVIDIA",
+            sector="Tech",
+            rationale="Sortie totale.",
+        )
+
+    # Rejet bool et hors bornes pour allocation_pct
+    for bad_alloc in (True, False, -0.1, 100.1, float("nan")):
+        with pytest.raises(ValidationError):
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Tech",
+                allocation_pct=bad_alloc,
+                rationale="Renforcement.",
+            )
+
+    # Bornes exactes 0 et 100 acceptées sur PortfolioAdviceItem
+    assert _advice_item("NVDA", allocation_pct=0.0).allocation_pct == 0.0
+    assert _advice_item("NVDA", allocation_pct=100.0).allocation_pct == 100.0
+
+
+def test_portfolio_advice_validates_diagnosis_count_and_unique_symbols() -> None:
+    long_diagnosis = "Trop exposé à la Tech US et sous-pondéré en Santé. " + ("mot " * 60)
+    advice = PortfolioAdvice(
+        diagnosis=long_diagnosis,
+        recommendations=[
+            _advice_item("nvda", action="ALLEGER"),
+            _advice_item("jnj", action="INITIER"),
+            _advice_item("asml.as", action="RENFORCER"),
+        ],
+        model="gemini-2.5-flash",
+        sources=["https://example.com/a"],
+    )
+    assert len(advice.diagnosis) <= MAX_DIAGNOSIS_LENGTH == 240
+    assert advice.diagnosis.endswith("…")
+    assert [r.symbol for r in advice.recommendations] == ["NVDA", "JNJ", "ASML.AS"]
+    assert advice.budget_amount is None
+
+    # 3 à 5 recommandations acceptées, < 3 ou > 5 rejetés
+    five_advice = PortfolioAdvice(
+        diagnosis="Portefeuille concentré.",
+        recommendations=[
+            _advice_item("NVDA", action="ALLEGER"),
+            _advice_item("JNJ", action="INITIER"),
+            _advice_item("ASML.AS", action="RENFORCER"),
+            _advice_item("MC.PA", action="DIVERSIFIER"),
+            _advice_item("SAP.DE", action="INITIER"),
+        ],
+        model="gemini-2.5-flash",
+    )
+    assert len(five_advice.recommendations) == 5
+
+    for bad_count in (0, 1, 2, 6):
+        recs = [_advice_item(f"SYM{i}") for i in range(bad_count)]
+        with pytest.raises(ValidationError):
+            PortfolioAdvice(
+                diagnosis="Diagnostic valide.",
+                recommendations=recs,
+                model="gemini-2.5-flash",
+            )
+
+    # Doublons de symboles (même après normalisation)
+    with pytest.raises(ValidationError):
+        PortfolioAdvice(
+            diagnosis="Diagnostic valide.",
+            recommendations=[
+                _advice_item("NVDA", action="ALLEGER"),
+                _advice_item(" nvda ", action="RENFORCER"),
+                _advice_item("JNJ", action="INITIER"),
+            ],
+            model="gemini-2.5-flash",
+        )
+
+
+def test_portfolio_advice_validates_budget_and_allocation_coherence() -> None:
+    # Budget valide avec ALLEGER sans allocation (ou 0%) et somme d'achat == 100
+    advice = PortfolioAdvice(
+        diagnosis="Renforcer la Santé et alléger la Tech.",
+        recommendations=[
+            _advice_item("NVDA", action="ALLEGER", allocation_pct=None),
+            _advice_item("ASML.AS", action="RENFORCER", allocation_pct=40.0),
+            _advice_item("JNJ", action="INITIER", allocation_pct=35.0),
+            _advice_item("MC.PA", action="DIVERSIFIER", allocation_pct=25.0),
+        ],
+        budget_amount=2000.0,
+        model="gemini-2.5-flash",
+    )
+    assert advice.budget_amount == 2000.0
+
+    advice_zero_alleger = PortfolioAdvice(
+        diagnosis="Renforcer la Santé et alléger la Tech.",
+        recommendations=[
+            _advice_item("NVDA", action="ALLEGER", allocation_pct=0.0),
+            _advice_item("ASML.AS", action="RENFORCER", allocation_pct=60.0),
+            _advice_item("JNJ", action="INITIER", allocation_pct=40.0),
+        ],
+        budget_amount=1500.0,
+        model="gemini-2.5-flash",
+    )
+    assert advice_zero_alleger.recommendations[0].allocation_pct == 0.0
+
+    # Rejet budget_amount bool ou <= 0
+    for bad_budget in (True, False, 0, -500.0):
+        with pytest.raises(ValidationError):
+            PortfolioAdvice(
+                diagnosis="Diagnostic valide.",
+                recommendations=[
+                    _advice_item("ASML.AS", action="RENFORCER", allocation_pct=50.0),
+                    _advice_item("JNJ", action="INITIER", allocation_pct=30.0),
+                    _advice_item("MC.PA", action="DIVERSIFIER", allocation_pct=20.0),
+                ],
+                budget_amount=bad_budget,
+                model="gemini-2.5-flash",
+            )
+
+    # Somme != 100 en mode budget
+    with pytest.raises(ValidationError):
+        PortfolioAdvice(
+            diagnosis="Diagnostic valide.",
+            recommendations=[
+                _advice_item("ASML.AS", action="RENFORCER", allocation_pct=50.0),
+                _advice_item("JNJ", action="INITIER", allocation_pct=30.0),
+                _advice_item("MC.PA", action="DIVERSIFIER", allocation_pct=10.0),
+            ],
+            budget_amount=1000.0,
+            model="gemini-2.5-flash",
+        )
+
+    # ALLEGER avec allocation_pct > 0 en mode budget
+    with pytest.raises(ValidationError):
+        PortfolioAdvice(
+            diagnosis="Diagnostic valide.",
+            recommendations=[
+                _advice_item("NVDA", action="ALLEGER", allocation_pct=20.0),
+                _advice_item("ASML.AS", action="RENFORCER", allocation_pct=50.0),
+                _advice_item("JNJ", action="INITIER", allocation_pct=50.0),
+            ],
+            budget_amount=1000.0,
+            model="gemini-2.5-flash",
+        )
+
+    # Ligne d'achat sans allocation_pct > 0 en mode budget
+    with pytest.raises(ValidationError):
+        PortfolioAdvice(
+            diagnosis="Diagnostic valide.",
+            recommendations=[
+                _advice_item("ASML.AS", action="RENFORCER", allocation_pct=100.0),
+                _advice_item("JNJ", action="INITIER", allocation_pct=None),
+                _advice_item("NVDA", action="ALLEGER", allocation_pct=None),
+            ],
+            budget_amount=1000.0,
+            model="gemini-2.5-flash",
+        )
+
+
+def test_stock_advisor_protocol_compatible_with_gemini_evaluator() -> None:
+    assert callable(getattr(GeminiStockEvaluator, "advise_portfolio", None))
+    evaluator: StockAdvisor = GeminiStockEvaluator(api_key="test-key")
+    assert hasattr(evaluator, "advise_portfolio")

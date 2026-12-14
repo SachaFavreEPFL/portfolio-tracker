@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from portfolio_tracker._evaluation import (
     build_portfolio_context,
@@ -27,15 +28,19 @@ from portfolio_tracker._http import (
     sanitize_error_message,
 )
 from portfolio_tracker.contracts import (
+    ADVISE_BUY_ACTIONS,
+    AdviseActionType,
     CatalogEntry,
     DiversificationSuggestions,
     MarketDataProvider,
+    PortfolioAdvice,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
     PortfolioStore,
     PortfolioValuation,
     PreferencesConfig,
+    StockAdvisor,
     StockCatalogStore,
     StockData,
     StockEvaluation,
@@ -48,8 +53,16 @@ from portfolio_tracker.gcs_catalog import (
     is_catalog_entry_fresh,
     resolve_catalog_max_age,
 )
+from portfolio_tracker.gcs_store import GcsPreconditionError
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
-from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
+from portfolio_tracker.portfolio_math import (
+    PortfolioMathError,
+    _resolve_fx_rate,
+    valuate_portfolio,
+)
+from portfolio_tracker.portfolio_math import (
+    normalize_price_and_currency as _normalize_price_and_currency,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +72,11 @@ TELEGRAM_API_BASE_URL = "https://api.telegram.org"
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_POLLING_TIMEOUT_SECONDS = 30
+DEFAULT_MAX_SAVE_RETRIES = 3
 ZERO_SHARES_EPSILON = 1e-9
+AI_IN_FLIGHT_MESSAGE = (
+    "⏳ Une analyse IA est déjà en cours pour votre profil. Patientez quelques instants."
+)
 INVALID_SYMBOL_MESSAGE = (
     "Symbole boursier invalide : utilisez 1 à 16 caractères parmi "
     "lettres, chiffres, '.', '-', '^', '=' (ex. NVDA, MC.PA, BRK-B)."
@@ -566,6 +583,26 @@ def _format_valuation_error(profile: PortfolioProfile, exc: Exception) -> str:
     )
 
 
+def _parse_advise_budget(args: Sequence[str]) -> tuple[bool, float | None]:
+    """Valide les arguments de advise [MONTANT] : (syntaxe_valide, montant_ou_None)."""
+    if not args:
+        return True, None
+    if len(args) > 1:
+        return False, None
+    amount = _parse_positive_quantity(args[0])
+    if amount is None:
+        return False, None
+    return True, amount
+
+
+_ADVISE_ACTION_LABELS: dict[AdviseActionType, str] = {
+    "RENFORCER": "➕ RENFORCER",
+    "ALLEGER": "➖ ALLÉGER",
+    "INITIER": "🆕 INITIER",
+    "DIVERSIFIER": "🆕 DIVERSIFIER",
+}
+
+
 def format_diversification_suggestions(
     profile: PortfolioProfile,
     suggestions: DiversificationSuggestions,
@@ -584,6 +621,64 @@ def format_diversification_suggestions(
         lines.append(f"Sources : {', '.join(suggestions.sources[:3])}")
         lines.append("")
     lines.append("Pour suivre : watch <SYMBOL> | Pour acheter : buy <SYMBOL> <QTY>")
+    return "\n".join(lines)
+
+
+def _resolve_budget_currency(profile: PortfolioProfile) -> str:
+    """Résout la devise cible du budget (profile.base_currency ou EUR par défaut)."""
+    if profile.base_currency:
+        cleaned = profile.base_currency.strip().upper()
+        if cleaned:
+            return cleaned
+    return "EUR"
+
+
+def format_portfolio_advice(
+    profile: PortfolioProfile,
+    advice: PortfolioAdvice,
+    *,
+    prices_by_symbol: Mapping[str, float] | None = None,
+) -> str:
+    """Formate le diagnostic global et les recommandations d'amélioration pour Telegram."""
+    budget_currency = _resolve_budget_currency(profile)
+    lines: list[str] = [
+        f"🧭 Conseil global — {profile.name}",
+        f"Modèle : {advice.model}",
+    ]
+    if advice.budget_amount is not None:
+        lines.append(f"Budget à déployer : {advice.budget_amount:.2f} {budget_currency}")
+    lines.extend(
+        [
+            "",
+            f"Diagnostic : {advice.diagnosis}",
+            "",
+        ]
+    )
+
+    for idx, item in enumerate(advice.recommendations, start=1):
+        action_label = _ADVISE_ACTION_LABELS.get(item.action, item.action)
+        lines.append(f"{idx}. {action_label} — {item.symbol} ({item.name}, {item.sector})")
+        lines.append(f"   {item.rationale}")
+        if advice.budget_amount is not None:
+            if item.action in ADVISE_BUY_ACTIONS and item.allocation_pct is not None:
+                allocated_amount = advice.budget_amount * item.allocation_pct / 100.0
+                allocation_line = (
+                    f"   Allocation : {item.allocation_pct:.1f}% -> "
+                    f"{allocated_amount:.2f} {budget_currency}"
+                )
+                price = prices_by_symbol.get(item.symbol) if prices_by_symbol is not None else None
+                if price is not None and math.isfinite(price) and price > 0:
+                    estimated_shares = allocated_amount / price
+                    allocation_line += f" (~{estimated_shares:.2f} actions)"
+                lines.append(allocation_line)
+            else:
+                lines.append("   Allocation : 0 % (hors budget)")
+        lines.append("")
+
+    if advice.sources:
+        lines.append(f"Sources : {', '.join(advice.sources[:3])}")
+        lines.append("")
+    lines.append("Actions : buy <SYMBOL> <QTY> | sell <SYMBOL> <QTY> | eval <SYMBOL>")
     return "\n".join(lines)
 
 
@@ -657,17 +752,104 @@ class TelegramCommandHandler:
         market_data: MarketDataProvider | None = None,
         evaluator: StockEvaluator | None = None,
         suggester: StockSuggester | None = None,
+        advisor: StockAdvisor | None = None,
         catalog_store: StockCatalogStore | None = None,
         clock: Callable[[], datetime] = _utc_now,
         catalog_max_age: timedelta | None = None,
+        max_save_retries: int = DEFAULT_MAX_SAVE_RETRIES,
+        ai_cooldown_seconds: float = 0.0,
+        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if (
+            isinstance(max_save_retries, bool)
+            or not isinstance(max_save_retries, int)
+            or max_save_retries < 0
+        ):
+            raise ValueError("max_save_retries doit être un entier supérieur ou égal à 0.")
+        if (
+            isinstance(ai_cooldown_seconds, bool)
+            or not isinstance(ai_cooldown_seconds, (int, float))
+            or not math.isfinite(ai_cooldown_seconds)
+            or ai_cooldown_seconds < 0
+        ):
+            raise ValueError(
+                "ai_cooldown_seconds doit être un nombre fini supérieur ou égal à 0."
+            )
+
         self._store = store
         self._market_data = market_data
         self._evaluator = evaluator
         self._suggester = suggester
+        if advisor is not None:
+            self._advisor: StockAdvisor | None = advisor
+        elif evaluator is not None and callable(getattr(evaluator, "advise_portfolio", None)):
+            # Rétrocompatibilité si seul evaluator est injecté (ex. tests) tout en implémentant StockAdvisor.
+            self._advisor = cast(StockAdvisor, evaluator)
+        else:
+            self._advisor = None
         self._catalog_store = catalog_store
         self._clock = clock
         self._catalog_max_age = resolve_catalog_max_age(catalog_max_age)
+        self._max_save_retries = max_save_retries
+        self._ai_cooldown_seconds = float(ai_cooldown_seconds)
+        self._monotonic_clock = monotonic_clock
+        self._ai_rate_lock = threading.Lock()
+        self._in_flight_ai_chats: set[str] = set()
+        self._last_ai_call_by_chat: dict[str, float] = {}
+
+    def _check_ai_rate_limit(self, chat_id: str) -> str | None:
+        """Vérifie sans consommer le quota si une commande IA serait refusée pour ce chat_id."""
+        with self._ai_rate_lock:
+            if chat_id in self._in_flight_ai_chats:
+                return AI_IN_FLIGHT_MESSAGE
+            if self._ai_cooldown_seconds > 0:
+                last_call = self._last_ai_call_by_chat.get(chat_id)
+                if last_call is not None:
+                    elapsed = self._monotonic_clock() - last_call
+                    if elapsed < self._ai_cooldown_seconds:
+                        remaining = max(1, math.ceil(self._ai_cooldown_seconds - elapsed))
+                        return (
+                            f"⏳ Merci de patienter {remaining}s avant de relancer une analyse IA."
+                        )
+        return None
+
+    def _acquire_ai_slot(self, chat_id: str) -> str | None:
+        """Réserve atomiquement un créneau IA pour chat_id ou retourne le message de refus."""
+        with self._ai_rate_lock:
+            if chat_id in self._in_flight_ai_chats:
+                return AI_IN_FLIGHT_MESSAGE
+            now = self._monotonic_clock()
+            if self._ai_cooldown_seconds > 0:
+                last_call = self._last_ai_call_by_chat.get(chat_id)
+                if last_call is not None:
+                    elapsed = now - last_call
+                    if elapsed < self._ai_cooldown_seconds:
+                        remaining = max(1, math.ceil(self._ai_cooldown_seconds - elapsed))
+                        return (
+                            f"⏳ Merci de patienter {remaining}s avant de relancer une analyse IA."
+                        )
+            self._in_flight_ai_chats.add(chat_id)
+            self._last_ai_call_by_chat[chat_id] = now
+        return None
+
+    def _release_ai_slot(self, chat_id: str) -> None:
+        """Libère le verrou d'exécution IA en cours pour chat_id."""
+        with self._ai_rate_lock:
+            self._in_flight_ai_chats.discard(chat_id)
+
+    def _run_with_ai_rate_limit(
+        self,
+        chat_id: str,
+        action: Callable[[], str],
+    ) -> str:
+        """Exécute une commande IA sous garde-fou d'unicité et cooldown par utilisateur."""
+        rejection = self._acquire_ai_slot(chat_id)
+        if rejection is not None:
+            return rejection
+        try:
+            return action()
+        finally:
+            self._release_ai_slot(chat_id)
 
     def _get_catalog_entry_safe(self, symbol: str) -> CatalogEntry | None:
         if self._catalog_store is None:
@@ -692,6 +874,25 @@ class TelegramCommandHandler:
             return None
         return entry
 
+    def _prepare_profile_context(
+        self, chat_id: str
+    ) -> tuple[PortfolioProfile | None, PreparedUpdateContext] | None:
+        """Précharge les préférences et identifie le profil pour l'accusé immédiat."""
+        try:
+            config, version_token = self._store.load_preferences()
+        except Exception:
+            return None
+        profile = next(
+            (item for item in config.profiles if item.telegram_chat_id == chat_id),
+            None,
+        )
+        context = PreparedUpdateContext(
+            config=config,
+            version_token=version_token,
+            catalog_entries={},
+        )
+        return profile, context
+
     def prepare_update(
         self, update: dict[str, Any]
     ) -> tuple[str | None, PreparedUpdateContext | None]:
@@ -707,24 +908,27 @@ class TelegramCommandHandler:
         if command == "suggest":
             if args or self._suggester is None:
                 return None, None
-            try:
-                config, version_token = self._store.load_preferences()
-            except Exception:
+            prepared = self._prepare_profile_context(chat_id)
+            if prepared is None:
                 return None, None
-            profile = next(
-                (item for item in config.profiles if item.telegram_chat_id == chat_id),
-                None,
-            )
-            context = PreparedUpdateContext(
-                config=config,
-                version_token=version_token,
-                catalog_entries={},
-            )
-            if profile is None:
+            profile, context = prepared
+            if profile is None or self._check_ai_rate_limit(chat_id) is not None:
                 return None, context
             return "⏳ Recherche de 3 idées de diversification en cours...", context
 
-        if command not in {"eval", "seval"} or len(args) > 1:
+        if command == "advise":
+            is_valid_args, _ = _parse_advise_budget(args)
+            if not is_valid_args or self._advisor is None:
+                return None, None
+            prepared = self._prepare_profile_context(chat_id)
+            if prepared is None:
+                return None, None
+            profile, context = prepared
+            if profile is None or self._check_ai_rate_limit(chat_id) is not None:
+                return None, context
+            return "⏳ Analyse globale du portefeuille et préparation des conseils en cours...", context
+
+        if command != "eval" or len(args) > 1:
             return None, None
         if self._market_data is None or self._evaluator is None:
             return None, None
@@ -761,7 +965,7 @@ class TelegramCommandHandler:
 
         catalog_entries: dict[str, CatalogEntry | None] = {}
         # Pour eval avec catalogue, aucun accusé si tous les symboles ciblés sont déjà précalculés.
-        if command == "eval" and self._catalog_store is not None:
+        if self._catalog_store is not None:
             has_cache_miss = False
             for symbol in target_symbols:
                 entry = self._get_catalog_entry_safe(symbol)
@@ -781,6 +985,8 @@ class TelegramCommandHandler:
             version_token=version_token,
             catalog_entries=catalog_entries,
         )
+        if self._check_ai_rate_limit(chat_id) is not None:
+            return None, context
         if explicit_symbol is not None:
             return f"⏳ Évaluation en cours pour {explicit_symbol}...", context
         count = len(target_symbols)
@@ -788,7 +994,7 @@ class TelegramCommandHandler:
         return f"⏳ Évaluation en cours ({label})...", context
 
     def get_ack_message(self, update: dict[str, Any]) -> str | None:
-        """Retourne un accusé de réception immédiat pour les commandes longues (eval/seval/suggest), ou None."""
+        """Retourne un accusé de réception immédiat pour les commandes longues (eval/suggest/advise), ou None."""
         ack_message, _ = self.prepare_update(update)
         return ack_message
 
@@ -865,10 +1071,16 @@ class TelegramCommandHandler:
                     prepared_context.catalog_entries if prepared_context is not None else None
                 ),
             )
-        if command == "seval":
-            return self._handle_direct_eval(profile, args, command_name="seval")
         if command == "suggest":
             return self._handle_suggest(
+                profile,
+                args,
+                preloaded_catalog_entries=(
+                    prepared_context.catalog_entries if prepared_context is not None else None
+                ),
+            )
+        if command == "advise":
+            return self._handle_advise(
                 profile,
                 args,
                 preloaded_catalog_entries=(
@@ -887,8 +1099,8 @@ class TelegramCommandHandler:
                 "• watch <SYMBOL> — Ajouter une action à la watchlist (ex. watch NVDA)",
                 "• remove <SYMBOL> — Retirer une action de la watchlist (ex. remove NVDA)",
                 "• eval [SYMBOL] — Évaluer le portefeuille ou une action précise (ex. eval NVDA)",
-                "• seval [SYMBOL] — Évaluation directe en temps réel avec contexte profil (temporaire)",
                 "• suggest — Proposer 3 nouvelles actions pour diversifier le portefeuille",
+                "• advise [MONTANT] — Analyser le portefeuille et proposer des actions d'amélioration (ex. advise 2000)",
                 "• help — Afficher cette aide",
             ]
         )
@@ -896,21 +1108,15 @@ class TelegramCommandHandler:
     def _handle_display(self, profile: PortfolioProfile) -> str:
         return format_portfolio_snapshot(profile)
 
-    def _handle_suggest(
+    def _build_portfolio_advice_context(
         self,
         profile: PortfolioProfile,
-        args: list[str],
         *,
         preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
-    ) -> str:
-        if args:
-            return "Syntaxe attendue : suggest"
-        if self._suggester is None:
-            return (
-                "Suggestions indisponibles : fournisseur Gemini non configuré "
-                "(vérifiez GEMINI_API_KEY)."
-            )
-
+        include_analysis: bool = False,
+        command_label: str,
+    ) -> tuple[list[SuggestPositionContext], list[SuggestPositionContext], dict[str, StockData]]:
+        """Construit les contextes anonymisés (détenu et watchlist) sans données absolues."""
         held_positions = [
             pos for pos in profile.snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON
         ]
@@ -919,17 +1125,14 @@ class TelegramCommandHandler:
         ]
 
         catalog_entries: dict[str, CatalogEntry | None] = {}
+        cached_stocks: dict[str, StockData] = {}
         for pos in profile.snapshot.positions:
             symbol = pos.symbol.strip().upper()
             if preloaded_catalog_entries is not None and symbol in preloaded_catalog_entries:
-                catalog_entries[symbol] = preloaded_catalog_entries[symbol]
+                entry = preloaded_catalog_entries[symbol]
             else:
-                catalog_entries[symbol] = self._get_catalog_entry_safe(symbol)
-
-        cached_stocks: dict[str, StockData] = {}
-        for pos in held_positions:
-            symbol = pos.symbol.strip().upper()
-            entry = catalog_entries.get(symbol)
+                entry = self._get_catalog_entry_safe(symbol)
+            catalog_entries[symbol] = entry
             if entry is not None:
                 cached_stocks[symbol] = entry.stock
 
@@ -958,9 +1161,10 @@ class TelegramCommandHandler:
                 try:
                     valuation = valuate_portfolio(held_profile, valuation_provider)
                 except Exception as exc:
-                    # Dégradation gracieuse : l'absence de cours ne doit pas bloquer suggest.
+                    # Dégradation gracieuse : l'absence de cours ne doit pas bloquer la commande.
                     logger.warning(
-                        "Valorisation impossible pour suggest (%s), dégradation vers weight_pct=None : %s",
+                        "Valorisation impossible pour %s (%s), dégradation vers weight_pct=None : %s",
+                        command_label,
                         profile.id,
                         exc,
                     )
@@ -984,6 +1188,12 @@ class TelegramCommandHandler:
                 country=stock.country if stock is not None else None,
                 currency=stock.currency if stock is not None else None,
                 score=entry.evaluation.score if entry is not None else None,
+                verdict=(
+                    entry.evaluation.verdict if (include_analysis and entry is not None) else None
+                ),
+                summary=(
+                    entry.evaluation.summary if (include_analysis and entry is not None) else None
+                ),
             )
 
         held_contexts = [
@@ -993,27 +1203,202 @@ class TelegramCommandHandler:
         watchlist_contexts = [
             _build_context(pos, weight_pct=None) for pos in watchlist_positions
         ]
+        return held_contexts, watchlist_contexts, cached_stocks
 
-        try:
-            suggestions = self._suggester.suggest_diversification(
-                held_positions=held_contexts,
-                watchlist_positions=watchlist_contexts,
-                strategy=profile.strategy,
-                max_position_pct=profile.max_position_pct,
+    def _resolve_advice_prices(
+        self,
+        advice: PortfolioAdvice,
+        cached_stocks: Mapping[str, StockData],
+        *,
+        target_currency: str = "EUR",
+    ) -> dict[str, float]:
+        """Résout de façon best-effort les cours actuels convertis dans la devise du budget."""
+        if advice.budget_amount is None:
+            return {}
+
+        normalized_target = target_currency.strip().upper() or "EUR"
+        prices_by_symbol: dict[str, float] = {}
+        fx_cache: dict[tuple[str, str], float] = {}
+        failed_fx_pairs: set[tuple[str, str]] = set()
+
+        for item in advice.recommendations:
+            if item.action not in ADVISE_BUY_ACTIONS or item.allocation_pct is None:
+                continue
+            symbol = item.symbol
+            stock = cached_stocks.get(symbol)
+            if stock is None:
+                entry = self._get_catalog_entry_safe(symbol)
+                if entry is not None:
+                    stock = entry.stock
+            if stock is None and self._market_data is not None:
+                try:
+                    stock = self._market_data.get(symbol)
+                except (MarketDataError, StockNotFoundError) as exc:
+                    logger.debug(
+                        "Cours indisponible pour estimation advise (%s) : %s",
+                        symbol,
+                        exc,
+                    )
+                    stock = None
+                except Exception as exc:
+                    logger.warning(
+                        "Erreur inattendue lors de la récupération du cours advise (%s) : %s",
+                        symbol,
+                        exc,
+                    )
+                    stock = None
+            if (
+                stock is None
+                or stock.price is None
+                or not math.isfinite(stock.price)
+                or stock.price <= 0
+            ):
+                continue
+
+            effective_price, src_currency = _normalize_price_and_currency(
+                stock.price,
+                stock.currency,
             )
-        except Exception as exc:
-            logger.warning("Échec des suggestions de diversification : %s", exc)
-            if is_gemini_auth_error(exc):
-                return (
-                    "Suggestions indisponibles : clé API Gemini invalide ou non autorisée "
-                    "(vérifiez GEMINI_API_KEY)."
-                )
+            if src_currency is not None and src_currency != normalized_target:
+                if self._market_data is None:
+                    continue
+                pair = (src_currency, normalized_target)
+                if pair in failed_fx_pairs:
+                    continue
+                try:
+                    fx_rate = _resolve_fx_rate(
+                        src_currency,
+                        normalized_target,
+                        provider=self._market_data,
+                        force_refresh=False,
+                        normalized_fx_rates={},
+                        fx_cache=fx_cache,
+                    )
+                except PortfolioMathError as exc:
+                    failed_fx_pairs.add(pair)
+                    logger.debug(
+                        "Taux FX indisponible pour estimation advise (%s -> %s) : %s",
+                        src_currency,
+                        normalized_target,
+                        exc,
+                    )
+                    continue
+                effective_price *= fx_rate
+
+            if math.isfinite(effective_price) and effective_price > 0:
+                prices_by_symbol[symbol] = effective_price
+        return prices_by_symbol
+
+    def _handle_suggest(
+        self,
+        profile: PortfolioProfile,
+        args: list[str],
+        *,
+        preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
+    ) -> str:
+        if args:
+            return "Syntaxe attendue : suggest"
+        if self._suggester is None:
             return (
-                "❌ Impossible de générer des suggestions pour le moment "
-                f"({format_safe_symbol_error(exc)})."
+                "Suggestions indisponibles : fournisseur Gemini non configuré "
+                "(vérifiez GEMINI_API_KEY)."
             )
 
-        return format_diversification_suggestions(profile, suggestions)
+        suggester = self._suggester
+        rate_key = profile.telegram_chat_id or profile.id
+
+        def _execute() -> str:
+            held_contexts, watchlist_contexts, _ = self._build_portfolio_advice_context(
+                profile,
+                preloaded_catalog_entries=preloaded_catalog_entries,
+                include_analysis=False,
+                command_label="suggest",
+            )
+
+            try:
+                suggestions = suggester.suggest_diversification(
+                    held_positions=held_contexts,
+                    watchlist_positions=watchlist_contexts,
+                    strategy=profile.strategy,
+                    max_position_pct=profile.max_position_pct,
+                )
+            except Exception as exc:
+                logger.warning("Échec des suggestions de diversification : %s", exc)
+                if is_gemini_auth_error(exc):
+                    return (
+                        "Suggestions indisponibles : clé API Gemini invalide ou non autorisée "
+                        "(vérifiez GEMINI_API_KEY)."
+                    )
+                return (
+                    "❌ Impossible de générer des suggestions pour le moment "
+                    f"({format_safe_symbol_error(exc)})."
+                )
+
+            return format_diversification_suggestions(profile, suggestions)
+
+        return self._run_with_ai_rate_limit(rate_key, _execute)
+
+    def _handle_advise(
+        self,
+        profile: PortfolioProfile,
+        args: list[str],
+        *,
+        preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
+    ) -> str:
+        """Exécute la commande advise [MONTANT] et formate le conseil global."""
+        is_valid_args, budget_amount = _parse_advise_budget(args)
+        if not is_valid_args:
+            return "Syntaxe attendue : advise [MONTANT]"
+        if self._advisor is None:
+            return (
+                "Conseils indisponibles : fournisseur Gemini non configuré "
+                "(vérifiez GEMINI_API_KEY)."
+            )
+
+        advisor = self._advisor
+        rate_key = profile.telegram_chat_id or profile.id
+
+        def _execute() -> str:
+            held_contexts, watchlist_contexts, cached_stocks = self._build_portfolio_advice_context(
+                profile,
+                preloaded_catalog_entries=preloaded_catalog_entries,
+                include_analysis=True,
+                command_label="advise",
+            )
+
+            try:
+                advice = advisor.advise_portfolio(
+                    held_positions=held_contexts,
+                    watchlist_positions=watchlist_contexts,
+                    strategy=profile.strategy,
+                    max_position_pct=profile.max_position_pct,
+                    budget_amount=budget_amount,
+                )
+            except Exception as exc:
+                logger.warning("Échec du conseil global de portefeuille : %s", exc)
+                if is_gemini_auth_error(exc):
+                    return (
+                        "Conseils indisponibles : clé API Gemini invalide ou non autorisée "
+                        "(vérifiez GEMINI_API_KEY)."
+                    )
+                return (
+                    "❌ Impossible de générer des conseils pour le moment "
+                    f"({format_safe_symbol_error(exc)})."
+                )
+
+            budget_currency = _resolve_budget_currency(profile)
+            prices_by_symbol = self._resolve_advice_prices(
+                advice,
+                cached_stocks,
+                target_currency=budget_currency,
+            )
+            return format_portfolio_advice(
+                profile,
+                advice,
+                prices_by_symbol=prices_by_symbol,
+            )
+
+        return self._run_with_ai_rate_limit(rate_key, _execute)
 
     def _handle_eval(
         self,
@@ -1023,7 +1408,7 @@ class TelegramCommandHandler:
         preloaded_catalog_entries: Mapping[str, CatalogEntry | None] | None = None,
     ) -> str:
         if self._catalog_store is None:
-            return self._handle_direct_eval(profile, args, command_name="eval")
+            return self._handle_direct_eval(profile, args)
         return self._handle_catalog_eval(
             profile,
             args,
@@ -1069,147 +1454,155 @@ class TelegramCommandHandler:
                     "(vérifiez GEMINI_API_KEY)."
                 )
 
-        cached_stocks: dict[str, StockData] = {}
-        errors: list[tuple[str, str]] = []
-        failed_symbols: set[str] = set()
-        position_exceptions: list[Exception] = []
+        catalog_store = self._catalog_store
 
-        # Pré-résout les cours des positions du profil afin qu'un titre en échec
-        # n'empêche pas la valorisation et l'évaluation des autres positions.
-        for symbol in collect_profile_symbols(profile):
-            entry = (
-                catalog_entries[symbol]
-                if symbol in catalog_entries
-                else self._get_catalog_entry_safe(symbol)
-            )
-            try:
-                if entry is not None:
-                    stock = entry.stock
-                else:
-                    if self._market_data is None:
-                        raise MarketDataError(
-                            f"Données marché indisponibles pour {symbol} "
-                            "(fournisseur non configuré)."
-                        )
-                    stock = self._market_data.get(symbol)
-                _validate_stock_price(symbol, stock)
-            except Exception as exc:
-                logger.warning("Données marché indisponibles pour %s : %s", symbol, exc)
-                failed_symbols.add(symbol)
-                position_exceptions.append(exc)
-                errors.append((symbol, format_safe_symbol_error(exc)))
-                continue
-            cached_stocks[symbol] = stock
+        def _execute() -> str:
+            cached_stocks: dict[str, StockData] = {}
+            errors: list[tuple[str, str]] = []
+            failed_symbols: set[str] = set()
+            position_exceptions: list[Exception] = []
 
-        valid_positions = [
-            position
-            for position in profile.snapshot.positions
-            if position.symbol.strip().upper() in cached_stocks
-        ]
-
-        valuation_provider = _CatalogBackedMarketDataProvider(
-            cached_stocks,
-            catalog_store=self._catalog_store,
-            fallback=self._market_data,
-            clock=self._clock,
-            catalog_max_age=self._catalog_max_age,
-        )
-
-        try:
-            if profile.snapshot.positions and not valid_positions:
-                if len(position_exceptions) == 1 and isinstance(
-                    position_exceptions[0], (PortfolioMathError, MarketDataError)
-                ):
-                    raise position_exceptions[0]
-                raise PortfolioMathError("Aucun titre du profil n'a pu être valorisé.")
-
-            valuation_profile = (
-                profile
-                if len(valid_positions) == len(profile.snapshot.positions)
-                else profile.model_copy(
-                    update={
-                        "snapshot": profile.snapshot.model_copy(
-                            update={"positions": valid_positions}
-                        )
-                    }
+            # Pré-résout les cours des positions du profil afin qu'un titre en échec
+            # n'empêche pas la valorisation et l'évaluation des autres positions.
+            for symbol in collect_profile_symbols(profile):
+                entry = (
+                    catalog_entries[symbol]
+                    if symbol in catalog_entries
+                    else self._get_catalog_entry_safe(symbol)
                 )
+                try:
+                    if entry is not None:
+                        stock = entry.stock
+                    else:
+                        if self._market_data is None:
+                            raise MarketDataError(
+                                f"Données marché indisponibles pour {symbol} "
+                                "(fournisseur non configuré)."
+                            )
+                        stock = self._market_data.get(symbol)
+                    _validate_stock_price(symbol, stock)
+                except Exception as exc:
+                    logger.warning("Données marché indisponibles pour %s : %s", symbol, exc)
+                    failed_symbols.add(symbol)
+                    position_exceptions.append(exc)
+                    errors.append((symbol, format_safe_symbol_error(exc)))
+                    continue
+                cached_stocks[symbol] = stock
+
+            valid_positions = [
+                position
+                for position in profile.snapshot.positions
+                if position.symbol.strip().upper() in cached_stocks
+            ]
+
+            valuation_provider = _CatalogBackedMarketDataProvider(
+                cached_stocks,
+                catalog_store=catalog_store,
+                fallback=self._market_data,
+                clock=self._clock,
+                catalog_max_age=self._catalog_max_age,
             )
-            valuation = valuate_portfolio(valuation_profile, valuation_provider)
-        except (PortfolioMathError, MarketDataError) as exc:
-            logger.warning("Échec de valorisation du portefeuille %s : %s", profile.id, exc)
-            return _format_valuation_error(profile, exc)
-        except Exception as exc:
-            logger.error(
-                "Erreur inattendue lors de la valorisation du portefeuille %s : %s",
-                profile.id,
-                exc,
-            )
-            return "Impossible de valoriser le portefeuille pour le moment. Réessayez plus tard."
 
-        evaluations: list[StockEvaluation] = []
-        fatal_error: str | None = None
-
-        for symbol in target_symbols:
-            if symbol in failed_symbols:
-                continue
-
-            entry = catalog_entries.get(symbol)
-            if entry is not None:
-                evaluations.append(entry.evaluation)
-                continue
-
-            assert self._market_data is not None
-            assert self._evaluator is not None
             try:
-                cached_stock = cached_stocks.get(symbol)
-                if cached_stock is None:
-                    cached_stock = self._market_data.get(symbol)
-                    _validate_stock_price(symbol, cached_stock)
-                    cached_stocks[symbol] = cached_stock
-                # Évaluation intrinsèque (sans portfolio_context) pour mutualiser l'entrée dans le catalogue.
-                evaluation = self._evaluator.evaluate(cached_stock)
-            except Exception as exc:
-                logger.warning("Échec de l'évaluation pour %s : %s", symbol, exc)
-                if is_gemini_auth_error(exc):
-                    fatal_error = (
-                        "Évaluation interrompue : clé API Gemini invalide ou non autorisée "
-                        "(vérifie GEMINI_API_KEY)."
+                if profile.snapshot.positions and not valid_positions:
+                    if len(position_exceptions) == 1 and isinstance(
+                        position_exceptions[0], (PortfolioMathError, MarketDataError)
+                    ):
+                        raise position_exceptions[0]
+                    raise PortfolioMathError("Aucun titre du profil n'a pu être valorisé.")
+
+                valuation_profile = (
+                    profile
+                    if len(valid_positions) == len(profile.snapshot.positions)
+                    else profile.model_copy(
+                        update={
+                            "snapshot": profile.snapshot.model_copy(
+                                update={"positions": valid_positions}
+                            )
+                        }
                     )
-                    break
-                errors.append((symbol, format_safe_symbol_error(exc)))
-                continue
-
-            new_entry = CatalogEntry(
-                symbol=symbol,
-                stock=cached_stock,
-                evaluation=evaluation,
-                updated_at=self._clock(),
-            )
-            try:
-                self._catalog_store.save_entry(new_entry)
+                )
+                valuation = valuate_portfolio(valuation_profile, valuation_provider)
+            except (PortfolioMathError, MarketDataError) as exc:
+                logger.warning("Échec de valorisation du portefeuille %s : %s", profile.id, exc)
+                return _format_valuation_error(profile, exc)
             except Exception as exc:
-                logger.warning("Impossible d'enregistrer %s dans le catalogue : %s", symbol, exc)
+                logger.error(
+                    "Erreur inattendue lors de la valorisation du portefeuille %s : %s",
+                    profile.id,
+                    exc,
+                )
+                return "Impossible de valoriser le portefeuille pour le moment. Réessayez plus tard."
 
-            evaluations.append(evaluation)
+            evaluations: list[StockEvaluation] = []
+            fatal_error: str | None = None
 
-        return format_portfolio_report(
-            profile,
-            valuation,
-            evaluations,
-            errors=errors,
-            fatal_error=fatal_error,
-            detailed=explicit_symbol is not None,
-        )
+            for symbol in target_symbols:
+                if symbol in failed_symbols:
+                    continue
+
+                entry = catalog_entries.get(symbol)
+                if entry is not None:
+                    evaluations.append(entry.evaluation)
+                    continue
+
+                assert self._market_data is not None
+                assert self._evaluator is not None
+                try:
+                    cached_stock = cached_stocks.get(symbol)
+                    if cached_stock is None:
+                        cached_stock = self._market_data.get(symbol)
+                        _validate_stock_price(symbol, cached_stock)
+                        cached_stocks[symbol] = cached_stock
+                    # Évaluation intrinsèque (sans portfolio_context) pour mutualiser l'entrée dans le catalogue.
+                    evaluation = self._evaluator.evaluate(cached_stock)
+                except Exception as exc:
+                    logger.warning("Échec de l'évaluation pour %s : %s", symbol, exc)
+                    if is_gemini_auth_error(exc):
+                        fatal_error = (
+                            "Évaluation interrompue : clé API Gemini invalide ou non autorisée "
+                            "(vérifie GEMINI_API_KEY)."
+                        )
+                        break
+                    errors.append((symbol, format_safe_symbol_error(exc)))
+                    continue
+
+                new_entry = CatalogEntry(
+                    symbol=symbol,
+                    stock=cached_stock,
+                    evaluation=evaluation,
+                    updated_at=self._clock(),
+                )
+                try:
+                    catalog_store.save_entry(new_entry)
+                except Exception as exc:
+                    logger.warning(
+                        "Impossible d'enregistrer %s dans le catalogue : %s", symbol, exc
+                    )
+
+                evaluations.append(evaluation)
+
+            return format_portfolio_report(
+                profile,
+                valuation,
+                evaluations,
+                errors=errors,
+                fatal_error=fatal_error,
+                detailed=explicit_symbol is not None,
+            )
+
+        if has_cache_miss:
+            rate_key = profile.telegram_chat_id or profile.id
+            return self._run_with_ai_rate_limit(rate_key, _execute)
+        return _execute()
 
     def _handle_direct_eval(
         self,
         profile: PortfolioProfile,
         args: list[str],
-        *,
-        command_name: str = "eval",
     ) -> str:
         if len(args) > 1:
-            return f"Syntaxe attendue : {command_name} [SYMBOL] (ex. {command_name} ou {command_name} NVDA)"
+            return "Syntaxe attendue : eval [SYMBOL] (ex. eval ou eval NVDA)"
 
         explicit_symbol: str | None = None
         if len(args) == 1:
@@ -1230,74 +1623,127 @@ class TelegramCommandHandler:
         if not target_symbols:
             return "Aucun symbole à évaluer : ajoutez des positions à votre profil."
 
-        try:
-            valuation = valuate_portfolio(profile, self._market_data)
-        except (PortfolioMathError, MarketDataError) as exc:
-            logger.warning("Échec de valorisation du portefeuille %s : %s", profile.id, exc)
-            return _format_valuation_error(profile, exc)
-        except Exception as exc:
-            logger.error(
-                "Erreur inattendue lors de la valorisation du portefeuille %s : %s",
-                profile.id,
-                exc,
-            )
-            return "Impossible de valoriser le portefeuille pour le moment. Réessayez plus tard."
+        market_data = self._market_data
+        evaluator = self._evaluator
+        rate_key = profile.telegram_chat_id or profile.id
 
-        evaluations: list[StockEvaluation] = []
-        errors: list[tuple[str, str]] = []
-        fatal_error: str | None = None
-
-        for symbol in target_symbols:
+        def _execute() -> str:
             try:
-                stock = self._market_data.get(symbol)
-                context = build_portfolio_context(profile, valuation, symbol)
-                evaluation = evaluate_stock_with_context(self._evaluator, stock, context)
+                valuation = valuate_portfolio(profile, market_data)
+            except (PortfolioMathError, MarketDataError) as exc:
+                logger.warning("Échec de valorisation du portefeuille %s : %s", profile.id, exc)
+                return _format_valuation_error(profile, exc)
             except Exception as exc:
-                logger.warning("Échec de l'évaluation pour %s : %s", symbol, exc)
-                if is_gemini_auth_error(exc):
-                    # Interrompt immédiatement pour éviter N appels inutiles avec une clé API invalide.
-                    fatal_error = (
-                        "Évaluation interrompue : clé API Gemini invalide ou non autorisée "
-                        "(vérifie GEMINI_API_KEY)."
-                    )
-                    break
-                errors.append((symbol, format_safe_symbol_error(exc)))
-            else:
-                evaluations.append(evaluation)
+                logger.error(
+                    "Erreur inattendue lors de la valorisation du portefeuille %s : %s",
+                    profile.id,
+                    exc,
+                )
+                return "Impossible de valoriser le portefeuille pour le moment. Réessayez plus tard."
 
-        return format_portfolio_report(
-            profile,
-            valuation,
-            evaluations,
-            errors=errors,
-            fatal_error=fatal_error,
-            detailed=explicit_symbol is not None,
-        )
+            evaluations: list[StockEvaluation] = []
+            errors: list[tuple[str, str]] = []
+            fatal_error: str | None = None
 
-    def _save_positions(
+            for symbol in target_symbols:
+                try:
+                    stock = market_data.get(symbol)
+                    context = build_portfolio_context(profile, valuation, symbol)
+                    evaluation = evaluate_stock_with_context(evaluator, stock, context)
+                except Exception as exc:
+                    logger.warning("Échec de l'évaluation pour %s : %s", symbol, exc)
+                    if is_gemini_auth_error(exc):
+                        # Interrompt immédiatement pour éviter N appels inutiles avec une clé API invalide.
+                        fatal_error = (
+                            "Évaluation interrompue : clé API Gemini invalide ou non autorisée "
+                            "(vérifie GEMINI_API_KEY)."
+                        )
+                        break
+                    errors.append((symbol, format_safe_symbol_error(exc)))
+                else:
+                    evaluations.append(evaluation)
+
+            return format_portfolio_report(
+                profile,
+                valuation,
+                evaluations,
+                errors=errors,
+                fatal_error=fatal_error,
+                detailed=explicit_symbol is not None,
+            )
+
+        return self._run_with_ai_rate_limit(rate_key, _execute)
+
+    def _mutate_profile_positions(
         self,
         config: PreferencesConfig,
         profile: PortfolioProfile,
         version_token: str | int | None,
-        new_positions: list[PortfolioPosition],
+        mutate: Callable[[PortfolioProfile], tuple[list[PortfolioPosition] | None, str]],
         *,
         action_label: str,
         error_message: str,
-    ) -> str | None:
-        """Persiste la liste de positions mise à jour avec horodatage et version_token."""
-        updated_snapshot = PortfolioSnapshot(
-            updated_at=self._clock(),
-            positions=new_positions,
-            cash=profile.snapshot.cash,
-        )
-        updated_profile = profile.model_copy(update={"snapshot": updated_snapshot})
-        updated_config = _replace_profile(config, updated_profile)
-        try:
-            self._store.save_preferences(updated_config, version_token=version_token)
-        except Exception as exc:
-            logger.error("Erreur lors de la sauvegarde après %s : %s", action_label, exc)
-            return error_message
-        return None
+    ) -> str:
+        """Applique une mutation métier sur les positions avec retry sur conflit optimiste GCS."""
+        chat_id = profile.telegram_chat_id
+        current_config = config
+        current_profile: PortfolioProfile | None = profile
+        current_token = version_token
+
+        for attempt in range(self._max_save_retries + 1):
+            if current_profile is None:
+                return "Accès non autorisé."
+
+            new_positions, response_message = mutate(current_profile)
+            if new_positions is None:
+                return response_message
+
+            updated_snapshot = PortfolioSnapshot(
+                updated_at=self._clock(),
+                positions=new_positions,
+                cash=current_profile.snapshot.cash,
+            )
+            updated_profile = current_profile.model_copy(update={"snapshot": updated_snapshot})
+            updated_config = _replace_profile(current_config, updated_profile)
+            try:
+                self._store.save_preferences(updated_config, version_token=current_token)
+            except GcsPreconditionError as exc:
+                if attempt >= self._max_save_retries:
+                    logger.error(
+                        "Conflit de version GCS persistant après %s (%d tentative(s) épuisée(s)) : %s",
+                        action_label,
+                        self._max_save_retries + 1,
+                        exc,
+                    )
+                    return error_message
+                logger.warning(
+                    "Conflit de version GCS après %s (tentative %d/%d), rechargement : %s",
+                    action_label,
+                    attempt + 1,
+                    self._max_save_retries + 1,
+                    exc,
+                )
+                try:
+                    current_config, current_token = self._store.load_preferences()
+                except Exception as load_exc:
+                    logger.error(
+                        "Erreur lors du rechargement des préférences après conflit %s : %s",
+                        action_label,
+                        load_exc,
+                    )
+                    return error_message
+                current_profile = next(
+                    (item for item in current_config.profiles if item.telegram_chat_id == chat_id),
+                    None,
+                )
+                continue
+            except Exception as exc:
+                logger.error("Erreur lors de la sauvegarde après %s : %s", action_label, exc)
+                return error_message
+
+            return response_message
+
+        return error_message
 
     def _handle_buy(
         self,
@@ -1317,40 +1763,42 @@ class TelegramCommandHandler:
         if quantity is None:
             return "Quantité invalide : indiquez un nombre fini strictement positif (ex. buy NVDA 1.5)."
 
-        new_positions: list[PortfolioPosition] = []
-        updated_existing = False
-        new_total = quantity
-        for position in profile.snapshot.positions:
-            if position.symbol == symbol:
-                new_total = position.shares + quantity
-                new_positions.append(
-                    PortfolioPosition(
-                        symbol=position.symbol,
-                        shares=new_total,
-                        avg_cost=position.avg_cost,
+        def _apply_buy(
+            current_profile: PortfolioProfile,
+        ) -> tuple[list[PortfolioPosition] | None, str]:
+            new_positions: list[PortfolioPosition] = []
+            updated_existing = False
+            new_total = quantity
+            for position in current_profile.snapshot.positions:
+                if position.symbol == symbol:
+                    new_total = position.shares + quantity
+                    new_positions.append(
+                        PortfolioPosition(
+                            symbol=position.symbol,
+                            shares=new_total,
+                            avg_cost=position.avg_cost,
+                        )
                     )
-                )
-                updated_existing = True
-            else:
-                new_positions.append(position)
+                    updated_existing = True
+                else:
+                    new_positions.append(position)
 
-        if not updated_existing:
-            new_positions.append(PortfolioPosition(symbol=symbol, shares=quantity))
+            if not updated_existing:
+                new_positions.append(PortfolioPosition(symbol=symbol, shares=quantity))
 
-        save_error = self._save_positions(
+            return (
+                new_positions,
+                f"✅ Achat enregistré : +{_format_quantity(quantity)} {symbol} "
+                f"(nouveau total : {_format_quantity(new_total)} actions)",
+            )
+
+        return self._mutate_profile_positions(
             config,
             profile,
             version_token,
-            new_positions,
+            _apply_buy,
             action_label="buy",
             error_message="Impossible d'enregistrer l'achat pour le moment. Réessayez.",
-        )
-        if save_error is not None:
-            return save_error
-
-        return (
-            f"✅ Achat enregistré : +{_format_quantity(quantity)} {symbol} "
-            f"(nouveau total : {_format_quantity(new_total)} actions)"
         )
 
     def _handle_sell(
@@ -1371,70 +1819,79 @@ class TelegramCommandHandler:
         if quantity is None:
             return "Quantité invalide : indiquez un nombre fini strictement positif (ex. sell NVDA 1.5)."
 
-        existing = next(
-            (position for position in profile.snapshot.positions if position.symbol == symbol),
-            None,
-        )
-        if existing is None:
-            return f"Impossible de vendre {symbol} : position absente du portefeuille."
-
-        if existing.shares < ZERO_SHARES_EPSILON:
-            return (
-                f"Impossible de vendre {symbol} : aucune action détenue (en watchlist). "
-                f"Utilisez remove {symbol} pour le retirer."
+        def _apply_sell(
+            current_profile: PortfolioProfile,
+        ) -> tuple[list[PortfolioPosition] | None, str]:
+            existing = next(
+                (
+                    position
+                    for position in current_profile.snapshot.positions
+                    if position.symbol == symbol
+                ),
+                None,
             )
+            if existing is None:
+                return None, f"Impossible de vendre {symbol} : position absente du portefeuille."
 
-        if quantity > existing.shares:
-            return (
-                f"Quantité insuffisante pour {symbol} : vous détenez "
-                f"{_format_quantity(existing.shares)} actions."
-            )
+            if existing.shares < ZERO_SHARES_EPSILON:
+                return (
+                    None,
+                    f"Impossible de vendre {symbol} : aucune action détenue (en watchlist). "
+                    f"Utilisez remove {symbol} pour le retirer.",
+                )
 
-        remaining = existing.shares - quantity
-        sold_out = remaining < ZERO_SHARES_EPSILON
-        new_positions: list[PortfolioPosition] = []
-        for position in profile.snapshot.positions:
-            if position.symbol == symbol:
-                if not sold_out:
-                    new_positions.append(
-                        PortfolioPosition(
-                            symbol=position.symbol,
-                            shares=remaining,
-                            avg_cost=position.avg_cost,
+            if quantity > existing.shares:
+                return (
+                    None,
+                    f"Quantité insuffisante pour {symbol} : vous détenez "
+                    f"{_format_quantity(existing.shares)} actions.",
+                )
+
+            remaining = existing.shares - quantity
+            sold_out = remaining < ZERO_SHARES_EPSILON
+            new_positions: list[PortfolioPosition] = []
+            for position in current_profile.snapshot.positions:
+                if position.symbol == symbol:
+                    if not sold_out:
+                        new_positions.append(
+                            PortfolioPosition(
+                                symbol=position.symbol,
+                                shares=remaining,
+                                avg_cost=position.avg_cost,
+                            )
                         )
-                    )
+                    else:
+                        # Conserve le titre en watchlist après vente totale en réinitialisant le PRU.
+                        new_positions.append(
+                            PortfolioPosition(
+                                symbol=position.symbol,
+                                shares=0.0,
+                                avg_cost=None,
+                            )
+                        )
                 else:
-                    # Conserve le titre en watchlist après vente totale en réinitialisant le PRU.
-                    new_positions.append(
-                        PortfolioPosition(
-                            symbol=position.symbol,
-                            shares=0.0,
-                            avg_cost=None,
-                        )
-                    )
-            else:
-                new_positions.append(position)
+                    new_positions.append(position)
 
-        save_error = self._save_positions(
+            if sold_out:
+                return (
+                    new_positions,
+                    f"✅ Vente enregistrée : -{_format_quantity(quantity)} {symbol} "
+                    f"(position soldée, conservée en watchlist — remove {symbol} pour la retirer).",
+                )
+
+            return (
+                new_positions,
+                f"✅ Vente enregistrée : -{_format_quantity(quantity)} {symbol} "
+                f"(restant : {_format_quantity(remaining)} actions)",
+            )
+
+        return self._mutate_profile_positions(
             config,
             profile,
             version_token,
-            new_positions,
+            _apply_sell,
             action_label="sell",
             error_message="Impossible d'enregistrer la vente pour le moment. Réessayez.",
-        )
-        if save_error is not None:
-            return save_error
-
-        if sold_out:
-            return (
-                f"✅ Vente enregistrée : -{_format_quantity(quantity)} {symbol} "
-                f"(position soldée, conservée en watchlist — remove {symbol} pour la retirer)."
-            )
-
-        return (
-            f"✅ Vente enregistrée : -{_format_quantity(quantity)} {symbol} "
-            f"(restant : {_format_quantity(remaining)} actions)"
         )
 
     def _handle_watch(
@@ -1451,34 +1908,40 @@ class TelegramCommandHandler:
         if symbol is None:
             return INVALID_SYMBOL_MESSAGE
 
-        existing = next(
-            (position for position in profile.snapshot.positions if position.symbol == symbol),
-            None,
-        )
-        if existing is not None:
-            if existing.shares < ZERO_SHARES_EPSILON:
-                return f"ℹ️ {symbol} est déjà dans votre watchlist."
-            return (
-                f"ℹ️ {symbol} est déjà en portefeuille ({_format_quantity(existing.shares)} actions) "
-                "et suivi automatiquement."
+        def _apply_watch(
+            current_profile: PortfolioProfile,
+        ) -> tuple[list[PortfolioPosition] | None, str]:
+            existing = next(
+                (
+                    position
+                    for position in current_profile.snapshot.positions
+                    if position.symbol == symbol
+                ),
+                None,
             )
+            if existing is not None:
+                if existing.shares < ZERO_SHARES_EPSILON:
+                    return None, f"ℹ️ {symbol} est déjà dans votre watchlist."
+                return (
+                    None,
+                    f"ℹ️ {symbol} est déjà en portefeuille ({_format_quantity(existing.shares)} actions) "
+                    "et suivi automatiquement.",
+                )
 
-        new_positions = [
-            *profile.snapshot.positions,
-            PortfolioPosition(symbol=symbol, shares=0.0),
-        ]
-        save_error = self._save_positions(
+            new_positions = [
+                *current_profile.snapshot.positions,
+                PortfolioPosition(symbol=symbol, shares=0.0),
+            ]
+            return new_positions, f"👀 {symbol} ajouté à la watchlist."
+
+        return self._mutate_profile_positions(
             config,
             profile,
             version_token,
-            new_positions,
+            _apply_watch,
             action_label="watch",
             error_message="Impossible d'enregistrer l'ajout à la watchlist pour le moment. Réessayez.",
         )
-        if save_error is not None:
-            return save_error
-
-        return f"👀 {symbol} ajouté à la watchlist."
 
     def _handle_remove(
         self,
@@ -1494,35 +1957,46 @@ class TelegramCommandHandler:
         if symbol is None:
             return INVALID_SYMBOL_MESSAGE
 
-        existing = next(
-            (position for position in profile.snapshot.positions if position.symbol == symbol),
-            None,
-        )
-        if existing is None:
-            return f"Impossible de retirer {symbol} : absent du portefeuille et de la watchlist."
-
-        if existing.shares >= ZERO_SHARES_EPSILON:
-            qty = _format_quantity(existing.shares)
-            return (
-                f"Impossible de retirer {symbol} : vous détenez encore {qty} actions. "
-                f"Vendez d'abord avec : sell {symbol} {qty}"
+        def _apply_remove(
+            current_profile: PortfolioProfile,
+        ) -> tuple[list[PortfolioPosition] | None, str]:
+            existing = next(
+                (
+                    position
+                    for position in current_profile.snapshot.positions
+                    if position.symbol == symbol
+                ),
+                None,
             )
+            if existing is None:
+                return (
+                    None,
+                    f"Impossible de retirer {symbol} : absent du portefeuille et de la watchlist.",
+                )
 
-        new_positions = [
-            position for position in profile.snapshot.positions if position.symbol != symbol
-        ]
-        save_error = self._save_positions(
+            if existing.shares >= ZERO_SHARES_EPSILON:
+                qty = _format_quantity(existing.shares)
+                return (
+                    None,
+                    f"Impossible de retirer {symbol} : vous détenez encore {qty} actions. "
+                    f"Vendez d'abord avec : sell {symbol} {qty}",
+                )
+
+            new_positions = [
+                position
+                for position in current_profile.snapshot.positions
+                if position.symbol != symbol
+            ]
+            return new_positions, f"🗑️ {symbol} retiré de la watchlist."
+
+        return self._mutate_profile_positions(
             config,
             profile,
             version_token,
-            new_positions,
+            _apply_remove,
             action_label="remove",
             error_message="Impossible de retirer le titre de la watchlist pour le moment. Réessayez.",
         )
-        if save_error is not None:
-            return save_error
-
-        return f"🗑️ {symbol} retiré de la watchlist."
 
 
 class TelegramClient:
