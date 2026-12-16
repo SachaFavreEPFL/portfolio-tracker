@@ -24,7 +24,14 @@ from portfolio_tracker._evaluation import (
     format_safe_symbol_error,
     is_gemini_auth_error,
 )
+from portfolio_tracker.alerts import (
+    create_alert_state_store,
+    evaluate_profile_alerts,
+    filter_alerts_by_cooldown,
+    format_alerts_messages,
+)
 from portfolio_tracker.contracts import (
+    AlertStateStore,
     CatalogEntry,
     MarketDataProvider,
     PortfolioProfile,
@@ -541,10 +548,80 @@ class _CatalogBackedMarketDataProvider:
         return stock
 
 
+def _dispatch_refresh_alerts(
+    *,
+    profiles: Sequence[PortfolioProfile],
+    previous_entries: Mapping[str, CatalogEntry | None],
+    current_entries: Mapping[str, CatalogEntry],
+    get_alert_state_store: Callable[[], AlertStateStore],
+    get_telegram_client: Callable[[], TelegramMessenger],
+) -> dict[str, Any]:
+    """Évalue et envoie les alertes passives par profil sans faire échouer le rafraîchissement."""
+    sent_count = 0
+    skipped_count = 0
+    alert_errors: list[str] = []
+
+    if not current_entries:
+        return {"sent": sent_count, "skipped": skipped_count, "errors": alert_errors}
+
+    now = datetime.now(UTC)
+    resolved_alert_store: AlertStateStore | None = None
+    resolved_telegram_client: TelegramMessenger | None = None
+
+    for profile in profiles:
+        if not profile.alerts.enabled:
+            skipped_count += 1
+            continue
+
+        candidates = evaluate_profile_alerts(
+            profile,
+            previous_entries=previous_entries,
+            current_entries=current_entries,
+        )
+        if not candidates:
+            continue
+
+        try:
+            if resolved_alert_store is None:
+                resolved_alert_store = get_alert_state_store()
+            state = resolved_alert_store.load_state(profile.id)
+            triggered, updated_state = filter_alerts_by_cooldown(
+                candidates,
+                state=state,
+                cooldown_hours=profile.alerts.cooldown_hours,
+                now=now,
+            )
+            if not triggered:
+                skipped_count += len(candidates)
+                continue
+
+            messages = format_alerts_messages(profile, triggered)
+            if not messages:
+                continue
+
+            if resolved_telegram_client is None:
+                resolved_telegram_client = get_telegram_client()
+            for message in messages:
+                resolved_telegram_client.send_message(profile.telegram_chat_id, message)
+            resolved_alert_store.save_state(profile.id, updated_state)
+            sent_count += len(triggered)
+        except Exception as exc:
+            logger.warning(
+                "Échec d'envoi des alertes passives pour le profil %s (%s) : %s",
+                profile.id,
+                type(exc).__name__,
+                exc,
+            )
+            alert_errors.append(f"{profile.id}: échec d'envoi des alertes")
+
+    return {"sent": sent_count, "skipped": skipped_count, "errors": alert_errors}
+
+
 def create_app(
     *,
     store: PortfolioStore | None = None,
     catalog_store: StockCatalogStore | None = None,
+    alert_state_store: AlertStateStore | None = None,
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
     suggester: StockSuggester | None = None,
@@ -580,6 +657,7 @@ def create_app(
 
     cached_store: PortfolioStore | None = store
     cached_catalog_store: StockCatalogStore | None = catalog_store
+    cached_alert_state_store: AlertStateStore | None = alert_state_store
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
     cached_suggester: StockSuggester | None = suggester
@@ -609,6 +687,13 @@ def create_app(
             if cached_catalog_store is None:
                 cached_catalog_store = create_catalog_store()
             return cached_catalog_store
+
+    def _get_alert_state_store() -> AlertStateStore:
+        nonlocal cached_alert_state_store
+        with deps_lock:
+            if cached_alert_state_store is None:
+                cached_alert_state_store = create_alert_state_store()
+            return cached_alert_state_store
 
     def _get_market_data() -> MarketDataProvider:
         nonlocal cached_market_data
@@ -1139,6 +1224,7 @@ def create_app(
             "price_delta": 0,
         }
         gemini_skipped = 0
+        previous_entries: dict[str, CatalogEntry | None] = {}
         daily_views: dict[str, CatalogEntry] = {}
         errors: list[str] = []
 
@@ -1169,6 +1255,7 @@ def create_app(
                         exc,
                     )
                     continue
+                previous_entries[symbol] = existing
 
                 try:
                     fresh_stock = resolved_market_data.get(symbol, force_refresh=True)
@@ -1259,6 +1346,13 @@ def create_app(
         # Un run où tous les titres actifs sont "fresh" (gemini_skipped > 0) reste un succès HTTP 200.
         succeeded_count = len(updated) + gemini_skipped
         all_active_failed = len(active_symbols) > 0 and succeeded_count == 0
+        alerts_summary = _dispatch_refresh_alerts(
+            profiles=config.profiles,
+            previous_entries=previous_entries,
+            current_entries=daily_views,
+            get_alert_state_store=_get_alert_state_store,
+            get_telegram_client=_get_telegram_client,
+        )
         payload: dict[str, Any] = {
             "status": "error" if all_active_failed else ("ok" if not errors else "partial_error"),
             "active_count": len(active_symbols),
@@ -1267,6 +1361,7 @@ def create_app(
             "gemini_skipped": gemini_skipped,
             "deleted": deleted,
             "errors": errors,
+            "alerts": alerts_summary,
         }
         if all_active_failed:
             return JSONResponse(

@@ -126,11 +126,44 @@ def format_safe_symbol_error(exc: Exception) -> str:
         if is_gemini_auth_error(exc):
             return "clé API Gemini invalide ou non autorisée (vérifie GEMINI_API_KEY)"
         lowered = str(exc).lower()
-        if "http 429" in lowered or "resource_exhausted" in lowered or "quota" in lowered:
+        if any(marker in lowered for marker in ("http 429", "resource_exhausted", "quota")):
             return "quota API Gemini dépassé, réessayez plus tard"
-        if "http 404" in lowered or "is not found" in lowered:
+        if any(
+            marker in lowered
+            for marker in (
+                "http 503",
+                "http 502",
+                "http 504",
+                "high demand",
+                "overloaded",
+                "unavailable",
+                "service unavailable",
+            )
+        ):
+            return "modèle Gemini temporairement surchargé, réessayez dans quelques instants"
+        if any(
+            marker in lowered
+            for marker in ("timeout", "timed out", "expiré", "délai d'attente")
+        ):
+            return "délai d'attente Gemini dépassé, réessayez plus tard"
+        if any(marker in lowered for marker in ("http 404", "is not found")):
             return "modèle Gemini introuvable (vérifie GEMINI_MODEL)"
-        if "timeout" in lowered or "timed out" in lowered or "expiré" in lowered:
-            return "délai d'attente Gemini dépassé"
+        if any(
+            marker in lowered
+            for marker in ("erreur réseau", "erreur protocole http", "erreur d'entrée/sortie")
+        ):
+            return "erreur réseau lors de l'appel Gemini, réessayez plus tard"
+        if any(
+            marker in lowered
+            for marker in (
+                "blockreason",
+                "finishreason",
+                "json invalide",
+                "évaluation invalide",
+                "suggestions de diversification invalides",
+                "conseil portefeuille invalide",
+            )
+        ):
+            return "réponse Gemini invalide ou incomplète, réessayez"
         return "évaluation Gemini indisponible"
     return "erreur interne lors de l'évaluation"

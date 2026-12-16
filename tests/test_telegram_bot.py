@@ -2651,7 +2651,10 @@ def test_handler_suggest_handles_gemini_auth_and_generic_errors() -> None:
     )
     generic_reply = generic_handler.handle_update(_make_update("123456", "suggest"))
     assert generic_reply is not None
-    assert "❌ Impossible de générer des suggestions pour le moment" in generic_reply
+    assert (
+        generic_reply
+        == "❌ Impossible de générer des suggestions : délai d'attente Gemini dépassé, réessayez plus tard."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3346,7 +3349,10 @@ def test_handler_advise_handles_gemini_auth_and_generic_errors() -> None:
     )
     generic_reply = generic_handler.handle_update(_make_update("123456", "advise 500"))
     assert generic_reply is not None
-    assert "❌ Impossible de générer des conseils pour le moment" in generic_reply
+    assert (
+        generic_reply
+        == "❌ Impossible de générer des conseils : délai d'attente Gemini dépassé, réessayez plus tard."
+    )
     assert store.saved_calls == []
 
 
@@ -3884,3 +3890,63 @@ def test_handler_validates_ai_cooldown_seconds() -> None:
     for invalid_cooldown in (-0.1, -30.0, float("nan"), float("inf"), float("-inf"), True, False):
         with pytest.raises(ValueError, match="ai_cooldown_seconds"):
             TelegramCommandHandler(store=store, ai_cooldown_seconds=invalid_cooldown)
+
+
+def test_handler_suggest_and_advise_format_503_and_timeout_errors() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+
+    for exc, expected_reason in (
+        (
+            EvaluationError("HTTP 503: This model is currently experiencing high demand."),
+            "modèle Gemini temporairement surchargé, réessayez dans quelques instants",
+        ),
+        (
+            EvaluationError("Délai d'attente dépassé (60s)."),
+            "délai d'attente Gemini dépassé, réessayez plus tard",
+        ),
+    ):
+        suggest_handler = TelegramCommandHandler(
+            store=store,
+            market_data=_FakeMarketDataProvider(),
+            suggester=_FakeSuggester(error=exc),
+        )
+        suggest_reply = suggest_handler.handle_update(_make_update("123456", "suggest"))
+        assert suggest_reply == f"❌ Impossible de générer des suggestions : {expected_reason}."
+
+        advise_handler = TelegramCommandHandler(
+            store=store,
+            market_data=_FakeMarketDataProvider(),
+            advisor=_FakeAdvisor(error=exc),
+        )
+        advise_reply = advise_handler.handle_update(_make_update("123456", "advise"))
+        assert advise_reply == f"❌ Impossible de générer des conseils : {expected_reason}."
+
+
+def test_handler_alerts_status_toggle_and_help() -> None:
+    profile = _make_profile(chat_id="123456")
+    store = _InMemoryStore(PreferencesConfig(profiles=[profile]))
+    handler = TelegramCommandHandler(store=store)
+
+    help_reply = handler.handle_update(_make_update("123456", "help"))
+    assert help_reply is not None
+    assert "alerts [on|off]" in help_reply
+
+    status_reply = handler.handle_update(_make_update("123456", "alerts"))
+    assert status_reply is not None
+    assert "✅ Activées" in status_reply
+    assert "±10 pts" in status_reply
+
+    off_reply = handler.handle_update(_make_update("123456", "alerts off"))
+    assert off_reply == "🔕 Alertes passives désactivées."
+    assert store.load_preferences()[0].profiles[0].alerts.enabled is False
+
+    already_off = handler.handle_update(_make_update("123456", "alerts off"))
+    assert already_off == "ℹ️ Les alertes passives sont déjà désactivées."
+
+    on_reply = handler.handle_update(_make_update("123456", "alerts on"))
+    assert on_reply == "🔔 Alertes passives activées."
+    assert store.load_preferences()[0].profiles[0].alerts.enabled is True
+
+    bad_syntax = handler.handle_update(_make_update("123456", "alerts invalid"))
+    assert bad_syntax == "Syntaxe attendue : alerts [on|off]"

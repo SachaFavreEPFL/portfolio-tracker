@@ -1,5 +1,5 @@
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, Self
 
@@ -12,6 +12,17 @@ SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
 AdviseActionType = Literal["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"]
+AlertKind = Literal[
+    "VERDICT_UPGRADE",
+    "VERDICT_DOWNGRADE",
+    "SCORE_SURGE",
+    "SCORE_DROP",
+    "PRICE_SURGE",
+    "PRICE_DROP",
+    "NEAR_52W_LOW",
+    "NEAR_52W_HIGH",
+    "OVERWEIGHT",
+]
 
 VERDICT_DISPLAY_LABELS: dict[Verdict, str] = {
     "ACHAT": "Achat",
@@ -282,6 +293,59 @@ class PortfolioValuation(BaseModel):
     lines: list[AllocationLine] = Field(default_factory=list)
 
 
+class AlertSettings(BaseModel):
+    """Paramètres d'alertes passives d'un profil."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    enabled: bool = True
+    score_delta_threshold: int = Field(default=10, ge=1, le=100)
+    price_change_pct_threshold: float = Field(default=8.0, gt=0, le=100)
+    near_52w_margin_pct: float = Field(default=5.0, ge=0, le=50)
+    cooldown_hours: int = Field(default=72, ge=0)
+    notify_overweight: bool = True
+
+    @field_validator(
+        "score_delta_threshold",
+        "price_change_pct_threshold",
+        "near_52w_margin_pct",
+        "cooldown_hours",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_numbers(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="Le paramètre numérique d'alerte")
+
+
+class StockAlert(BaseModel):
+    """Alerte passive générée pour un titre d'un profil."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    kind: AlertKind
+    title: str
+    detail: str
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("title", "detail", mode="before")
+    @classmethod
+    def _validate_non_empty_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+
+class AlertStateStore(Protocol):
+    """Contrat de lecture/écriture de l'historique d'envoi d'alertes par profil."""
+
+    def load_state(self, profile_id: str) -> dict[str, datetime]: ...
+
+    def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None: ...
+
+
 class PortfolioProfile(BaseModel):
     """Profil utilisateur complet incluant stratégie et snapshot."""
 
@@ -293,6 +357,7 @@ class PortfolioProfile(BaseModel):
     strategy: str
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
+    alerts: AlertSettings = Field(default_factory=AlertSettings)
     snapshot: PortfolioSnapshot = Field(
         default_factory=lambda: PortfolioSnapshot(updated_at=datetime.now(UTC))
     )
@@ -390,6 +455,13 @@ class PortfolioProfile(BaseModel):
     @classmethod
     def _reject_bool_max_pct(cls, value: Any) -> Any:
         return _reject_bool_number(value, field_name="max_position_pct")
+
+    @field_validator("alerts", mode="before")
+    @classmethod
+    def _default_alerts_when_none(cls, value: Any) -> Any:
+        if value is None:
+            return AlertSettings()
+        return value
 
 
 class PreferencesConfig(BaseModel):

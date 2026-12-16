@@ -1703,6 +1703,105 @@ def test_request_json_allows_http_only_when_explicitly_enabled(
         request_json("file:///etc/passwd", allow_http=True, error_cls=EvaluationError)
 
 
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (
+            EvaluationError("Erreur HTTP 401: API key not valid"),
+            "clé API Gemini invalide ou non autorisée (vérifie GEMINI_API_KEY)",
+        ),
+        (
+            EvaluationError("Erreur HTTP 403 lors de l'appel à l'API Gemini"),
+            "clé API Gemini invalide ou non autorisée (vérifie GEMINI_API_KEY)",
+        ),
+        (
+            EvaluationError("Erreur HTTP 429: RESOURCE_EXHAUSTED quota exceeded"),
+            "quota API Gemini dépassé, réessayez plus tard",
+        ),
+        (
+            EvaluationError("Erreur HTTP 503: This model is currently experiencing high demand."),
+            "modèle Gemini temporairement surchargé, réessayez dans quelques instants",
+        ),
+        (
+            EvaluationError("HTTP 502 Bad Gateway"),
+            "modèle Gemini temporairement surchargé, réessayez dans quelques instants",
+        ),
+        (
+            EvaluationError("HTTP 504 Gateway Timeout — service unavailable"),
+            "modèle Gemini temporairement surchargé, réessayez dans quelques instants",
+        ),
+        (
+            EvaluationError("Model overloaded"),
+            "modèle Gemini temporairement surchargé, réessayez dans quelques instants",
+        ),
+        (
+            EvaluationError("Délai d'attente dépassé (60s)."),
+            "délai d'attente Gemini dépassé, réessayez plus tard",
+        ),
+        (
+            EvaluationError("Request timed out after 30s"),
+            "délai d'attente Gemini dépassé, réessayez plus tard",
+        ),
+        (
+            EvaluationError("Erreur HTTP 404: models/gemini-x is not found"),
+            "modèle Gemini introuvable (vérifie GEMINI_MODEL)",
+        ),
+        (
+            EvaluationError("Erreur réseau lors de la connexion"),
+            "erreur réseau lors de l'appel Gemini, réessayez plus tard",
+        ),
+        (
+            EvaluationError("Erreur protocole HTTP inattendue"),
+            "erreur réseau lors de l'appel Gemini, réessayez plus tard",
+        ),
+        (
+            EvaluationError("Erreur d'entrée/sortie socket"),
+            "erreur réseau lors de l'appel Gemini, réessayez plus tard",
+        ),
+        (
+            EvaluationError("Réponse bloquée (blockReason=SAFETY)"),
+            "réponse Gemini invalide ou incomplète, réessayez",
+        ),
+        (
+            EvaluationError("JSON invalide retourné par Gemini"),
+            "réponse Gemini invalide ou incomplète, réessayez",
+        ),
+        (
+            EvaluationError("Conseil portefeuille invalide"),
+            "réponse Gemini invalide ou incomplète, réessayez",
+        ),
+        (
+            EvaluationError("Incident inconnu côté fournisseur"),
+            "évaluation Gemini indisponible",
+        ),
+        (
+            RuntimeError("Boom interne"),
+            "erreur interne lors de l'évaluation",
+        ),
+    ],
+)
+def test_format_safe_symbol_error_classification(exc: Exception, expected: str) -> None:
+    from portfolio_tracker._evaluation import format_safe_symbol_error
+
+    assert format_safe_symbol_error(exc) == expected
+
+
+def test_format_safe_symbol_error_never_leaks_secrets_or_urls() -> None:
+    from portfolio_tracker._evaluation import format_safe_symbol_error
+
+    secret = "AIzaSySecretKey123456"
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=" + secret
+    for raw_msg in (
+        f"HTTP 503 high demand on {url}",
+        f"Délai d'attente dépassé sur {url}",
+        f"Erreur inconnue avec {secret} et {url}",
+    ):
+        safe = format_safe_symbol_error(EvaluationError(raw_msg))
+        assert secret not in safe
+        assert "https://" not in safe
+        assert "googleapis.com" not in safe
+
+
 @pytest.mark.parametrize("redirect_code", [301, 302, 307, 308])
 def test_request_json_blocks_http_redirects_without_leaking_headers(
     redirect_code: int,

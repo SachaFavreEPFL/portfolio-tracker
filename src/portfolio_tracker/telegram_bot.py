@@ -1087,6 +1087,8 @@ class TelegramCommandHandler:
                     prepared_context.catalog_entries if prepared_context is not None else None
                 ),
             )
+        if command == "alerts":
+            return self._handle_alerts(config, profile, version_token, args)
         return "Commande inconnue. Envoyez help pour afficher les commandes disponibles."
 
     def _handle_help(self) -> str:
@@ -1101,6 +1103,7 @@ class TelegramCommandHandler:
                 "• eval [SYMBOL] — Évaluer le portefeuille ou une action précise (ex. eval NVDA)",
                 "• suggest — Proposer 3 nouvelles actions pour diversifier le portefeuille",
                 "• advise [MONTANT] — Analyser le portefeuille et proposer des actions d'amélioration (ex. advise 2000)",
+                "• alerts [on|off] — Afficher ou activer/désactiver les alertes passives (ex. alerts off)",
                 "• help — Afficher cette aide",
             ]
         )
@@ -1330,8 +1333,8 @@ class TelegramCommandHandler:
                         "(vérifiez GEMINI_API_KEY)."
                     )
                 return (
-                    "❌ Impossible de générer des suggestions pour le moment "
-                    f"({format_safe_symbol_error(exc)})."
+                    "❌ Impossible de générer des suggestions : "
+                    f"{format_safe_symbol_error(exc)}."
                 )
 
             return format_diversification_suggestions(profile, suggestions)
@@ -1382,8 +1385,8 @@ class TelegramCommandHandler:
                         "(vérifiez GEMINI_API_KEY)."
                     )
                 return (
-                    "❌ Impossible de générer des conseils pour le moment "
-                    f"({format_safe_symbol_error(exc)})."
+                    "❌ Impossible de générer des conseils : "
+                    f"{format_safe_symbol_error(exc)}."
                 )
 
             budget_currency = _resolve_budget_currency(profile)
@@ -1674,17 +1677,17 @@ class TelegramCommandHandler:
 
         return self._run_with_ai_rate_limit(rate_key, _execute)
 
-    def _mutate_profile_positions(
+    def _mutate_profile(
         self,
         config: PreferencesConfig,
         profile: PortfolioProfile,
         version_token: str | int | None,
-        mutate: Callable[[PortfolioProfile], tuple[list[PortfolioPosition] | None, str]],
+        mutate: Callable[[PortfolioProfile], tuple[PortfolioProfile | None, str]],
         *,
         action_label: str,
         error_message: str,
     ) -> str:
-        """Applique une mutation métier sur les positions avec retry sur conflit optimiste GCS."""
+        """Applique une mutation métier sur un profil avec retry sur conflit optimiste GCS."""
         chat_id = profile.telegram_chat_id
         current_config = config
         current_profile: PortfolioProfile | None = profile
@@ -1694,16 +1697,10 @@ class TelegramCommandHandler:
             if current_profile is None:
                 return "Accès non autorisé."
 
-            new_positions, response_message = mutate(current_profile)
-            if new_positions is None:
+            updated_profile, response_message = mutate(current_profile)
+            if updated_profile is None:
                 return response_message
 
-            updated_snapshot = PortfolioSnapshot(
-                updated_at=self._clock(),
-                positions=new_positions,
-                cash=current_profile.snapshot.cash,
-            )
-            updated_profile = current_profile.model_copy(update={"snapshot": updated_snapshot})
             updated_config = _replace_profile(current_config, updated_profile)
             try:
                 self._store.save_preferences(updated_config, version_token=current_token)
@@ -1744,6 +1741,94 @@ class TelegramCommandHandler:
             return response_message
 
         return error_message
+
+    def _mutate_profile_positions(
+        self,
+        config: PreferencesConfig,
+        profile: PortfolioProfile,
+        version_token: str | int | None,
+        mutate: Callable[[PortfolioProfile], tuple[list[PortfolioPosition] | None, str]],
+        *,
+        action_label: str,
+        error_message: str,
+    ) -> str:
+        """Applique une mutation métier sur les positions avec retry sur conflit optimiste GCS."""
+
+        def _mutate_snapshot(
+            current_profile: PortfolioProfile,
+        ) -> tuple[PortfolioProfile | None, str]:
+            new_positions, response_message = mutate(current_profile)
+            if new_positions is None:
+                return None, response_message
+            updated_snapshot = PortfolioSnapshot(
+                updated_at=self._clock(),
+                positions=new_positions,
+                cash=current_profile.snapshot.cash,
+            )
+            return current_profile.model_copy(update={"snapshot": updated_snapshot}), response_message
+
+        return self._mutate_profile(
+            config,
+            profile,
+            version_token,
+            _mutate_snapshot,
+            action_label=action_label,
+            error_message=error_message,
+        )
+
+    def _handle_alerts(
+        self,
+        config: PreferencesConfig,
+        profile: PortfolioProfile,
+        version_token: str | int | None,
+        args: list[str],
+    ) -> str:
+        if not args:
+            settings = profile.alerts
+            status_label = "✅ Activées" if settings.enabled else "⏸️ Désactivées"
+            overweight_label = "oui" if settings.notify_overweight else "non"
+            return "\n".join(
+                [
+                    f"🔔 Alertes passives — {profile.name}",
+                    f"• État : {status_label}",
+                    f"• Variation de note : ±{settings.score_delta_threshold} pts",
+                    f"• Variation de cours : ±{settings.price_change_pct_threshold:.1f}%",
+                    f"• Proximité plus haut/bas 52 sem. : ±{settings.near_52w_margin_pct:.1f}%",
+                    f"• Cooldown anti-spam : {settings.cooldown_hours}h",
+                    f"• Alerte surpondération : {overweight_label}",
+                    "",
+                    "Utilisez alerts on ou alerts off pour activer ou désactiver.",
+                ]
+            )
+
+        if len(args) != 1 or args[0].lower() not in {"on", "off"}:
+            return "Syntaxe attendue : alerts [on|off]"
+
+        target_enabled = args[0].lower() == "on"
+
+        def _apply_toggle(
+            current_profile: PortfolioProfile,
+        ) -> tuple[PortfolioProfile | None, str]:
+            if current_profile.alerts.enabled == target_enabled:
+                state_text = "déjà activées" if target_enabled else "déjà désactivées"
+                return None, f"ℹ️ Les alertes passives sont {state_text}."
+            updated_alerts = current_profile.alerts.model_copy(update={"enabled": target_enabled})
+            updated_profile = current_profile.model_copy(update={"alerts": updated_alerts})
+            confirmation = (
+                "🔔 Alertes passives activées."
+                if target_enabled
+                else "🔕 Alertes passives désactivées."
+            )
+            return updated_profile, confirmation
+
+        return self._mutate_profile(
+            config,
+            profile,
+            version_token,
+            _apply_toggle,
+            action_label="alerts",
+            error_message="Impossible d'enregistrer le réglage des alertes pour le moment. Réessayez.",
+        )
 
     def _handle_buy(
         self,

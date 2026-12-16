@@ -13,6 +13,7 @@ import pytest
 from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 
+from portfolio_tracker.alerts import JsonAlertStateStore
 from portfolio_tracker.contracts import (
     CatalogEntry,
     PortfolioPosition,
@@ -2206,12 +2207,16 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         }
     )
     evaluator = _FakeContextEvaluator()
+    telegram = _FakeTelegramClient()
+    alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
     secret = "refresh-secret-all-fresh"
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
         catalog_store=catalog_store,
+        alert_state_store=alert_store,
         market_data=market_data,
         evaluator=evaluator,
+        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -2231,6 +2236,7 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         "gemini_skipped": 2,
         "deleted": [],
         "errors": [],
+        "alerts": {"sent": 2, "skipped": 0, "errors": []},
     }
     assert evaluator.calls == []
     assert catalog_store.save_calls == []
@@ -4037,3 +4043,110 @@ def test_webhook_unexpected_error_without_chat_id_does_not_call_send_message(
     assert telegram.sent_actions == []
     assert any("RuntimeError" in record.getMessage() for record in caplog.records)
     assert all(secret not in record.getMessage() for record in caplog.records)
+
+
+def test_refresh_catalog_sends_passive_alerts_with_cooldown_and_isolates_telegram_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    profile = PortfolioProfile(
+        id="alice",
+        name="Alice",
+        telegram_chat_id="1001",
+        strategy="Croissance",
+        max_position_pct=25.0,
+        snapshot=PortfolioSnapshot(
+            updated_at=datetime(2026, 12, 16, 8, 0, tzinfo=UTC),
+            positions=[PortfolioPosition(symbol="AAPL", shares=2)],
+            cash=1000.0,
+        ),
+    )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="CONSERVER",
+                score=55,
+                comment="Neutre.",
+                summary="Résumé.",
+                strengths=["Écosystème"],
+                risks=["Croissance"],
+                model="gemini-test",
+            ),
+            updated_at=datetime(2026, 12, 16, 7, 0, tzinfo=UTC),
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple", price=170.0, currency="USD")}
+    )
+
+    class _UpgradingEvaluator:
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            return StockEvaluation(
+                symbol=stock.symbol,
+                verdict="ACHAT",
+                score=80,
+                comment="Point d'entrée.",
+                summary="Résumé.",
+                strengths=["Marges"],
+                risks=["Cycle"],
+                model="gemini-test",
+            )
+
+    telegram = _FakeTelegramClient()
+    alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
+    secret = "refresh-alerts-secret"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        alert_state_store=alert_store,
+        market_data=market_data,
+        evaluator=_UpgradingEvaluator(),
+        telegram_client=telegram,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    # 1er run : alerte groupée envoyée (PRICE_DROP, SCORE_SURGE, VERDICT_UPGRADE)
+    resp1 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
+    assert resp1.status_code == 200
+    body1 = resp1.json()
+    assert body1["alerts"]["sent"] == 3
+    assert body1["alerts"]["errors"] == []
+    assert len(telegram.sent_messages) == 1
+    assert telegram.sent_messages[0][0] == "1001"
+    assert "🔔 Alertes portefeuille — Alice" in telegram.sent_messages[0][1]
+
+    # 2e run immédiat : cooldown actif -> aucun nouveau message envoyé
+    resp2 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
+    assert resp2.status_code == 200
+    assert len(telegram.sent_messages) == 1
+
+    # Panne Telegram : isolée (log WARNING + bilan JSON sans faire échouer le job)
+    class _FailingTelegramClient(_FakeTelegramClient):
+        def send_message(self, chat_id: str, text: str) -> list[dict[str, Any]]:
+            _ = (chat_id, text)
+            raise TelegramError("Telegram 503")
+
+    failing_app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        alert_state_store=JsonAlertStateStore(directory=tmp_path / "alerts-fail"),
+        market_data=market_data,
+        evaluator=_UpgradingEvaluator(),
+        telegram_client=_FailingTelegramClient(),
+        monthly_job_secret=secret,
+    )
+    with caplog.at_level(logging.WARNING, logger="portfolio_tracker.web"):
+        resp3 = TestClient(failing_app).post(
+            "/jobs/refresh-catalog",
+            headers={MONTHLY_JOB_SECRET_HEADER: secret},
+        )
+    assert resp3.status_code == 200
+    body3 = resp3.json()
+    assert body3["status"] == "ok"
+    assert body3["alerts"]["errors"] == ["alice: échec d'envoi des alertes"]
+    assert any("Échec d'envoi des alertes passives" in r.getMessage() for r in caplog.records)
