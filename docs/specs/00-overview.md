@@ -26,6 +26,8 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 | **13. Nettoyage `seval`** | *(Basse priorité)* Suppression de la commande temporaire `seval` devenue obsolète avec le job catalogue | [`12-cleanup-seval.md`](12-cleanup-seval.md) |
 | **14. Alertes passives** | Détection déterministe (verdict, score, prix, 52 sem., exposition) lors de `/jobs/refresh-catalog`, ciblage possesseurs/watchers, cooldown anti-spam et `alerts on/off` | [`13-passive-alerts.md`](13-passive-alerts.md) |
 | **15. Messages d'erreur explicites et sûrs** | Granularité des erreurs Gemini/réseau (`503` surcharge, timeout FR, réseau, réponse invalide) dans `format_safe_symbol_error` sans fuite de secret | [`14-error-messages.md`](14-error-messages.md) |
+| **16. Auth Google Sign-In, inscription & API REST** | *(À venir)* Authentification par e-mail Google Sign-In, création de compte contrôlée (sans BDD), cookie `HttpOnly` et endpoints `/api/*` sur le même service Cloud Run | [`15-pwa-auth-and-api.md`](15-pwa-auth-and-api.md) |
+| **17. Interface PWA & Cloud Run mono-service** | *(À venir)* Frontend React/Vite/TypeScript installable (PWA), Service Worker et `Dockerfile` multi-stage servi par FastAPI | [`16-pwa-frontend.md`](16-pwa-frontend.md) |
 
 ## 3. Principes d'architecture conservés
 - **Contrats séparés** : tous les modèles Pydantic (`frozen=True`) et `Protocol` restent dans `src/portfolio_tracker/contracts.py`.

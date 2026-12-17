@@ -9,6 +9,7 @@ MAX_COMMENT_LENGTH = 200
 MAX_RATIONALE_LENGTH = 280
 MAX_DIAGNOSIS_LENGTH = 240
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
 AdviseActionType = Literal["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"]
@@ -353,7 +354,8 @@ class PortfolioProfile(BaseModel):
 
     id: str
     name: str
-    telegram_chat_id: str
+    email: str | None = None
+    telegram_chat_id: str | None = None
     strategy: str
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
@@ -436,10 +438,42 @@ class PortfolioProfile(BaseModel):
 
         return migrated
 
-    @field_validator("id", "name", "telegram_chat_id", "strategy", mode="before")
+    @field_validator("id", "name", "strategy", mode="before")
     @classmethod
     def _validate_non_empty_texts(cls, value: Any) -> str:
         return _require_non_empty_str(value)
+
+    @field_validator("telegram_chat_id", mode="before")
+    @classmethod
+    def _normalize_telegram_chat_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("telegram_chat_id doit être une chaîne de caractères ou None.")
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _normalize_email(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("email doit être une chaîne de caractères ou None.")
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if EMAIL_PATTERN.fullmatch(cleaned) is None:
+            raise ValueError(f"Adresse e-mail invalide : '{cleaned}'.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_channel_identifier(self) -> Self:
+        if self.email is None and self.telegram_chat_id is None:
+            raise ValueError(
+                "Au moins un identifiant de canal (email ou telegram_chat_id) doit être renseigné."
+            )
+        return self
 
     @field_validator("base_currency", mode="before")
     @classmethod
@@ -475,15 +509,21 @@ class PreferencesConfig(BaseModel):
     def _validate_unique_profiles(self) -> Self:
         seen_ids: set[str] = set()
         seen_chat_ids: set[str] = set()
+        seen_emails: set[str] = set()
         for profile in self.profiles:
             if profile.id in seen_ids:
                 raise ValueError(f"Identifiant de profil en doublon : '{profile.id}'.")
             seen_ids.add(profile.id)
-            if profile.telegram_chat_id in seen_chat_ids:
-                raise ValueError(
-                    f"telegram_chat_id en doublon : '{profile.telegram_chat_id}'."
-                )
-            seen_chat_ids.add(profile.telegram_chat_id)
+            if profile.telegram_chat_id is not None:
+                if profile.telegram_chat_id in seen_chat_ids:
+                    raise ValueError(
+                        f"telegram_chat_id en doublon : '{profile.telegram_chat_id}'."
+                    )
+                seen_chat_ids.add(profile.telegram_chat_id)
+            if profile.email is not None:
+                if profile.email in seen_emails:
+                    raise ValueError(f"email en doublon : '{profile.email}'.")
+                seen_emails.add(profile.email)
         return self
 
 

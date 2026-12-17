@@ -1,0 +1,134 @@
+import type {
+  AlertSettings,
+  AuthConfigResponse,
+  AuthGoogleResponse,
+  DeletePositionResponse,
+  DiversificationSuggestions,
+  EvalResponse,
+  LogoutResponse,
+  PortfolioAdvice,
+  PortfolioResponse,
+  PositionMutationResponse,
+  ProfileOut,
+  RegisterRequest,
+  TradeRequest,
+  UpdateProfileRequest,
+  WatchRequest,
+} from '../types/api';
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const response = await fetch(path, {
+    ...options,
+    credentials: 'same-origin',
+    headers,
+  });
+
+  if (!response.ok) {
+    let detail = `Erreur HTTP ${response.status}`;
+    try {
+      const payload = (await response.json()) as { detail?: string; message?: string };
+      if (typeof payload.detail === 'string' && payload.detail.trim()) {
+        detail = payload.detail;
+      } else if (typeof payload.message === 'string' && payload.message.trim()) {
+        detail = payload.message;
+      }
+    } catch {
+      // Réponse non-JSON
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+export const api = {
+  getAuthConfig: (): Promise<AuthConfigResponse> => request('/api/auth/config'),
+
+  loginWithGoogle: (idToken: string): Promise<AuthGoogleResponse> =>
+    request('/api/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ id_token: idToken }),
+    }),
+
+  register: (payload: RegisterRequest): Promise<AuthGoogleResponse> =>
+    request('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  logout: (): Promise<LogoutResponse> =>
+    request('/api/auth/logout', { method: 'POST' }),
+
+  getMe: (): Promise<ProfileOut> => request('/api/me'),
+
+  getPortfolio: (): Promise<PortfolioResponse> => request('/api/portfolio'),
+
+  buyPosition: (payload: TradeRequest): Promise<PositionMutationResponse> =>
+    request('/api/positions/buy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  sellPosition: (payload: TradeRequest): Promise<PositionMutationResponse> =>
+    request('/api/positions/sell', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  watchSymbol: (payload: WatchRequest): Promise<PositionMutationResponse> =>
+    request('/api/positions/watch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  removeSymbol: (symbol: string): Promise<DeletePositionResponse> =>
+    request(`/api/positions/${encodeURIComponent(symbol)}`, {
+      method: 'DELETE',
+    }),
+
+  evaluateSymbol: (symbol: string): Promise<EvalResponse> =>
+    request(`/api/eval/${encodeURIComponent(symbol)}`, {
+      method: 'POST',
+    }),
+
+  suggestDiversification: (): Promise<DiversificationSuggestions> =>
+    request('/api/suggest', { method: 'POST' }),
+
+  advisePortfolio: (budgetAmount?: number | null): Promise<PortfolioAdvice> =>
+    request('/api/advise', {
+      method: 'POST',
+      body: JSON.stringify(
+        budgetAmount != null ? { budget_amount: budgetAmount } : {},
+      ),
+    }),
+
+  updateProfile: (payload: UpdateProfileRequest): Promise<ProfileOut> =>
+    request('/api/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAlerts: (payload: Partial<AlertSettings>): Promise<AlertSettings> =>
+    request('/api/profile/alerts', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+};

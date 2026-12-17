@@ -4150,3 +4150,98 @@ def test_refresh_catalog_sends_passive_alerts_with_cooldown_and_isolates_telegra
     assert body3["status"] == "ok"
     assert body3["alerts"]["errors"] == ["alice: échec d'envoi des alertes"]
     assert any("Échec d'envoi des alertes passives" in r.getMessage() for r in caplog.records)
+
+
+def test_spa_frontend_not_mounted_when_directory_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("PORTFOLIO_FRONTEND_DIR", str(tmp_path / "missing-dist"))
+    app = create_app(store=_FakePortfolioStore(PreferencesConfig(profiles=[])))
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert client.get("/").status_code == 404
+
+
+def test_spa_frontend_mounts_assets_and_fallback_without_shadowing_backend_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>PWA Shell</body></html>", encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('pwa');", encoding="utf-8")
+
+    monkeypatch.setenv("PORTFOLIO_FRONTEND_DIR", str(dist_dir))
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[])),
+        webhook_secret="tg-secret",
+        monthly_job_secret="job-secret",
+    )
+    client = TestClient(app)
+
+    # Racine et routes SPA inconnues -> index.html
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "PWA Shell" in root.text
+
+    spa_route = client.get("/actions/AAPL")
+    assert spa_route.status_code == 200
+    assert "PWA Shell" in spa_route.text
+
+    # Assets statiques servis
+    asset = client.get("/assets/app.js")
+    assert asset.status_code == 200
+    assert "console.log('pwa')" in asset.text
+
+    # Routes backend jamais interceptées par le fallback SPA
+    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/api/me").status_code == 401
+    assert client.get("/api/unknown-endpoint").status_code in (401, 404)
+    assert client.post("/telegram/webhook", json={"update_id": 1}).status_code in (401, 403)
+    assert client.post("/jobs/monthly-run").status_code in (401, 403)
+
+
+def test_spa_serves_security_headers_and_no_cache_on_pwa_shell_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<html><body>PWA Shell</body></html>", encoding="utf-8")
+    (dist_dir / "sw.js").write_text("self.addEventListener('fetch', () => {});", encoding="utf-8")
+    (dist_dir / "manifest.webmanifest").write_text('{"name":"Portfolio"}', encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('pwa');", encoding="utf-8")
+
+    monkeypatch.setenv("PORTFOLIO_FRONTEND_DIR", str(dist_dir))
+    app = create_app(store=_FakePortfolioStore(PreferencesConfig(profiles=[])))
+    client = TestClient(app)
+
+    for path in ("/", "/actions/AAPL", "/sw.js", "/manifest.webmanifest"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        assert resp.headers.get("Cache-Control") == "no-cache, no-store, must-revalidate"
+        assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+        assert resp.headers.get("X-Frame-Options") == "DENY"
+        assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+        assert resp.headers.get("Content-Security-Policy")
+
+    asset_resp = client.get("/assets/app.js")
+    assert asset_resp.status_code == 200
+    assert asset_resp.headers.get("Cache-Control") != "no-cache, no-store, must-revalidate"
+    assert asset_resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert asset_resp.headers.get("X-Frame-Options") == "DENY"
+    assert asset_resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+    assert asset_resp.headers.get("Content-Security-Policy")
+
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    assert health_resp.headers.get("X-Content-Type-Options") == "nosniff"
+    assert health_resp.headers.get("X-Frame-Options") == "DENY"
+    assert health_resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+    assert health_resp.headers.get("Content-Security-Policy")

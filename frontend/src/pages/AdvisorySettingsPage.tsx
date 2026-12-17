@@ -1,0 +1,494 @@
+import React, { useEffect, useState } from 'react';
+import { Bell, Compass, Lightbulb, LogOut, Save, Settings } from 'lucide-react';
+import { ApiError, api } from '../api/client';
+import type {
+  AlertSettings,
+  DiversificationSuggestions,
+  PortfolioAdvice,
+  ProfileOut,
+} from '../types/api';
+
+interface AdvisorySettingsPageProps {
+  profile: ProfileOut;
+  onProfileUpdated: (profile: ProfileOut) => void;
+  onSelectSymbol: (symbol: string) => void;
+  onLoggedOut: () => void;
+}
+
+const ACTION_BADGE: Record<string, string> = {
+  RENFORCER: 'bg-[#10B981]/15 text-[#10B981]',
+  INITIER: 'bg-[#10B981]/15 text-[#10B981]',
+  DIVERSIFIER: 'bg-[#6366F1]/15 text-[#6366F1]',
+  CONSERVER: 'bg-[#F59E0B]/15 text-[#F59E0B]',
+  ALLEGER: 'bg-[#EF4444]/15 text-[#EF4444]',
+  VENDRE: 'bg-[#EF4444]/15 text-[#EF4444]',
+};
+
+export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
+  profile,
+  onProfileUpdated,
+  onSelectSymbol,
+  onLoggedOut,
+}) => {
+  // Suggest
+  const [suggestions, setSuggestions] = useState<DiversificationSuggestions | null>(null);
+  const [suggestLoading, setSuggestLoading] = useState(false);
+  const [suggestError, setSuggestError] = useState<string | null>(null);
+
+  // Advise
+  const [budgetInput, setBudgetInput] = useState('');
+  const [advice, setAdvice] = useState<PortfolioAdvice | null>(null);
+  const [adviseLoading, setAdviseLoading] = useState(false);
+  const [adviseError, setAdviseError] = useState<string | null>(null);
+
+  // AlertSettings
+  const [alerts, setAlerts] = useState<AlertSettings>(profile.alerts);
+  const [alertsSaving, setAlertsSaving] = useState(false);
+  const [alertsMsg, setAlertsMsg] = useState<string | null>(null);
+
+  // Profile / Strategy
+  const [name, setName] = useState(profile.name);
+  const [strategy, setStrategy] = useState(profile.strategy);
+  const [maxPosPct, setMaxPosPct] = useState(String(profile.max_position_pct));
+  const [baseCurrency, setBaseCurrency] = useState(profile.base_currency ?? 'EUR');
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAlerts(profile.alerts);
+    setName(profile.name);
+    setStrategy(profile.strategy);
+    setMaxPosPct(String(profile.max_position_pct));
+    setBaseCurrency(profile.base_currency ?? 'EUR');
+  }, [profile]);
+
+  const handleSuggest = async () => {
+    setSuggestLoading(true);
+    setSuggestError(null);
+    try {
+      const res = await api.suggestDiversification();
+      setSuggestions(res);
+    } catch (err) {
+      setSuggestError(
+        err instanceof ApiError
+          ? err.message
+          : 'Impossible de générer les suggestions.',
+      );
+    } finally {
+      setSuggestLoading(false);
+    }
+  };
+
+  const handleAdvise = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdviseLoading(true);
+    setAdviseError(null);
+    try {
+      const trimmed = budgetInput.trim();
+      const parsed = trimmed ? Number(trimmed) : null;
+      const res = await api.advisePortfolio(
+        parsed != null && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
+      );
+      setAdvice(res);
+    } catch (err) {
+      setAdviseError(
+        err instanceof ApiError
+          ? err.message
+          : 'Impossible de générer le conseil.',
+      );
+    } finally {
+      setAdviseLoading(false);
+    }
+  };
+
+  const handleSaveAlerts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAlertsSaving(true);
+    setAlertsMsg(null);
+    try {
+      const updated = await api.updateAlerts(alerts);
+      setAlerts(updated);
+      onProfileUpdated({ ...profile, alerts: updated });
+      setAlertsMsg('Paramètres d’alertes enregistrés.');
+    } catch (err) {
+      setAlertsMsg(
+        err instanceof ApiError ? err.message : 'Erreur lors de la sauvegarde.',
+      );
+    } finally {
+      setAlertsSaving(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setProfileSaving(true);
+    setProfileMsg(null);
+    try {
+      const updated = await api.updateProfile({
+        name: name.trim(),
+        strategy: strategy.trim(),
+        max_position_pct: Number(maxPosPct),
+        base_currency: baseCurrency.trim() || null,
+      });
+      onProfileUpdated(updated);
+      setProfileMsg('Profil et stratégie mis à jour.');
+    } catch (err) {
+      setProfileMsg(
+        err instanceof ApiError ? err.message : 'Erreur lors de la mise à jour.',
+      );
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await api.logout();
+    onLoggedOut();
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
+            Conseils &amp; Réglages
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
+            Diversification IA, plan d&apos;action, alertes passives et stratégie.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#EF4444]/15 text-[#EF4444] border border-[#EF4444]/30 hover:bg-[#EF4444]/25"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          Déconnexion
+        </button>
+      </div>
+
+      {/* Section Suggest */}
+      <section className="card-surface p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Lightbulb className="w-4 h-4 text-[#F59E0B]" />
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+              Idées de diversification (3 titres)
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={handleSuggest}
+            disabled={suggestLoading}
+            className="px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            {suggestLoading ? 'Génération…' : 'Générer 3 idées'}
+          </button>
+        </div>
+
+        {suggestError && (
+          <p className="text-xs text-[#EF4444]">{suggestError}</p>
+        )}
+
+        {suggestions && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {suggestions.ideas.map((idea) => (
+              <button
+                key={idea.symbol}
+                type="button"
+                onClick={() => onSelectSymbol(idea.symbol)}
+                className="text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-1.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-sm">{idea.symbol}</span>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6366F1]/15 text-[#6366F1]">
+                    {idea.sector}
+                  </span>
+                </div>
+                <div className="text-xs font-medium text-slate-600 dark:text-[#94A3B8]">
+                  {idea.name}
+                </div>
+                <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
+                  {idea.rationale}
+                </p>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Section Advise */}
+      <section className="card-surface p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <Compass className="w-4 h-4 text-[#6366F1]" />
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+            Diagnostic &amp; Plan d&apos;action
+          </h2>
+        </div>
+
+        <form onSubmit={handleAdvise} className="flex flex-wrap gap-2 items-center">
+          <input
+            type="number"
+            min="1"
+            step="any"
+            value={budgetInput}
+            onChange={(e) => setBudgetInput(e.target.value)}
+            placeholder={`Budget optionnel (${profile.base_currency ?? 'EUR'})`}
+            className="input-surface px-3.5 py-2 text-sm tabular-nums w-60"
+          />
+          <button
+            type="submit"
+            disabled={adviseLoading}
+            className="px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            {adviseLoading ? 'Analyse…' : 'Lancer le diagnostic'}
+          </button>
+        </form>
+
+        {adviseError && <p className="text-xs text-[#EF4444]">{adviseError}</p>}
+
+        {advice && (
+          <div className="space-y-4 pt-2">
+            <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06]">
+              <p className="text-sm leading-relaxed">{advice.diagnosis}</p>
+            </div>
+            <div className="space-y-2.5">
+              {advice.recommendations.map((rec) => (
+                <button
+                  key={rec.symbol}
+                  type="button"
+                  onClick={() => onSelectSymbol(rec.symbol)}
+                  className="w-full text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-1"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                          ACTION_BADGE[rec.action] ?? 'bg-slate-200 dark:bg-white/10'
+                        }`}
+                      >
+                        {rec.action}
+                      </span>
+                      <span className="font-bold text-sm">{rec.symbol}</span>
+                      <span className="text-xs text-slate-500 dark:text-[#94A3B8]">
+                        {rec.name} · {rec.sector}
+                      </span>
+                    </div>
+                    {rec.allocation_pct != null && (
+                      <span className="text-xs font-semibold tabular-nums text-[#6366F1]">
+                        {rec.allocation_pct.toFixed(1)} % du budget
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
+                    {rec.rationale}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Alertes passives + Profil */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <form onSubmit={handleSaveAlerts} className="card-surface p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-[#10B981]" />
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+              Alertes passives
+            </h2>
+          </div>
+
+          <label className="flex items-center justify-between text-sm">
+            <span>Activer les alertes</span>
+            <input
+              type="checkbox"
+              checked={alerts.enabled}
+              onChange={(e) => setAlerts({ ...alerts, enabled: e.target.checked })}
+              className="h-4 w-4 accent-[#6366F1]"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-sm">
+            <span>Alerter en cas de surpondération</span>
+            <input
+              type="checkbox"
+              checked={alerts.notify_overweight}
+              onChange={(e) =>
+                setAlerts({ ...alerts, notify_overweight: e.target.checked })
+              }
+              className="h-4 w-4 accent-[#6366F1]"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+                Delta score (/100)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={alerts.score_delta_threshold}
+                onChange={(e) =>
+                  setAlerts({ ...alerts, score_delta_threshold: Number(e.target.value) })
+                }
+                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+                Variation cours (%)
+              </label>
+              <input
+                type="number"
+                min={0.5}
+                max={100}
+                step="0.5"
+                value={alerts.price_change_pct_threshold}
+                onChange={(e) =>
+                  setAlerts({
+                    ...alerts,
+                    price_change_pct_threshold: Number(e.target.value),
+                  })
+                }
+                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+                Marge 52 sem. (%)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={50}
+                step="0.5"
+                value={alerts.near_52w_margin_pct}
+                onChange={(e) =>
+                  setAlerts({ ...alerts, near_52w_margin_pct: Number(e.target.value) })
+                }
+                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+                Cooldown (heures)
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={alerts.cooldown_hours}
+                onChange={(e) =>
+                  setAlerts({ ...alerts, cooldown_hours: Number(e.target.value) })
+                }
+                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+          </div>
+
+          {alertsMsg && <p className="text-xs text-[#10B981]">{alertsMsg}</p>}
+
+          <button
+            type="submit"
+            disabled={alertsSaving}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {alertsSaving ? 'Enregistrement…' : 'Enregistrer les alertes'}
+          </button>
+        </form>
+
+        <form onSubmit={handleSaveProfile} className="card-surface p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Settings className="w-4 h-4 text-[#6366F1]" />
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+              Stratégie &amp; Profil
+            </h2>
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+              Nom
+            </label>
+            <input
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="input-surface w-full px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+              Stratégie
+            </label>
+            <textarea
+              rows={2}
+              required
+              value={strategy}
+              onChange={(e) => setStrategy(e.target.value)}
+              className="input-surface w-full px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+                Exposition max (%)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                step="0.5"
+                value={maxPosPct}
+                onChange={(e) => setMaxPosPct(e.target.value)}
+                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+                Devise
+              </label>
+              <select
+                value={baseCurrency}
+                onChange={(e) => setBaseCurrency(e.target.value)}
+                className="input-surface w-full px-3 py-2 text-sm"
+              >
+                <option value="EUR">EUR</option>
+                <option value="USD">USD</option>
+                <option value="GBP">GBP</option>
+                <option value="CHF">CHF</option>
+              </select>
+            </div>
+          </div>
+
+          {profile.telegram_chat_id && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700/60 bg-slate-50 dark:bg-slate-800/40 px-3 py-2 text-xs text-slate-600 dark:text-[#94A3B8]">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
+                Telegram lié
+              </span>{' '}
+              — Chat ID :{' '}
+              <span className="font-mono">{profile.telegram_chat_id}</span>
+            </div>
+          )}
+
+          {profileMsg && <p className="text-xs text-[#10B981]">{profileMsg}</p>}
+
+          <button
+            type="submit"
+            disabled={profileSaving}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {profileSaving ? 'Mise à jour…' : 'Mettre à jour le profil'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};

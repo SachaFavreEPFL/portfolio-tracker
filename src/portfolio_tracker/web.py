@@ -2,22 +2,39 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import inspect
 import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol, TextIO, cast
+from urllib.parse import urlsplit
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, status
-from fastapi.responses import JSONResponse
+from fastapi import (
+    BackgroundTasks,
+    Body,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from portfolio_tracker._evaluation import (
     collect_profile_symbols,
@@ -31,18 +48,24 @@ from portfolio_tracker.alerts import (
     format_alerts_messages,
 )
 from portfolio_tracker.contracts import (
+    AlertSettings,
     AlertStateStore,
     CatalogEntry,
     MarketDataProvider,
+    PortfolioPosition,
     PortfolioProfile,
+    PortfolioSnapshot,
     PortfolioStore,
     PortfolioValuation,
+    PreferencesConfig,
     StockAdvisor,
     StockCatalogStore,
     StockData,
     StockEvaluation,
     StockEvaluator,
     StockSuggester,
+    SuggestPositionContext,
+    normalize_symbol,
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
 from portfolio_tracker.gcs_catalog import (
@@ -51,7 +74,7 @@ from portfolio_tracker.gcs_catalog import (
     is_catalog_entry_fresh,
     resolve_catalog_max_age,
 )
-from portfolio_tracker.gcs_store import create_portfolio_store
+from portfolio_tracker.gcs_store import GcsPreconditionError, create_portfolio_store
 from portfolio_tracker.market_data import (
     MarketDataError,
     StockNotFoundError,
@@ -81,8 +104,28 @@ CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR = "PORTFOLIO_CATALOG_MAX_AGE_DAYS"
 CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR = "PORTFOLIO_CATALOG_PRICE_DELTA_PCT"
 CATALOG_GEMINI_MAX_AGE_DAYS = 7
 CATALOG_GEMINI_PRICE_DELTA_PCT = 5.0
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' https://accounts.google.com/gsi/client; "
+    "frame-src https://accounts.google.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "connect-src 'self' https://accounts.google.com; "
+    "img-src 'self' data:; "
+    "frame-ancestors 'none'"
+)
 AI_COOLDOWN_SECONDS_ENV_VAR = "PORTFOLIO_AI_COOLDOWN_SECONDS"
 DEFAULT_AI_COOLDOWN_SECONDS = 30.0
+GOOGLE_OAUTH_CLIENT_ID_ENV_VAR = "GOOGLE_OAUTH_CLIENT_ID"
+PWA_SESSION_SECRET_ENV_VAR = "PWA_SESSION_SECRET"
+PWA_INVITE_CODE_ENV_VAR = "PWA_INVITE_CODE"
+PWA_MAX_PROFILES_ENV_VAR = "PWA_MAX_PROFILES"
+DEFAULT_PWA_MAX_PROFILES = 5
+PWA_SESSION_COOKIE_NAME = "pt_session"
+PWA_SESSION_TTL_SECONDS = 7 * 24 * 3600
+PORTFOLIO_FRONTEND_DIR_ENV_VAR = "PORTFOLIO_FRONTEND_DIR"
+ZERO_SHARES_EPSILON = 1e-9
+MAX_OPTIMISTIC_SAVE_RETRIES = 3
 
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 MAX_PROCESSED_UPDATE_IDS = 1000
@@ -569,7 +612,7 @@ def _dispatch_refresh_alerts(
     resolved_telegram_client: TelegramMessenger | None = None
 
     for profile in profiles:
-        if not profile.alerts.enabled:
+        if not profile.alerts.enabled or profile.telegram_chat_id is None:
             skipped_count += 1
             continue
 
@@ -617,6 +660,389 @@ def _dispatch_refresh_alerts(
     return {"sent": sent_count, "skipped": skipped_count, "errors": alert_errors}
 
 
+def resolve_pwa_max_profiles(max_profiles: int | None = None) -> int:
+    """Résout le plafond maximal de profils PWA depuis l'argument, l'env ou le défaut."""
+    if max_profiles is not None:
+        if isinstance(max_profiles, bool) or not isinstance(max_profiles, int) or max_profiles <= 0:
+            raise ValueError(
+                f"{PWA_MAX_PROFILES_ENV_VAR} doit être un entier strictement positif "
+                f"(reçu : {max_profiles!r})."
+            )
+        return max_profiles
+
+    raw_max = os.environ.get(PWA_MAX_PROFILES_ENV_VAR, "").strip()
+    if not raw_max:
+        return DEFAULT_PWA_MAX_PROFILES
+    try:
+        parsed = int(raw_max)
+    except ValueError as exc:
+        raise ValueError(
+            f"{PWA_MAX_PROFILES_ENV_VAR} doit être un entier strictement positif "
+            f"(reçu : {raw_max!r})."
+        ) from exc
+    if parsed <= 0:
+        raise ValueError(
+            f"{PWA_MAX_PROFILES_ENV_VAR} doit être un entier strictement positif "
+            f"(reçu : {raw_max!r})."
+        )
+    return parsed
+
+
+def _resolve_frontend_dir(frontend_dir: str | Path | None = None) -> Path | None:
+    """Retourne le dossier de build frontend s'il existe avec index.html, sinon None."""
+    if frontend_dir is not None:
+        candidate = Path(frontend_dir)
+    else:
+        raw_env = os.environ.get(PORTFOLIO_FRONTEND_DIR_ENV_VAR, "").strip()
+        candidate = Path(raw_env) if raw_env else Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    resolved = candidate.resolve()
+    if resolved.is_dir() and (resolved / "index.html").is_file():
+        return resolved
+    return None
+
+
+def _normalize_origin_url(raw_url: str) -> tuple[str, str, int | None] | None:
+    """Extrait (schéma, hôte, port) normalisé d'une URL Origin/Referer, ou None si invalide."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    return (scheme, hostname, port)
+
+
+def _is_same_origin_api_request(request: Request) -> bool:
+    """Vérifie Origin/Referer sur les requêtes mutantes /api/* pour bloquer le CSRF."""
+    if request.method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return True
+    if not request.url.path.startswith("/api/"):
+        return True
+
+    if "origin" in request.headers:
+        candidate_raw = request.headers["origin"]
+    elif "referer" in request.headers:
+        candidate_raw = request.headers["referer"]
+    else:
+        return True
+
+    candidate_origin = _normalize_origin_url(candidate_raw)
+    if candidate_origin is None:
+        return False
+
+    forwarded_proto = (
+        request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    )
+    expected_scheme = forwarded_proto or request.url.scheme.lower()
+    forwarded_host = (
+        request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip().lower()
+    )
+    host_header = request.headers.get("host", "").split(",", 1)[0].strip().lower()
+    expected_host = forwarded_host or host_header or (request.url.netloc or "").lower()
+    expected_origin = _normalize_origin_url(f"{expected_scheme}://{expected_host}")
+    if expected_origin is None:
+        return False
+    return candidate_origin == expected_origin
+
+
+def _is_secure_cookie_request(request: Request) -> bool:
+    """Détermine si le cookie de session doit porter l'attribut Secure (True hors localhost)."""
+    forwarded_proto = (
+        request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    )
+    if forwarded_proto == "https" or request.url.scheme == "https":
+        return True
+    hostname = (request.url.hostname or "").strip().lower()
+    if hostname in {"localhost", "127.0.0.1", "::1", "testserver", ""}:
+        return False
+    return True
+
+
+def _sign_session_token(
+    profile_id: str,
+    secret: str,
+    *,
+    now: float | None = None,
+    ttl_seconds: int = PWA_SESSION_TTL_SECONDS,
+) -> str:
+    """Signe un jeton de session HMAC-SHA256 contenant l'identifiant de profil et son expiration."""
+    issued_at = int(time.time() if now is None else now)
+    payload = json.dumps(
+        {"pid": profile_id, "exp": issued_at + ttl_seconds},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        payload_b64.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+    return f"{payload_b64}.{sig_b64}"
+
+
+def _verify_session_token(
+    token: str,
+    secret: str,
+    *,
+    now: float | None = None,
+) -> str | None:
+    """Vérifie la signature HMAC-SHA256 et l'expiration d'un jeton de session."""
+    if not token or not secret or "." not in token:
+        return None
+    payload_b64, _, sig_b64 = token.partition(".")
+    if not payload_b64 or not sig_b64:
+        return None
+    expected_sig = hmac.new(
+        secret.encode("utf-8"),
+        payload_b64.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected_sig).rstrip(b"=").decode("ascii")
+    if not _constant_time_equals(sig_b64, expected_b64):
+        return None
+    try:
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(decoded.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    exp = data.get("exp")
+    if not isinstance(pid, str) or not pid.strip():
+        return None
+    if isinstance(exp, bool) or not isinstance(exp, int):
+        return None
+    current_ts = int(time.time() if now is None else now)
+    if exp <= current_ts:
+        return None
+    return pid
+
+
+def _generate_unique_profile_id(name: str, email: str, existing_ids: set[str]) -> str:
+    """Génère un identifiant slug unique côté serveur pour un nouveau profil."""
+    raw_base = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    if not raw_base:
+        raw_base = re.sub(r"[^a-z0-9]+", "-", email.split("@", 1)[0].lower()).strip("-")
+    base = (raw_base or "user")[:32].strip("-") or "user"
+    if base not in existing_ids:
+        return base
+    suffix = 2
+    while f"{base}-{suffix}" in existing_ids:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def _serialize_profile(profile: PortfolioProfile) -> dict[str, Any]:
+    """Sérialise un profil sans exposer les autres profils ni les données internes."""
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "email": profile.email,
+        "telegram_chat_id": profile.telegram_chat_id,
+        "strategy": profile.strategy,
+        "max_position_pct": profile.max_position_pct,
+        "base_currency": profile.base_currency,
+        "alerts": profile.alerts.model_dump(mode="json"),
+    }
+
+
+def _serialize_catalog_eval_summary(entry: CatalogEntry | None) -> dict[str, Any] | None:
+    """Sérialise le résumé d'évaluation catalogue pour les listes de positions."""
+    if entry is None:
+        return None
+    return {
+        "verdict": entry.evaluation.verdict,
+        "score": entry.evaluation.score,
+        "breakdown": (
+            entry.evaluation.breakdown.model_dump(mode="json")
+            if entry.evaluation.breakdown is not None
+            else None
+        ),
+        "comment": entry.evaluation.comment,
+        "summary": entry.evaluation.summary,
+        "updated_at": entry.updated_at.isoformat(),
+    }
+
+
+class _GoogleAuthRequest(BaseModel):
+    id_token: str
+
+    @field_validator("id_token", mode="before")
+    @classmethod
+    def _require_token(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("id_token ne peut pas être vide.")
+        return value.strip()
+
+
+class _RegisterRequest(BaseModel):
+    id_token: str
+    name: str = Field(max_length=80)
+    strategy: str = Field(max_length=500)
+    max_position_pct: float = Field(default=25.0, gt=0, le=100)
+    base_currency: str | None = None
+    invite_code: str | None = None
+
+    @field_validator("id_token", "name", "strategy", mode="before")
+    @classmethod
+    def _require_non_empty(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Ce champ ne peut pas être vide.")
+        return value.strip()
+
+    @field_validator("max_position_pct", mode="before")
+    @classmethod
+    def _reject_bool_pct(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_position_pct doit être un nombre.")
+        return value
+
+
+class _PositionTradeRequest(BaseModel):
+    symbol: str
+    quantity: float = Field(gt=0)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _validate_sym(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _validate_qty(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("quantity doit être un nombre strictement positif.")
+        if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+            raise ValueError("quantity doit être un nombre fini.")
+        return value
+
+
+class _WatchRequest(BaseModel):
+    symbol: str
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _validate_sym(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+
+class _AdviseRequest(BaseModel):
+    budget_amount: float | None = Field(default=None, gt=0)
+
+    @field_validator("budget_amount", mode="before")
+    @classmethod
+    def _validate_budget(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("budget_amount doit être un nombre.")
+        if isinstance(value, (int, float)) and not math.isfinite(float(value)):
+            raise ValueError("budget_amount doit être un nombre fini.")
+        return value
+
+
+class _ProfileUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    strategy: str | None = Field(default=None, max_length=500)
+    max_position_pct: float | None = Field(default=None, gt=0, le=100)
+    base_currency: str | None = None
+
+    @field_validator("name", "strategy", mode="before")
+    @classmethod
+    def _require_non_empty_if_provided(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Ce champ ne peut pas être vide.")
+        return value.strip()
+
+    @field_validator("max_position_pct", mode="before")
+    @classmethod
+    def _reject_bool_pct(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("max_position_pct doit être un nombre.")
+        return value
+
+
+class _AlertSettingsUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    score_delta_threshold: int | None = Field(default=None, ge=1, le=100)
+    price_change_pct_threshold: float | None = Field(default=None, gt=0, le=100)
+    near_52w_margin_pct: float | None = Field(default=None, ge=0, le=50)
+    cooldown_hours: int | None = Field(default=None, ge=0)
+    notify_overweight: bool | None = None
+
+    @field_validator(
+        "score_delta_threshold",
+        "price_change_pct_threshold",
+        "near_52w_margin_pct",
+        "cooldown_hours",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_numbers(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Ce paramètre doit être un nombre.")
+        return value
+
+
+class _ProfileAiCooldown:
+    """Limiteur de débit IA thread-safe isolé par identifiant de profil."""
+
+    def __init__(
+        self,
+        get_cooldown_seconds: Callable[[], float],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._get_cooldown_seconds = get_cooldown_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._in_flight: set[str] = set()
+        self._last_call: dict[str, float] = {}
+
+    def acquire(self, profile_id: str) -> float | None:
+        """Tente de réserver un créneau IA ; retourne le délai d'attente en secondes si refusé."""
+        cooldown = self._get_cooldown_seconds()
+        now = self._clock()
+        with self._lock:
+            if profile_id in self._in_flight:
+                return max(1.0, cooldown)
+            if cooldown > 0:
+                last = self._last_call.get(profile_id)
+                if last is not None:
+                    elapsed = now - last
+                    if elapsed < cooldown:
+                        return max(1.0, cooldown - elapsed)
+            self._in_flight.add(profile_id)
+            return None
+
+    def release(self, profile_id: str, *, record_success: bool) -> None:
+        now = self._clock()
+        with self._lock:
+            self._in_flight.discard(profile_id)
+            if record_success:
+                self._last_call[profile_id] = now
+
+
 def create_app(
     *,
     store: PortfolioStore | None = None,
@@ -638,6 +1064,11 @@ def create_app(
     ai_cooldown_seconds: float | None = None,
     enable_docs: bool | None = None,
     webhook_background_eval: bool | None = None,
+    google_oauth_client_id: str | None = None,
+    pwa_session_secret: str | None = None,
+    pwa_invite_code: str | None = None,
+    pwa_max_profiles: int | None = None,
+    frontend_dir: str | Path | None = None,
     max_webhook_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
     max_processed_update_ids: int = MAX_PROCESSED_UPDATE_IDS,
 ) -> FastAPI:
@@ -654,6 +1085,26 @@ def create_app(
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+
+    @application.middleware("http")
+    async def add_security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        """Applique la protection CSRF sur /api/* et ajoute les en-têtes de sécurité HTTP."""
+        if not _is_same_origin_api_request(request):
+            response: Response = JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"detail": "Origine de requête non autorisée."},
+            )
+        else:
+            response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        return response
 
     cached_store: PortfolioStore | None = store
     cached_catalog_store: StockCatalogStore | None = catalog_store
@@ -1571,15 +2022,16 @@ def create_app(
                             break
                         telegram_symbol_errors.append((symbol, format_safe_symbol_error(exc)))
 
-                _send_portfolio_report_with_errors(
-                    resolved_telegram_client,
-                    profile.telegram_chat_id,
-                    profile,
-                    valuation,
-                    evaluations,
-                    errors=telegram_symbol_errors,
-                    fatal_error=fatal_eval_error,
-                )
+                if profile.telegram_chat_id is not None:
+                    _send_portfolio_report_with_errors(
+                        resolved_telegram_client,
+                        profile.telegram_chat_id,
+                        profile,
+                        valuation,
+                        evaluations,
+                        errors=telegram_symbol_errors,
+                        fatal_error=fatal_eval_error,
+                    )
                 succeeded_count += 1
                 profile_results.append(
                     {
@@ -1625,6 +2077,1007 @@ def create_app(
                 content=payload,
             )
         return payload
+
+    # ------------------------------------------------------------------
+    # API REST PWA (/api/*) & Auth Google Sign-In
+    # ------------------------------------------------------------------
+    ai_cooldown = _ProfileAiCooldown(_get_ai_cooldown_seconds)
+
+    def _get_google_oauth_client_id() -> str:
+        if google_oauth_client_id is not None:
+            return google_oauth_client_id.strip()
+        return os.environ.get(GOOGLE_OAUTH_CLIENT_ID_ENV_VAR, "").strip()
+
+    def _get_pwa_session_secret() -> str:
+        if pwa_session_secret is not None:
+            return pwa_session_secret.strip()
+        return os.environ.get(PWA_SESSION_SECRET_ENV_VAR, "").strip()
+
+    def _get_pwa_invite_code() -> str:
+        if pwa_invite_code is not None:
+            return pwa_invite_code.strip()
+        return os.environ.get(PWA_INVITE_CODE_ENV_VAR, "").strip()
+
+    def _get_pwa_max_profiles() -> int:
+        return resolve_pwa_max_profiles(pwa_max_profiles)
+
+    def _verify_google_id_token(raw_token: str) -> str:
+        client_id = _get_google_oauth_client_id()
+        if not client_id:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentification Google non configurée.",
+            )
+        verifier = oidc_verifier or _verify_google_oidc_token
+        try:
+            claims = verifier(raw_token, client_id)
+        except Exception as exc:
+            logger.warning("Jeton Google Sign-In refusé (%s).", type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Jeton Google invalide ou expiré.",
+            ) from exc
+
+        issuer = claims.get("iss")
+        email = claims.get("email")
+        email_verified = claims.get("email_verified")
+        if (
+            (issuer is not None and issuer not in _GOOGLE_OIDC_ISSUERS)
+            or email_verified is not True
+            or not isinstance(email, str)
+            or not email.strip()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Adresse e-mail Google non vérifiée ou invalide.",
+            )
+        return email.strip().lower()
+
+    def _set_session_cookie(response: Response, request: Request, profile_id: str) -> None:
+        secret = _get_pwa_session_secret()
+        if not secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Secret de session PWA non configuré.",
+            )
+        signed = _sign_session_token(profile_id, secret)
+        response.set_cookie(
+            key=PWA_SESSION_COOKIE_NAME,
+            value=signed,
+            max_age=PWA_SESSION_TTL_SECONDS,
+            httponly=True,
+            secure=_is_secure_cookie_request(request),
+            samesite="lax",
+            path="/",
+        )
+
+    def _get_authenticated_profile(request: Request) -> PortfolioProfile:
+        secret = _get_pwa_session_secret()
+        cookie_token = request.cookies.get(PWA_SESSION_COOKIE_NAME, "")
+        if not secret or not cookie_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentification requise.",
+            )
+        profile_id = _verify_session_token(cookie_token, secret)
+        if profile_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session invalide ou expirée.",
+            )
+        try:
+            config, _ = _get_store().load_preferences()
+        except Exception as exc:
+            logger.error("Impossible de charger preferences.json (%s) : %s", type(exc).__name__, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stockage des préférences indisponible.",
+            ) from exc
+
+        profile = next((item for item in config.profiles if item.id == profile_id), None)
+        if profile is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Profil introuvable pour cette session.",
+            )
+        return profile
+
+    def _mutate_authenticated_profile(
+        profile_id: str,
+        mutate: Callable[[PortfolioProfile, PreferencesConfig], PortfolioProfile],
+        *,
+        action_label: str,
+    ) -> PortfolioProfile:
+        store_instance = _get_store()
+        for attempt in range(MAX_OPTIMISTIC_SAVE_RETRIES + 1):
+            try:
+                config, version_token = store_instance.load_preferences()
+            except Exception as exc:
+                logger.error(
+                    "Erreur de chargement preferences.json (%s) : %s",
+                    action_label,
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Impossible de charger les préférences.",
+                ) from exc
+
+            current_profile = next((item for item in config.profiles if item.id == profile_id), None)
+            if current_profile is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Profil introuvable pour cette session.",
+                )
+
+            updated_profile = mutate(current_profile, config)
+            new_profiles = [
+                updated_profile if item.id == profile_id else item for item in config.profiles
+            ]
+            try:
+                updated_config = PreferencesConfig(profiles=new_profiles)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                ) from exc
+
+            try:
+                store_instance.save_preferences(updated_config, version_token=version_token)
+                return updated_profile
+            except GcsPreconditionError as exc:
+                if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
+                    logger.error(
+                        "Conflit GCS persistant après %s (%s).",
+                        action_label,
+                        exc,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflit concurrentiel lors de la sauvegarde. Réessayez.",
+                    ) from exc
+                continue
+            except Exception as exc:
+                logger.error("Erreur lors de la sauvegarde (%s) : %s", action_label, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Impossible d'enregistrer les modifications.",
+                ) from exc
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Conflit concurrentiel lors de la sauvegarde.",
+        )
+
+    def _get_catalog_entry_safe(symbol: str) -> CatalogEntry | None:
+        try:
+            return _get_catalog_store().get_entry(symbol)
+        except Exception as exc:
+            logger.warning(
+                "Lecture catalogue impossible pour %s (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
+    def _build_api_advice_context(
+        profile: PortfolioProfile,
+        *,
+        include_analysis: bool,
+    ) -> tuple[list[SuggestPositionContext], list[SuggestPositionContext]]:
+        held_positions = [
+            pos for pos in profile.snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON
+        ]
+        watchlist_positions = [
+            pos for pos in profile.snapshot.positions if pos.shares < ZERO_SHARES_EPSILON
+        ]
+
+        catalog_entries: dict[str, CatalogEntry | None] = {}
+        cached_stocks: dict[str, StockData] = {}
+        for pos in profile.snapshot.positions:
+            sym = pos.symbol.strip().upper()
+            entry = _get_catalog_entry_safe(sym)
+            catalog_entries[sym] = entry
+            if entry is not None:
+                cached_stocks[sym] = entry.stock
+
+        weights_by_symbol: dict[str, float] = {}
+        if held_positions:
+            held_profile = profile.model_copy(
+                update={
+                    "snapshot": profile.snapshot.model_copy(update={"positions": held_positions})
+                }
+            )
+            provider = _CatalogBackedMarketDataProvider(cached_stocks, _get_market_data())
+            try:
+                valuation = valuate_portfolio(held_profile, provider)
+            except Exception as exc:
+                logger.warning(
+                    "Valorisation impossible pour contexte IA (%s) : %s",
+                    profile.id,
+                    exc,
+                )
+            else:
+                weights_by_symbol = {
+                    line.symbol.strip().upper(): line.weight_pct for line in valuation.lines
+                }
+
+        def _make_ctx(pos: PortfolioPosition, weight_pct: float | None) -> SuggestPositionContext:
+            sym = pos.symbol.strip().upper()
+            entry = catalog_entries.get(sym)
+            stock = entry.stock if entry is not None else cached_stocks.get(sym)
+            return SuggestPositionContext(
+                symbol=sym,
+                weight_pct=weight_pct,
+                sector=stock.sector if stock is not None else None,
+                country=stock.country if stock is not None else None,
+                currency=stock.currency if stock is not None else None,
+                score=entry.evaluation.score if entry is not None else None,
+                verdict=(
+                    entry.evaluation.verdict if (include_analysis and entry is not None) else None
+                ),
+                summary=(
+                    entry.evaluation.summary if (include_analysis and entry is not None) else None
+                ),
+            )
+
+        return (
+            [_make_ctx(p, weights_by_symbol.get(p.symbol.strip().upper())) for p in held_positions],
+            [_make_ctx(p, None) for p in watchlist_positions],
+        )
+
+    @application.get("/api/auth/config")
+    def api_auth_config() -> dict[str, str | None]:
+        """Retourne la configuration OAuth publique nécessaire au frontend."""
+        return {"google_client_id": _get_google_oauth_client_id() or None}
+
+    @application.post("/api/auth/google")
+    def api_auth_google(
+        payload: _GoogleAuthRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        """Authentifie un utilisateur via Google Sign-In et pose un cookie HttpOnly si inscrit."""
+        token_email = _verify_google_id_token(payload.id_token)
+        try:
+            config, _ = _get_store().load_preferences()
+        except Exception as exc:
+            logger.error("Impossible de charger preferences.json (%s) : %s", type(exc).__name__, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stockage des préférences indisponible.",
+            ) from exc
+
+        profile = next((item for item in config.profiles if item.email == token_email), None)
+        if profile is None:
+            return {"status": "needs_registration", "email": token_email}
+
+        _set_session_cookie(response, request, profile.id)
+        return {"status": "authenticated", "profile": _serialize_profile(profile)}
+
+    @application.post("/api/auth/register", status_code=status.HTTP_201_CREATED)
+    def api_auth_register(
+        payload: _RegisterRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        """Crée un profil PWA vérifié par Google Sign-In avec code d'invitation et plafond."""
+        token_email = _verify_google_id_token(payload.id_token)
+
+        expected_invite = _get_pwa_invite_code()
+        if not expected_invite and os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Inscription fermée : code d'invitation non configuré.",
+            )
+        if expected_invite:
+            provided_invite = (payload.invite_code or "").strip()
+            if not provided_invite or not _constant_time_equals(provided_invite, expected_invite):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Code d'invitation invalide.",
+                )
+
+        try:
+            max_profiles = _get_pwa_max_profiles()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
+
+        store_instance = _get_store()
+        created_profile: PortfolioProfile | None = None
+        for attempt in range(MAX_OPTIMISTIC_SAVE_RETRIES + 1):
+            try:
+                config, version_token = store_instance.load_preferences()
+            except Exception as exc:
+                logger.error("Erreur chargement preferences.json (register) : %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
+
+            if any(item.email == token_email for item in config.profiles):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Un profil existe déjà pour cette adresse e-mail.",
+                )
+            if len(config.profiles) >= max_profiles:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Nombre maximal de profils atteint.",
+                )
+
+            existing_ids = {item.id for item in config.profiles}
+            new_id = _generate_unique_profile_id(payload.name, token_email, existing_ids)
+            try:
+                candidate = PortfolioProfile(
+                    id=new_id,
+                    name=payload.name,
+                    email=token_email,
+                    telegram_chat_id=None,
+                    strategy=payload.strategy,
+                    max_position_pct=payload.max_position_pct,
+                    base_currency=payload.base_currency,
+                    alerts=AlertSettings(),
+                    snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
+                )
+                updated_config = PreferencesConfig(profiles=[*config.profiles, candidate])
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+
+            try:
+                store_instance.save_preferences(updated_config, version_token=version_token)
+                created_profile = candidate
+                break
+            except GcsPreconditionError as exc:
+                if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
+                    logger.error("Conflit GCS persistant lors de l'inscription : %s", exc)
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Conflit concurrentiel lors de la création du compte. Réessayez.",
+                    ) from exc
+                continue
+            except Exception as exc:
+                logger.error("Erreur lors de la sauvegarde (register) : %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Impossible de créer le profil.",
+                ) from exc
+
+        assert created_profile is not None
+        _set_session_cookie(response, request, created_profile.id)
+        return {"status": "authenticated", "profile": _serialize_profile(created_profile)}
+
+    @application.post("/api/auth/logout")
+    def api_auth_logout(request: Request, response: Response) -> dict[str, str]:
+        """Supprime le cookie de session PWA."""
+        response.delete_cookie(
+            key=PWA_SESSION_COOKIE_NAME,
+            httponly=True,
+            secure=_is_secure_cookie_request(request),
+            samesite="lax",
+            path="/",
+        )
+        return {"status": "logged_out"}
+
+    @application.get("/api/me")
+    def api_me(profile: PortfolioProfile = Depends(_get_authenticated_profile)) -> dict[str, Any]:
+        """Retourne le profil authentifié courant."""
+        return _serialize_profile(profile)
+
+    @application.get("/api/portfolio")
+    def api_portfolio(
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Retourne la valorisation déterministe, les positions, la watchlist et le catalogue."""
+        catalog_entries: dict[str, CatalogEntry | None] = {}
+        resolved_stocks: dict[str, StockData] = {}
+        for pos in profile.snapshot.positions:
+            sym = pos.symbol.strip().upper()
+            entry = _get_catalog_entry_safe(sym)
+            catalog_entries[sym] = entry
+            if entry is not None:
+                resolved_stocks[sym] = entry.stock
+
+        held_positions = [
+            pos for pos in profile.snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON
+        ]
+        watchlist_positions = [
+            pos for pos in profile.snapshot.positions if pos.shares < ZERO_SHARES_EPSILON
+        ]
+
+        market_provider = _get_market_data()
+        for pos in held_positions:
+            sym = pos.symbol.strip().upper()
+            if sym in resolved_stocks:
+                stock = resolved_stocks[sym]
+                if stock.price is not None and math.isfinite(stock.price) and stock.price >= 0:
+                    continue
+            try:
+                fresh_stock = market_provider.get(sym)
+            except Exception as exc:
+                logger.warning("Cours indisponible pour %s (api_portfolio) : %s", sym, exc)
+                continue
+            if (
+                fresh_stock.price is not None
+                and math.isfinite(fresh_stock.price)
+                and fresh_stock.price >= 0
+            ):
+                resolved_stocks[sym] = fresh_stock
+
+        valid_held = [
+            pos for pos in held_positions if pos.symbol.strip().upper() in resolved_stocks
+        ]
+        valuation: PortfolioValuation | None = None
+        if valid_held or not held_positions:
+            valuation_profile = profile.model_copy(
+                update={
+                    "snapshot": profile.snapshot.model_copy(update={"positions": valid_held})
+                }
+            )
+            try:
+                valuation = valuate_portfolio(
+                    valuation_profile,
+                    _CatalogBackedMarketDataProvider(resolved_stocks, market_provider),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Valorisation impossible pour %s (api_portfolio) : %s",
+                    profile.id,
+                    exc,
+                )
+
+        lines_by_symbol = (
+            {line.symbol.strip().upper(): line for line in valuation.lines}
+            if valuation is not None
+            else {}
+        )
+
+        positions_out: list[dict[str, Any]] = []
+        for pos in held_positions:
+            sym = pos.symbol.strip().upper()
+            entry = catalog_entries.get(sym)
+            pos_stock: StockData | None = resolved_stocks.get(sym) or (
+                entry.stock if entry is not None else None
+            )
+            line = lines_by_symbol.get(sym)
+            positions_out.append(
+                {
+                    "symbol": sym,
+                    "name": pos_stock.name if pos_stock is not None else sym,
+                    "shares": pos.shares,
+                    "avg_cost": pos.avg_cost,
+                    "price": (
+                        line.price
+                        if line is not None
+                        else (pos_stock.price if pos_stock is not None else None)
+                    ),
+                    "currency": pos_stock.currency if pos_stock is not None else None,
+                    "market_value": line.market_value if line is not None else None,
+                    "weight_pct": line.weight_pct if line is not None else None,
+                    "exceeds_max_weight": line.exceeds_max_weight if line is not None else False,
+                    "sector": pos_stock.sector if pos_stock is not None else None,
+                    "evaluation": _serialize_catalog_eval_summary(entry),
+                }
+            )
+
+        watchlist_out: list[dict[str, Any]] = []
+        for pos in watchlist_positions:
+            sym = pos.symbol.strip().upper()
+            entry = catalog_entries.get(sym)
+            watch_stock: StockData | None = resolved_stocks.get(sym) or (
+                entry.stock if entry is not None else None
+            )
+            watchlist_out.append(
+                {
+                    "symbol": sym,
+                    "name": watch_stock.name if watch_stock is not None else sym,
+                    "shares": 0.0,
+                    "price": watch_stock.price if watch_stock is not None else None,
+                    "currency": watch_stock.currency if watch_stock is not None else None,
+                    "sector": watch_stock.sector if watch_stock is not None else None,
+                    "evaluation": _serialize_catalog_eval_summary(entry),
+                }
+            )
+
+        return {
+            "profile_id": profile.id,
+            "total_equity_value": valuation.total_equity_value if valuation is not None else 0.0,
+            "cash": valuation.cash if valuation is not None else profile.snapshot.cash,
+            "total_value": valuation.total_value if valuation is not None else profile.snapshot.cash,
+            "currency": valuation.currency if valuation is not None else profile.base_currency,
+            "updated_at": profile.snapshot.updated_at.isoformat(),
+            "positions": positions_out,
+            "watchlist": watchlist_out,
+        }
+
+    @application.post("/api/positions/buy")
+    def api_positions_buy(
+        payload: _PositionTradeRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Enregistre un achat de titre pour le profil authentifié."""
+        symbol = payload.symbol
+        quantity = payload.quantity
+        result_position: PortfolioPosition | None = None
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            nonlocal result_position
+            new_positions: list[PortfolioPosition] = []
+            updated_existing = False
+            for pos in current.snapshot.positions:
+                if pos.symbol == symbol:
+                    updated = PortfolioPosition(
+                        symbol=pos.symbol,
+                        shares=pos.shares + quantity,
+                        avg_cost=pos.avg_cost,
+                    )
+                    new_positions.append(updated)
+                    result_position = updated
+                    updated_existing = True
+                else:
+                    new_positions.append(pos)
+            if not updated_existing:
+                created = PortfolioPosition(symbol=symbol, shares=quantity)
+                new_positions.append(created)
+                result_position = created
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=new_positions,
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        _mutate_authenticated_profile(profile.id, _apply, action_label="api_buy")
+        assert result_position is not None
+        return {
+            "status": "ok",
+            "message": f"Achat enregistré : +{quantity:g} {symbol}",
+            "position": result_position.model_dump(mode="json"),
+        }
+
+    @application.post("/api/positions/sell")
+    def api_positions_sell(
+        payload: _PositionTradeRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Enregistre une vente de titre pour le profil authentifié."""
+        symbol = payload.symbol
+        quantity = payload.quantity
+        result_position: PortfolioPosition | None = None
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            nonlocal result_position
+            existing = next(
+                (pos for pos in current.snapshot.positions if pos.symbol == symbol),
+                None,
+            )
+            if existing is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Impossible de vendre {symbol} : position absente du portefeuille.",
+                )
+            if existing.shares < ZERO_SHARES_EPSILON:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Impossible de vendre {symbol} : aucune action détenue (en watchlist).",
+                )
+            if quantity > existing.shares:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Quantité insuffisante pour {symbol} (détenu : {existing.shares:g}).",
+                )
+
+            remaining = existing.shares - quantity
+            sold_out = remaining < ZERO_SHARES_EPSILON
+            new_positions: list[PortfolioPosition] = []
+            for pos in current.snapshot.positions:
+                if pos.symbol == symbol:
+                    updated = (
+                        PortfolioPosition(symbol=pos.symbol, shares=0.0, avg_cost=None)
+                        if sold_out
+                        else PortfolioPosition(
+                            symbol=pos.symbol,
+                            shares=remaining,
+                            avg_cost=pos.avg_cost,
+                        )
+                    )
+                    new_positions.append(updated)
+                    result_position = updated
+                else:
+                    new_positions.append(pos)
+
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=new_positions,
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        _mutate_authenticated_profile(profile.id, _apply, action_label="api_sell")
+        assert result_position is not None
+        return {
+            "status": "ok",
+            "message": f"Vente enregistrée : -{quantity:g} {symbol}",
+            "position": result_position.model_dump(mode="json"),
+        }
+
+    @application.post("/api/positions/watch")
+    def api_positions_watch(
+        payload: _WatchRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Ajoute un titre à la watchlist du profil authentifié."""
+        symbol = payload.symbol
+        result_position: PortfolioPosition | None = None
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            nonlocal result_position
+            existing = next(
+                (pos for pos in current.snapshot.positions if pos.symbol == symbol),
+                None,
+            )
+            if existing is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"{symbol} est déjà présent dans votre portefeuille ou watchlist.",
+                )
+            added = PortfolioPosition(symbol=symbol, shares=0.0)
+            result_position = added
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=[*current.snapshot.positions, added],
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        _mutate_authenticated_profile(profile.id, _apply, action_label="api_watch")
+        assert result_position is not None
+        return {
+            "status": "ok",
+            "message": f"{symbol} ajouté à la watchlist.",
+            "position": result_position.model_dump(mode="json"),
+        }
+
+    @application.delete("/api/positions/{symbol}")
+    def api_positions_delete(
+        symbol: str,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, str]:
+        """Retire un titre de la watchlist (interdit si des actions sont détenues)."""
+        try:
+            normalized = normalize_symbol(symbol, field_name="symbol")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            existing = next(
+                (pos for pos in current.snapshot.positions if pos.symbol == normalized),
+                None,
+            )
+            if existing is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"{normalized} absent du portefeuille et de la watchlist.",
+                )
+            if existing.shares >= ZERO_SHARES_EPSILON:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Impossible de retirer {normalized} : vous détenez encore {existing.shares:g} actions.",
+                )
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=[
+                    pos for pos in current.snapshot.positions if pos.symbol != normalized
+                ],
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        _mutate_authenticated_profile(profile.id, _apply, action_label="api_remove")
+        return {
+            "status": "ok",
+            "message": f"{normalized} retiré de la watchlist.",
+            "symbol": normalized,
+        }
+
+    def _acquire_ai_cooldown_or_429(profile_id: str) -> None:
+        wait_seconds = ai_cooldown.acquire(profile_id)
+        if wait_seconds is not None:
+            retry_after = max(1, math.ceil(wait_seconds))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Commande IA en cooldown. Réessayez dans {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    @application.post("/api/eval/{symbol}")
+    def api_eval_symbol(
+        symbol: str,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Évalue un titre (priorité catalogue frais, sinon yfinance + Gemini + cache)."""
+        try:
+            normalized = normalize_symbol(symbol, field_name="symbol")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        now = datetime.now(UTC)
+        max_age = _get_catalog_max_age()
+        existing = _get_catalog_entry_safe(normalized)
+        if existing is not None and is_catalog_entry_fresh(existing, now=now, max_age=max_age):
+            return {
+                "symbol": normalized,
+                "cached": True,
+                "updated_at": existing.updated_at.isoformat(),
+                "stock": existing.stock.model_dump(mode="json"),
+                "evaluation": existing.evaluation.model_dump(mode="json"),
+            }
+
+        try:
+            stock = _get_market_data().get(normalized)
+        except StockNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=format_safe_symbol_error(exc),
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=format_safe_symbol_error(exc),
+            ) from exc
+
+        try:
+            resolved_evaluator = _get_evaluator()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=format_safe_symbol_error(exc),
+            ) from exc
+
+        _acquire_ai_cooldown_or_429(profile.id)
+        record_success = False
+        try:
+            try:
+                evaluation = resolved_evaluator.evaluate(stock)
+            except Exception as exc:
+                status_code = (
+                    status.HTTP_503_SERVICE_UNAVAILABLE
+                    if is_gemini_auth_error(exc)
+                    else status.HTTP_502_BAD_GATEWAY
+                )
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=format_safe_symbol_error(exc),
+                ) from exc
+
+            entry = CatalogEntry(
+                symbol=normalized,
+                stock=stock,
+                evaluation=evaluation,
+                updated_at=now,
+            )
+            try:
+                _get_catalog_store().save_entry(entry)
+            except Exception as exc:
+                logger.warning("Impossible de mettre en cache %s : %s", normalized, exc)
+
+            record_success = True
+            return {
+                "symbol": normalized,
+                "cached": False,
+                "updated_at": entry.updated_at.isoformat(),
+                "stock": entry.stock.model_dump(mode="json"),
+                "evaluation": entry.evaluation.model_dump(mode="json"),
+            }
+        finally:
+            ai_cooldown.release(profile.id, record_success=record_success)
+
+    @application.post("/api/suggest")
+    def api_suggest(
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Génère 3 idées de diversification avec cooldown IA isolé par profil."""
+        try:
+            resolved_suggester = _get_suggester()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=format_safe_symbol_error(exc),
+            ) from exc
+        if resolved_suggester is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Suggestions indisponibles : fournisseur Gemini non configuré.",
+            )
+
+        _acquire_ai_cooldown_or_429(profile.id)
+
+        record_success = False
+        try:
+            held_contexts, watchlist_contexts = _build_api_advice_context(
+                profile, include_analysis=False
+            )
+            try:
+                suggestions = resolved_suggester.suggest_diversification(
+                    held_positions=held_contexts,
+                    watchlist_positions=watchlist_contexts,
+                    strategy=profile.strategy,
+                    max_position_pct=profile.max_position_pct,
+                )
+            except Exception as exc:
+                status_code = (
+                    status.HTTP_503_SERVICE_UNAVAILABLE
+                    if is_gemini_auth_error(exc)
+                    else status.HTTP_502_BAD_GATEWAY
+                )
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=format_safe_symbol_error(exc),
+                ) from exc
+            record_success = True
+            return suggestions.model_dump(mode="json")
+        finally:
+            ai_cooldown.release(profile.id, record_success=record_success)
+
+    @application.post("/api/advise")
+    def api_advise(
+        payload: _AdviseRequest | None = Body(default=None),
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Génère un diagnostic et un plan d'action IA avec cooldown isolé par profil."""
+        try:
+            resolved_advisor = _get_advisor()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=format_safe_symbol_error(exc),
+            ) from exc
+        if resolved_advisor is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Conseils indisponibles : fournisseur Gemini non configuré.",
+            )
+
+        _acquire_ai_cooldown_or_429(profile.id)
+
+        budget_amount = payload.budget_amount if payload is not None else None
+        record_success = False
+        try:
+            held_contexts, watchlist_contexts = _build_api_advice_context(
+                profile, include_analysis=True
+            )
+            try:
+                advice = resolved_advisor.advise_portfolio(
+                    held_positions=held_contexts,
+                    watchlist_positions=watchlist_contexts,
+                    strategy=profile.strategy,
+                    max_position_pct=profile.max_position_pct,
+                    budget_amount=budget_amount,
+                )
+            except Exception as exc:
+                status_code = (
+                    status.HTTP_503_SERVICE_UNAVAILABLE
+                    if is_gemini_auth_error(exc)
+                    else status.HTTP_502_BAD_GATEWAY
+                )
+                raise HTTPException(
+                    status_code=status_code,
+                    detail=format_safe_symbol_error(exc),
+                ) from exc
+            record_success = True
+            return advice.model_dump(mode="json")
+        finally:
+            ai_cooldown.release(profile.id, record_success=record_success)
+
+    @application.patch("/api/profile")
+    def api_profile_update(
+        payload: _ProfileUpdateRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Met à jour les réglages du profil authentifié."""
+        updates = payload.model_dump(exclude_unset=True)
+        if not updates:
+            return _serialize_profile(profile)
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            merged = current.model_dump()
+            merged.update(updates)
+            try:
+                return PortfolioProfile.model_validate(merged)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+
+        updated = _mutate_authenticated_profile(profile.id, _apply, action_label="api_profile")
+        return _serialize_profile(updated)
+
+    @application.patch("/api/profile/alerts")
+    def api_profile_alerts_update(
+        payload: _AlertSettingsUpdateRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Met à jour les paramètres d'alertes passives du profil authentifié."""
+        updates = payload.model_dump(exclude_unset=True)
+        if not updates:
+            return profile.alerts.model_dump(mode="json")
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            merged_alerts = current.alerts.model_dump()
+            merged_alerts.update(updates)
+            try:
+                validated_alerts = AlertSettings.model_validate(merged_alerts)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+            return current.model_copy(update={"alerts": validated_alerts})
+
+        updated = _mutate_authenticated_profile(
+            profile.id, _apply, action_label="api_profile_alerts"
+        )
+        return updated.alerts.model_dump(mode="json")
+
+    # ------------------------------------------------------------------
+    # Service statique SPA conditionnel (Spec 16)
+    # ------------------------------------------------------------------
+    resolved_frontend_dir = _resolve_frontend_dir(frontend_dir)
+    if resolved_frontend_dir is not None:
+        assets_dir = resolved_frontend_dir / "assets"
+        if assets_dir.is_dir():
+            application.mount(
+                "/assets",
+                StaticFiles(directory=str(assets_dir)),
+                name="frontend-assets",
+            )
+        index_html = resolved_frontend_dir / "index.html"
+
+        no_cache_filenames = {"index.html", "sw.js", "manifest.webmanifest"}
+
+        def _build_spa_file_response(file_path: Path) -> FileResponse:
+            headers = (
+                {"Cache-Control": "no-cache, no-store, must-revalidate"}
+                if file_path.name in no_cache_filenames
+                else None
+            )
+            return FileResponse(file_path, headers=headers)
+
+        @application.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            normalized = full_path.lstrip("/")
+            if (
+                normalized == "health"
+                or normalized == "api"
+                or normalized.startswith("api/")
+                or normalized == "telegram"
+                or normalized.startswith("telegram/")
+                or normalized == "jobs"
+                or normalized.startswith("jobs/")
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Ressource introuvable.",
+                )
+            if normalized:
+                candidate = (resolved_frontend_dir / normalized).resolve()
+                if candidate.is_relative_to(resolved_frontend_dir) and candidate.is_file():
+                    return _build_spa_file_response(candidate)
+            return _build_spa_file_response(index_html)
 
     return application
 

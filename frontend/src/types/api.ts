@@ -1,0 +1,192 @@
+import type { BreakdownData } from '../components/SubscoreBars';
+import type { Verdict } from '../components/VerdictBadge';
+
+export interface AlertSettings {
+  enabled: boolean;
+  score_delta_threshold: number;
+  price_change_pct_threshold: number;
+  near_52w_margin_pct: number;
+  cooldown_hours: number;
+  notify_overweight: boolean;
+}
+
+export interface ProfileOut {
+  id: string;
+  name: string;
+  email: string | null;
+  telegram_chat_id: string | null;
+  strategy: string;
+  max_position_pct: number;
+  base_currency: string | null;
+  alerts: AlertSettings;
+}
+
+export interface AuthConfigResponse {
+  google_client_id: string | null;
+}
+
+export interface AuthGoogleResponse {
+  status: 'authenticated' | 'needs_registration';
+  profile?: ProfileOut;
+  email?: string;
+}
+
+export interface RegisterRequest {
+  id_token: string;
+  name: string;
+  strategy: string;
+  max_position_pct: number;
+  base_currency: string | null;
+  invite_code: string | null;
+}
+
+export interface LogoutResponse {
+  status: 'logged_out';
+}
+
+export interface PortfolioEvalSummary {
+  verdict: Verdict;
+  score: number;
+  breakdown: BreakdownData | null;
+  comment: string;
+  summary: string;
+  updated_at: string;
+}
+
+export interface PortfolioPositionItem {
+  symbol: string;
+  name: string | null;
+  shares: number;
+  avg_cost: number | null;
+  price: number | null;
+  currency: string | null;
+  market_value: number | null;
+  weight_pct: number | null;
+  exceeds_max_weight: boolean;
+  sector: string | null;
+  evaluation: PortfolioEvalSummary | null;
+}
+
+export interface WatchlistItem {
+  symbol: string;
+  name: string | null;
+  shares: number;
+  price: number | null;
+  currency: string | null;
+  sector: string | null;
+  evaluation: PortfolioEvalSummary | null;
+}
+
+export interface PortfolioResponse {
+  profile_id: string;
+  total_equity_value: number;
+  cash: number;
+  total_value: number;
+  currency: string | null;
+  updated_at: string;
+  positions: PortfolioPositionItem[];
+  watchlist: WatchlistItem[];
+}
+
+export interface TradeRequest {
+  symbol: string;
+  quantity: number;
+}
+
+export interface WatchRequest {
+  symbol: string;
+}
+
+export interface PositionMutationResponse {
+  status: 'ok';
+  message: string;
+  position: {
+    symbol: string;
+    shares: number;
+    avg_cost: number | null;
+  };
+}
+
+export interface DeletePositionResponse {
+  status: 'ok';
+  message: string;
+  symbol: string;
+}
+
+export interface StockData {
+  symbol: string;
+  name?: string | null;
+  price?: number | null;
+  currency?: string | null;
+  sector?: string | null;
+  trailing_pe?: number | null;
+  market_cap?: number | null;
+  fifty_two_week_high?: number | null;
+  fifty_two_week_low?: number | null;
+}
+
+export interface StockEvaluation {
+  symbol: string;
+  verdict: Verdict;
+  score: number;
+  breakdown: BreakdownData | null;
+  comment: string;
+  summary: string;
+  strengths: string[];
+  risks: string[];
+  model: string;
+  sources: string[];
+}
+
+export interface EvalResponse {
+  symbol: string;
+  cached: boolean;
+  updated_at: string;
+  stock: StockData;
+  evaluation: StockEvaluation;
+}
+
+export interface DiversificationIdea {
+  symbol: string;
+  name: string;
+  sector: string;
+  rationale: string;
+}
+
+export interface DiversificationSuggestions {
+  ideas: DiversificationIdea[];
+  model: string;
+  sources: string[];
+}
+
+export type AdviseActionType =
+  | 'RENFORCER'
+  | 'INITIER'
+  | 'DIVERSIFIER'
+  | 'ALLEGER'
+  | 'VENDRE'
+  | 'CONSERVER';
+
+export interface PortfolioAdviceItem {
+  action: AdviseActionType;
+  symbol: string;
+  name: string;
+  sector: string;
+  allocation_pct: number | null;
+  rationale: string;
+}
+
+export interface PortfolioAdvice {
+  diagnosis: string;
+  recommendations: PortfolioAdviceItem[];
+  budget_amount: number | null;
+  model: string;
+  sources: string[];
+}
+
+export interface UpdateProfileRequest {
+  name?: string;
+  strategy?: string;
+  max_position_pct?: number;
+  base_currency?: string | null;
+}
