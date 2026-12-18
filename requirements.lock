@@ -14,11 +14,13 @@ fastapi==0.167.0
 google-api-core==2.46.0
 google-auth==2.63.4
 google-cloud-core==2.9.0
-google-cloud-firestore==2.19.0
+google-cloud-firestore==2.34.3
 google-cloud-storage==3.18.0
 google-crc32c==1.9.1
 google-resumable-media==2.11.0
 googleapis-common-protos==1.76.0
+grpcio==1.86.1
+grpcio-status==1.86.1
 h11==0.16.0
 idna==3.20
 lxml==6.1.3
