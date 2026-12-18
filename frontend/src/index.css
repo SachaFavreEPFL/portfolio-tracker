@@ -9,7 +9,7 @@
   }
 
   body {
-    @apply bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B0F17] dark:text-[#F8FAFC];
+    @apply bg-[#F8FAFC] text-[#0F172A] dark:bg-[#13182B] dark:text-[#F8FAFC];
   }
 }
 

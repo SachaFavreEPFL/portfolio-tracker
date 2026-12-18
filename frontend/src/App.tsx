@@ -107,7 +107,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B0F17] dark:text-[#F8FAFC]">
+    <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#13182B] dark:text-[#F8FAFC]">
       <Navigation
         activeTab={activeTab}
         onSelectTab={setActiveTab}
