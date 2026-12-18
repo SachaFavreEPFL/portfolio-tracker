@@ -773,3 +773,100 @@ def test_factories_respect_gcs_and_require_flags(
     assert isinstance(create_portfolio_store(json_path=tmp_path / "p.json"), JsonPortfolioStore)
     assert isinstance(create_catalog_store(directory=tmp_path / "c"), JsonCatalogStore)
     assert isinstance(create_alert_state_store(directory=tmp_path / "a"), JsonAlertStateStore)
+
+
+def test_get_profile_by_email_uses_targeted_query_without_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vérifie que get_profile_by_email exécute where(...).limit(1).stream() sans full scan."""
+
+    class _Query:
+        def __init__(
+            self,
+            docs: dict[str, dict[str, Any]],
+            where_calls: list[tuple[str, str, Any]],
+            limit_calls: list[int],
+            *,
+            error: Exception | None = None,
+        ) -> None:
+            self._docs = docs
+            self._where_calls = where_calls
+            self._limit_calls = limit_calls
+            self._error = error
+            self._field: str | None = None
+            self._value: Any = None
+            self._limit: int | None = None
+
+        def where(self, field: str, op: str, value: Any) -> _Query:
+            self._where_calls.append((field, op, value))
+            self._field = field
+            self._value = value
+            return self
+
+        def limit(self, count: int) -> _Query:
+            self._limit_calls.append(count)
+            self._limit = count
+            return self
+
+        def stream(self) -> list[_FakeSnapshot]:
+            if self._error is not None:
+                raise self._error
+            matches = [
+                _FakeSnapshot(doc_id, data, exists=True)
+                for doc_id, data in self._docs.items()
+                if self._field is not None and data.get(self._field) == self._value
+            ]
+            if self._limit is not None:
+                return matches[: self._limit]
+            return matches
+
+    class _TargetedCollection:
+        def __init__(self, docs: dict[str, dict[str, Any]]) -> None:
+            self._docs = docs
+            self.where_calls: list[tuple[str, str, Any]] = []
+            self.limit_calls: list[int] = []
+            self.query_error: Exception | None = None
+
+        def where(self, field: str, op: str, value: Any) -> _Query:
+            return _Query(
+                self._docs,
+                self.where_calls,
+                self.limit_calls,
+                error=self.query_error,
+            ).where(field, op, value)
+
+        def stream(self) -> list[_FakeSnapshot]:
+            raise AssertionError("collection.stream() ne doit pas être appelé (full scan interdit)")
+
+    class _TargetedClient:
+        def __init__(self, col: _TargetedCollection) -> None:
+            self._col = col
+
+        def collection(self, _name: str) -> _TargetedCollection:
+            return self._col
+
+    sacha_doc = _sample_profile("sacha", email="sacha@example.com").model_dump(mode="json")
+    alice_doc = _sample_profile("alice", email="alice@example.com").model_dump(mode="json")
+    collection = _TargetedCollection({"sacha": sacha_doc, "alice": alice_doc})
+    store = FirestorePortfolioStore(client=_TargetedClient(collection))
+
+    def _forbid_load() -> tuple[PreferencesConfig, int]:
+        raise AssertionError("load_preferences() ne doit pas être appelé")
+
+    monkeypatch.setattr(store, "load_preferences", _forbid_load)
+
+    found = store.get_profile_by_email("  SACHA@Example.COM ")
+    assert found is not None
+    assert found.id == "sacha"
+    assert found.email == "sacha@example.com"
+    assert collection.where_calls == [("email", "==", "sacha@example.com")]
+    assert collection.limit_calls == [1]
+
+    missing = store.get_profile_by_email("unknown@example.com")
+    assert missing is None
+    assert collection.where_calls[-1] == ("email", "==", "unknown@example.com")
+    assert collection.limit_calls[-1] == 1
+
+    collection.query_error = GoogleAPIError("timeout")
+    with pytest.raises(FirestoreStoreError, match="Erreur Firestore"):
+        store.get_profile_by_email("sacha@example.com")

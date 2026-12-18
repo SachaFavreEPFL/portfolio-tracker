@@ -356,8 +356,36 @@ class FirestorePortfolioStore(PortfolioStore):
     def get_profile_by_email(self, email: str) -> PortfolioProfile | None:
         """Recherche un profil par adresse e-mail normalisée en minuscules."""
         normalized_email = _require_non_empty_name(email, field_name="email").lower()
-        config, _ = self.load_preferences()
-        return next((item for item in config.profiles if item.email == normalized_email), None)
+        collection_ref = self._collection()
+        where_fn = getattr(collection_ref, "where", None)
+        if not callable(where_fn):
+            # Repli pour les doublures minimales qui n'implémentent pas .where().
+            config, _ = self.load_preferences()
+            return next((item for item in config.profiles if item.email == normalized_email), None)
+
+        try:
+            query = where_fn("email", "==", normalized_email)
+            limit_fn = getattr(query, "limit", None)
+            if callable(limit_fn):
+                query = limit_fn(1)
+            snapshots = list(query.stream())
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la recherche du profil par e-mail : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de rechercher le profil par e-mail dans Firestore : {exc}"
+            ) from exc
+
+        for snapshot in snapshots:
+            if not getattr(snapshot, "exists", True):
+                continue
+            doc_id = str(getattr(snapshot, "id", ""))
+            return _deserialize_profile_doc(snapshot.to_dict(), doc_id=doc_id)
+        return None
 
     def save_profile(self, profile: PortfolioProfile) -> None:
         """Enregistre ou remplace un document profil dans Firestore."""

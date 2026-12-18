@@ -36,6 +36,7 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 | **23. Autocomplétion symboles & noms** | *(À venir)* Index statique léger (S&P 500, CAC 40, DAX, ETF) + catalogue Firestore filtré en local pour suggestions instantanées | [`22-symbol-autocomplete-search.md`](22-symbol-autocomplete-search.md) |
 | **24. Refonte alertes DCA & Cherry Picking** | *(À venir)* Simplification à 2 signaux actionnables (`REBALANCE`, `WATCH`) affichés directement dans la PWA | [`23-alerts-refonte-dca.md`](23-alerts-refonte-dca.md) |
 | **25. Prise en compte des ETF** | *(À venir)* Détection `EQUITY`/`ETF`, paramètre `include_etfs` (défaut `True`) et adaptation des prompts Gemini (`eval`, `suggest`, `advise`) | [`24-etf-support.md`](24-etf-support.md) |
+| **26. Nettoyage infra GCP (env, secrets & GCS)** | *(À faire après #21)* Suppression des variables d'env, secrets Secret Manager (`TELEGRAM_*`) et accès/bucket GCS obsolètes | [`25-cleanup-gcp-env-and-secrets.md`](25-cleanup-gcp-env-and-secrets.md) |
 
 ## 3. Principes d'architecture conservés
 - **Contrats séparés** : tous les modèles Pydantic (`frozen=True`) et `Protocol` restent dans `src/portfolio_tracker/contracts.py`.

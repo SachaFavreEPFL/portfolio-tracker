@@ -14,7 +14,7 @@ import re
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -115,7 +115,7 @@ CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
     "script-src 'self' https://accounts.google.com/gsi/client; "
     "frame-src https://accounts.google.com; "
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; "
     "font-src 'self' https://fonts.gstatic.com; "
     "connect-src 'self' https://accounts.google.com; "
     "img-src 'self' data:; "
@@ -123,6 +123,10 @@ CONTENT_SECURITY_POLICY = (
 )
 AI_COOLDOWN_SECONDS_ENV_VAR = "PORTFOLIO_AI_COOLDOWN_SECONDS"
 DEFAULT_AI_COOLDOWN_SECONDS = 30.0
+AUTH_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_AUTH_RATE_LIMIT_MAX"
+AUTH_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = "PORTFOLIO_AUTH_RATE_LIMIT_WINDOW_SECONDS"
+DEFAULT_AUTH_RATE_LIMIT_MAX = 10
+DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS = 60.0
 GOOGLE_OAUTH_CLIENT_ID_ENV_VAR = "GOOGLE_OAUTH_CLIENT_ID"
 PWA_SESSION_SECRET_ENV_VAR = "PWA_SESSION_SECRET"
 PWA_INVITE_CODE_ENV_VAR = "PWA_INVITE_CODE"
@@ -309,41 +313,81 @@ def resolve_catalog_gemini_price_delta_pct(price_delta_pct: float | None = None)
     return delta
 
 
-def resolve_ai_cooldown_seconds(cooldown_seconds: float | None = None) -> float:
-    """Résout le délai minimal (en secondes) entre deux commandes IA par utilisateur."""
-    if cooldown_seconds is not None:
-        if isinstance(cooldown_seconds, bool) or not isinstance(cooldown_seconds, (int, float)):
-            raise ValueError(
-                f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
-                f"(reçu : {cooldown_seconds!r})."
-            )
-        seconds = float(cooldown_seconds)
+def _resolve_non_negative_float(
+    value: float | None,
+    *,
+    env_var: str,
+    default: float,
+) -> float:
+    """Résout une durée en secondes finie >= 0 depuis un paramètre explicite ou l'environnement."""
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{env_var} doit être un nombre fini >= 0 (reçu : {value!r}).")
+        seconds = float(value)
         if not math.isfinite(seconds) or seconds < 0.0:
-            raise ValueError(
-                f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
-                f"(reçu : {cooldown_seconds!r})."
-            )
+            raise ValueError(f"{env_var} doit être un nombre fini >= 0 (reçu : {value!r}).")
         return seconds
 
-    raw_seconds = os.environ.get(AI_COOLDOWN_SECONDS_ENV_VAR, "").strip()
+    raw_seconds = os.environ.get(env_var, "").strip()
     if not raw_seconds:
-        return DEFAULT_AI_COOLDOWN_SECONDS
+        return default
 
     try:
         seconds = float(raw_seconds)
     except ValueError as exc:
         raise ValueError(
-            f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
-            f"(reçu : {raw_seconds!r})."
+            f"{env_var} doit être un nombre fini >= 0 (reçu : {raw_seconds!r})."
         ) from exc
 
     if not math.isfinite(seconds) or seconds < 0.0:
-        raise ValueError(
-            f"{AI_COOLDOWN_SECONDS_ENV_VAR} doit être un nombre fini >= 0 "
-            f"(reçu : {raw_seconds!r})."
-        )
-
+        raise ValueError(f"{env_var} doit être un nombre fini >= 0 (reçu : {raw_seconds!r}).")
     return seconds
+
+
+def resolve_ai_cooldown_seconds(cooldown_seconds: float | None = None) -> float:
+    """Résout le délai minimal (en secondes) entre deux commandes IA par utilisateur."""
+    return _resolve_non_negative_float(
+        cooldown_seconds,
+        env_var=AI_COOLDOWN_SECONDS_ENV_VAR,
+        default=DEFAULT_AI_COOLDOWN_SECONDS,
+    )
+
+
+def resolve_auth_rate_limit_max(max_requests: int | None = None) -> int:
+    """Résout le nombre maximal de requêtes d'authentification par fenêtre et par IP."""
+    if max_requests is not None:
+        if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 0:
+            raise ValueError(
+                f"{AUTH_RATE_LIMIT_MAX_ENV_VAR} doit être un entier >= 0 "
+                f"(reçu : {max_requests!r})."
+            )
+        return max_requests
+
+    raw_max = os.environ.get(AUTH_RATE_LIMIT_MAX_ENV_VAR, "").strip()
+    if not raw_max:
+        return DEFAULT_AUTH_RATE_LIMIT_MAX
+
+    try:
+        parsed = int(raw_max)
+    except ValueError as exc:
+        raise ValueError(
+            f"{AUTH_RATE_LIMIT_MAX_ENV_VAR} doit être un entier >= 0 (reçu : {raw_max!r})."
+        ) from exc
+
+    if parsed < 0:
+        raise ValueError(
+            f"{AUTH_RATE_LIMIT_MAX_ENV_VAR} doit être un entier >= 0 (reçu : {raw_max!r})."
+        )
+    return parsed
+
+
+def resolve_auth_rate_limit_window_seconds(window_seconds: float | None = None) -> float:
+    """Résout la durée (en secondes) de la fenêtre glissante pour l'authentification."""
+    return _resolve_non_negative_float(
+        window_seconds,
+        env_var=AUTH_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
+        default=DEFAULT_AUTH_RATE_LIMIT_WINDOW_SECONDS,
+    )
 
 
 def should_refresh_gemini(
@@ -746,7 +790,7 @@ def _is_same_origin_api_request(request: Request) -> bool:
     elif "referer" in request.headers:
         candidate_raw = request.headers["referer"]
     else:
-        return True
+        return False
 
     candidate_origin = _normalize_origin_url(candidate_raw)
     if candidate_origin is None:
@@ -1050,6 +1094,88 @@ class _ProfileAiCooldown:
                 self._last_call[profile_id] = now
 
 
+def _extract_client_ip(request: Request) -> str:
+    """Extrait l'adresse IP client depuis X-Forwarded-For ou request.client.host."""
+    forwarded_for = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded_for:
+        # Cloud Run / GFE ajoute l'IP réelle en fin d'en-tête ; les valeurs en tête sont spoofables.
+        for segment in reversed(forwarded_for.split(",")):
+            ip = segment.strip()
+            if ip:
+                return ip
+    if request.client is not None and request.client.host:
+        host = request.client.host.strip()
+        if host:
+            return host
+    return "unknown"
+
+
+class _SlidingWindowRateLimiter:
+    """Limiteur de débit thread-safe à fenêtre glissante par clé (ex. IP client)."""
+
+    def __init__(
+        self,
+        get_max_requests: Callable[[], int],
+        get_window_seconds: Callable[[], float],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        max_entries: int = 4096,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries doit être >= 1.")
+        self._get_max_requests = get_max_requests
+        self._get_window_seconds = get_window_seconds
+        self._clock = clock
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def _evict_expired_locked(self, cutoff: float) -> None:
+        """Purge les clés dont tous les horodatages sont expirés."""
+        expired_keys: list[str] = []
+        for entry_key, entry_timestamps in self._hits.items():
+            while entry_timestamps and entry_timestamps[0] <= cutoff:
+                entry_timestamps.popleft()
+            if not entry_timestamps:
+                expired_keys.append(entry_key)
+        for entry_key in expired_keys:
+            del self._hits[entry_key]
+
+    def check_and_record(self, key: str) -> float | None:
+        """Enregistre une requête ou retourne le délai Retry-After (en s) si dépassé."""
+        max_requests = self._get_max_requests()
+        window_seconds = self._get_window_seconds()
+        if max_requests <= 0 or window_seconds <= 0.0:
+            return None
+
+        now = self._clock()
+        cutoff = now - window_seconds
+        with self._lock:
+            timestamps = self._hits.get(key)
+            if timestamps is not None:
+                while timestamps and timestamps[0] <= cutoff:
+                    timestamps.popleft()
+                if not timestamps:
+                    self._hits.pop(key, None)
+                    timestamps = None
+
+            if timestamps is not None:
+                self._hits.move_to_end(key)
+                if len(timestamps) >= max_requests:
+                    wait_seconds = timestamps[0] + window_seconds - now
+                    return max(1.0, wait_seconds)
+            else:
+                if len(self._hits) >= self._max_entries:
+                    self._evict_expired_locked(cutoff)
+                while len(self._hits) >= self._max_entries:
+                    self._hits.popitem(last=False)
+                timestamps = deque()
+                self._hits[key] = timestamps
+
+            timestamps.append(now)
+            return None
+
+
 def create_app(
     *,
     store: PortfolioStore | None = None,
@@ -1075,6 +1201,8 @@ def create_app(
     pwa_session_secret: str | None = None,
     pwa_invite_code: str | None = None,
     pwa_max_profiles: int | None = None,
+    auth_rate_limit_max: int | None = None,
+    auth_rate_limit_window_seconds: float | None = None,
     frontend_dir: str | Path | None = None,
     max_webhook_body_bytes: int = MAX_WEBHOOK_BODY_BYTES,
     max_processed_update_ids: int = MAX_PROCESSED_UPDATE_IDS,
@@ -1248,6 +1376,12 @@ def create_app(
 
     def _get_ai_cooldown_seconds() -> float:
         return resolve_ai_cooldown_seconds(ai_cooldown_seconds)
+
+    def _get_auth_rate_limit_max() -> int:
+        return resolve_auth_rate_limit_max(auth_rate_limit_max)
+
+    def _get_auth_rate_limit_window_seconds() -> float:
+        return resolve_auth_rate_limit_window_seconds(auth_rate_limit_window_seconds)
 
     def _is_webhook_background_eval_enabled() -> bool:
         if webhook_background_eval is not None:
@@ -2089,6 +2223,21 @@ def create_app(
     # API REST PWA (/api/*) & Auth Google Sign-In
     # ------------------------------------------------------------------
     ai_cooldown = _ProfileAiCooldown(_get_ai_cooldown_seconds)
+    auth_rate_limiter = _SlidingWindowRateLimiter(
+        _get_auth_rate_limit_max,
+        _get_auth_rate_limit_window_seconds,
+    )
+
+    def _enforce_auth_rate_limit(request: Request) -> None:
+        client_ip = _extract_client_ip(request)
+        wait_seconds = auth_rate_limiter.check_and_record(client_ip)
+        if wait_seconds is not None:
+            retry_after = max(1, math.ceil(wait_seconds))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Trop de tentatives d'authentification. Réessayez dans {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
 
     def _get_google_oauth_client_id() -> str:
         if google_oauth_client_id is not None:
@@ -2172,16 +2321,47 @@ def create_app(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Session invalide ou expirée.",
             )
-        try:
-            config, _ = _get_store().load_preferences()
-        except Exception as exc:
-            logger.error("Impossible de charger preferences.json (%s) : %s", type(exc).__name__, exc)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Stockage des préférences indisponible.",
-            ) from exc
+        store_instance = _get_store()
+        if isinstance(store_instance, FirestorePortfolioStore):
+            try:
+                profile = store_instance.get_profile(profile_id)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Profil introuvable pour cette session.",
+                ) from exc
+            except FirestoreStoreError as exc:
+                logger.error("Erreur Firestore (get_profile) : %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
+            except Exception as exc:
+                logger.error(
+                    "Impossible de charger le profil Firestore (%s) : %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
+        else:
+            try:
+                config, _ = store_instance.load_preferences()
+            except Exception as exc:
+                logger.error(
+                    "Impossible de charger preferences.json (%s) : %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
 
-        profile = next((item for item in config.profiles if item.id == profile_id), None)
+            profile = next((item for item in config.profiles if item.id == profile_id), None)
+
         if profile is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -2377,17 +2557,43 @@ def create_app(
         response: Response,
     ) -> dict[str, Any]:
         """Authentifie un utilisateur via Google Sign-In et pose un cookie HttpOnly si inscrit."""
+        _enforce_auth_rate_limit(request)
         token_email = _verify_google_id_token(payload.id_token)
-        try:
-            config, _ = _get_store().load_preferences()
-        except Exception as exc:
-            logger.error("Impossible de charger preferences.json (%s) : %s", type(exc).__name__, exc)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Stockage des préférences indisponible.",
-            ) from exc
+        store_instance = _get_store()
+        if isinstance(store_instance, FirestorePortfolioStore):
+            try:
+                profile = store_instance.get_profile_by_email(token_email)
+            except FirestoreStoreError as exc:
+                logger.error("Erreur Firestore (get_profile_by_email) : %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
+            except Exception as exc:
+                logger.error(
+                    "Impossible de rechercher le profil Firestore (%s) : %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
+        else:
+            try:
+                config, _ = store_instance.load_preferences()
+            except Exception as exc:
+                logger.error(
+                    "Impossible de charger preferences.json (%s) : %s",
+                    type(exc).__name__,
+                    exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
 
-        profile = next((item for item in config.profiles if item.email == token_email), None)
+            profile = next((item for item in config.profiles if item.email == token_email), None)
         if profile is None:
             return {"status": "needs_registration", "email": token_email}
 
@@ -2401,6 +2607,7 @@ def create_app(
         response: Response,
     ) -> dict[str, Any]:
         """Crée un profil PWA vérifié par Google Sign-In avec code d'invitation et plafond."""
+        _enforce_auth_rate_limit(request)
         token_email = _verify_google_id_token(payload.id_token)
 
         expected_invite = _get_pwa_invite_code()

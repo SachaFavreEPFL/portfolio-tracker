@@ -26,11 +26,15 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
     SuggestPositionContext,
 )
-from portfolio_tracker.firestore_store import FirestorePortfolioStore
+from portfolio_tracker.firestore_store import FirestorePortfolioStore, FirestoreStoreError
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.gcs_store import GcsPreconditionError
 from portfolio_tracker.market_data import StockNotFoundError
-from portfolio_tracker.web import CONTENT_SECURITY_POLICY, create_app
+from portfolio_tracker.web import (
+    CONTENT_SECURITY_POLICY,
+    _SlidingWindowRateLimiter,
+    create_app,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -263,7 +267,7 @@ def test_auth_google_login_logout_and_me_flow(
         store=store,
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
 
     # Sans cookie : /api/me -> 401
     assert client.get("/api/me").status_code == 401
@@ -331,7 +335,7 @@ def test_auth_register_validation_limits_and_optimistic_retry(
         store=store,
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
 
     # Code d'invitation invalide -> 403
     bad_invite = client.post(
@@ -506,7 +510,7 @@ def test_business_api_endpoints_and_strict_session_isolation(
         ai_cooldown_seconds=60.0,
     )
 
-    anon = TestClient(app)
+    anon = TestClient(app, headers={"Origin": "http://testserver"})
     for method, path in (
         ("GET", "/api/portfolio"),
         ("POST", "/api/positions/buy"),
@@ -521,9 +525,9 @@ def test_business_api_endpoints_and_strict_session_isolation(
     ):
         assert anon.request(method, path).status_code == 401
 
-    alice_client = TestClient(app)
-    bob_client = TestClient(app)
-    carol_client = TestClient(app)
+    alice_client = TestClient(app, headers={"Origin": "http://testserver"})
+    bob_client = TestClient(app, headers={"Origin": "http://testserver"})
+    carol_client = TestClient(app, headers={"Origin": "http://testserver"})
     assert alice_client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
     assert bob_client.post("/api/auth/google", json={"id_token": "bob-token"}).status_code == 200
     assert carol_client.post("/api/auth/google", json={"id_token": "carol-token"}).status_code == 200
@@ -691,7 +695,7 @@ def test_api_eval_cooldown_applies_only_on_cache_miss_and_sets_retry_after(
         evaluator=evaluator,
         ai_cooldown_seconds=60.0,
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
     assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
 
     # Les hits catalogue frais ne déclenchent jamais le cooldown
@@ -737,7 +741,7 @@ def test_auth_register_returns_503_on_cloud_run_when_invite_code_missing(
         store=store,
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
 
     resp = client.post(
         "/api/auth/register",
@@ -767,7 +771,7 @@ def test_api_responses_include_security_headers(
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
         market_data=_FakeMarketDataProvider({}),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
 
     unauth_resp = client.get("/api/me")
     assert unauth_resp.status_code == 401
@@ -780,7 +784,15 @@ def test_api_responses_include_security_headers(
         assert resp.headers.get("X-Frame-Options") == "DENY"
         assert resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
         assert resp.headers.get("Cross-Origin-Opener-Policy") == "same-origin-allow-popups"
-        assert resp.headers.get("Content-Security-Policy") == CONTENT_SECURITY_POLICY
+        csp = resp.headers.get("Content-Security-Policy")
+        assert csp == CONTENT_SECURITY_POLICY
+        assert csp is not None
+        directives = {
+            part.strip().split(" ", 1)[0]: part.strip()
+            for part in csp.split(";")
+            if part.strip()
+        }
+        assert "https://accounts.google.com" in directives["style-src"]
 
 
 def test_api_profile_update_cannot_modify_telegram_chat_id(
@@ -798,7 +810,7 @@ def test_api_profile_update_cannot_modify_telegram_chat_id(
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
         market_data=_FakeMarketDataProvider({}),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
     login = client.post("/api/auth/google", json={"id_token": "alice-token"})
     assert login.status_code == 200
 
@@ -862,7 +874,7 @@ def test_auth_register_rejects_overlong_fields(
         store=store,
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
 
     overlong_name = client.post(
         "/api/auth/register",
@@ -900,7 +912,7 @@ def test_profile_update_rejects_overlong_or_blank_fields(
         catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
         market_data=_FakeMarketDataProvider({}),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
     assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
 
     for payload in (
@@ -941,7 +953,20 @@ def test_api_csrf_blocks_cross_origin_and_allows_same_or_forwarded_origin(
         ),
     )
     client = TestClient(app)
-    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    assert (
+        client.post(
+            "/api/auth/google",
+            json={"id_token": "alice-token"},
+            headers={"Origin": "http://testserver"},
+        ).status_code
+        == 200
+    )
+
+    # Rejet 403 sans Origin ni Referer sur les requêtes mutantes /api/*
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 403
+    assert client.post("/api/positions/watch", json={"symbol": "AAPL"}).status_code == 403
+    assert client.patch("/api/profile", json={"name": "Mallory"}).status_code == 403
+    assert client.delete("/api/positions/AAPL").status_code == 403
 
     # Rejet 403 sur Origin ou Referer tiers pour POST, PATCH et DELETE
     for headers in (
@@ -1016,12 +1041,38 @@ class _FakeFirestoreDocRef:
         self._collection.docs[self.id] = dict(data)
 
 
+class _FakeFirestoreQuery:
+    def __init__(self, docs: dict[str, dict[str, Any]], field: str, op: str, value: Any) -> None:
+        self._docs = docs
+        self._field = field
+        self._op = op
+        self._value = value
+        self._limit: int | None = None
+
+    def limit(self, count: int) -> _FakeFirestoreQuery:
+        self._limit = count
+        return self
+
+    def stream(self) -> list[_FakeFirestoreSnapshot]:
+        matches = [
+            _FakeFirestoreSnapshot(k, v, exists=True)
+            for k, v in self._docs.items()
+            if self._op == "==" and v.get(self._field) == self._value
+        ]
+        if self._limit is not None:
+            return matches[: self._limit]
+        return matches
+
+
 class _FakeFirestoreCollectionRef:
     def __init__(self, client: _FakeFirestoreClient, name: str) -> None:
         self.docs: dict[str, dict[str, Any]] = client.collections.setdefault(name, {})
 
     def document(self, doc_id: str) -> _FakeFirestoreDocRef:
         return _FakeFirestoreDocRef(self, doc_id)
+
+    def where(self, field: str, op: str, value: Any) -> _FakeFirestoreQuery:
+        return _FakeFirestoreQuery(self.docs, field, op, value)
 
     def stream(
         self, *, transaction: _FakeFirestoreTransaction | None = None
@@ -1074,7 +1125,7 @@ def test_api_register_and_mutations_use_firestore_transactions(
             }
         ),
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
 
     reg_resp = client.post(
         "/api/auth/register",
@@ -1118,3 +1169,262 @@ def test_api_register_and_mutations_use_firestore_transactions(
     assert saved_profile is not None
     assert [pos.symbol for pos in saved_profile.snapshot.positions] == ["AAPL"]
     assert len(fake_client.transactions) >= 2
+
+
+def test_auth_rate_limiting_returns_429_with_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie le rate limiting (429 + Retry-After) sur /api/auth/google et /api/auth/register."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        auth_rate_limit_max=2,
+        auth_rate_limit_window_seconds=60.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    # 2 premières requêtes acceptées pour l'IP 1.2.3.4
+    for _ in range(2):
+        ok = client.post(
+            "/api/auth/google",
+            json={"id_token": "alice-token"},
+            headers={"X-Forwarded-For": "1.2.3.4"},
+        )
+        assert ok.status_code == 200
+
+    # 3e requête sur /api/auth/google bloquée en 429 avec Retry-After
+    limited_google = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "1.2.3.4"},
+    )
+    assert limited_google.status_code == 429
+    assert "Retry-After" in limited_google.headers
+    assert int(limited_google.headers["Retry-After"]) >= 1
+
+    # /api/auth/register partage la fenêtre par IP et retourne aussi 429 + Retry-After
+    limited_register = client.post(
+        "/api/auth/register",
+        json={"id_token": "alice-token", "name": "Alice", "strategy": "Croissance"},
+        headers={"X-Forwarded-For": "1.2.3.4"},
+    )
+    assert limited_register.status_code == 429
+    assert "Retry-After" in limited_register.headers
+    assert int(limited_register.headers["Retry-After"]) >= 1
+
+    # Une autre IP reste autorisée jusqu'à son propre quota
+    other_ip_resp = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "5.6.7.8"},
+    )
+    assert other_ip_resp.status_code == 200
+
+
+def test_auth_rate_limiting_ignores_spoofed_x_forwarded_for_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie que seule l'IP de droite de X-Forwarded-For fait foi (anti-spoofing)."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "alice-token": {"email": "alice@example.com", "email_verified": True},
+            "bob-token": {"email": "bob@example.com", "email_verified": True},
+            "carol-token": {"email": "carol@example.com", "email_verified": True},
+        },
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        auth_rate_limit_max=2,
+        auth_rate_limit_window_seconds=60.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    # Deux requêtes avec préfixe spoofé différent mais même IP réelle (1.2.3.4)
+    resp_google = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "10.0.0.1, 1.2.3.4"},
+    )
+    assert resp_google.status_code == 200
+
+    resp_register = client.post(
+        "/api/auth/register",
+        json={"id_token": "bob-token", "name": "Bob", "strategy": "Croissance"},
+        headers={"X-Forwarded-For": "10.0.0.2, 1.2.3.4"},
+    )
+    assert resp_register.status_code == 201
+
+    # 3e requête sur /api/auth/google et /api/auth/register -> 429 avec Retry-After
+    limited_google = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "10.0.0.3, 1.2.3.4"},
+    )
+    assert limited_google.status_code == 429
+    assert int(limited_google.headers["Retry-After"]) >= 1
+
+    limited_register = client.post(
+        "/api/auth/register",
+        json={"id_token": "carol-token", "name": "Carol", "strategy": "Croissance"},
+        headers={"X-Forwarded-For": "10.0.0.4, 1.2.3.4"},
+    )
+    assert limited_register.status_code == 429
+    assert int(limited_register.headers["Retry-After"]) >= 1
+
+    # Une autre IP réelle avec le même préfixe spoofé reste autorisée
+    other_google = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "10.0.0.1, 5.6.7.8"},
+    )
+    assert other_google.status_code == 200
+
+    other_register = client.post(
+        "/api/auth/register",
+        json={"id_token": "carol-token", "name": "Carol", "strategy": "Croissance"},
+        headers={"X-Forwarded-For": "10.0.0.1, 5.6.7.8"},
+    )
+    assert other_register.status_code == 201
+
+    # Segments vides en fin d'en-tête : "9.9.9.9, " doit résoudre vers "9.9.9.9"
+    assert (
+        client.post(
+            "/api/auth/google",
+            json={"id_token": "alice-token"},
+            headers={"X-Forwarded-For": "9.9.9.9, "},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/auth/google",
+            json={"id_token": "alice-token"},
+            headers={"X-Forwarded-For": "9.9.9.9, , "},
+        ).status_code
+        == 200
+    )
+    limited_empty_seg = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "9.9.9.9"},
+    )
+    assert limited_empty_seg.status_code == 429
+    assert int(limited_empty_seg.headers["Retry-After"]) >= 1
+
+
+def test_sliding_window_rate_limiter_evicts_expired_then_lru_within_max_entries() -> None:
+    """Vérifie la borne max_entries : purge des expirés d'abord, puis éviction LRU."""
+    now = [100.0]
+    limiter = _SlidingWindowRateLimiter(
+        lambda: 2,
+        lambda: 10.0,
+        clock=lambda: now[0],
+        max_entries=2,
+    )
+
+    assert limiter.check_and_record("ip-a") is None
+    now[0] = 105.0
+    assert limiter.check_and_record("ip-b") is None
+    assert len(limiter._hits) == 2
+
+    # À t=111.0, ip-a (100.0) est expirée tandis qu'ip-b (105.0) reste active
+    now[0] = 111.0
+    assert limiter.check_and_record("ip-c") is None
+    assert len(limiter._hits) <= 2
+    assert list(limiter._hits.keys()) == ["ip-b", "ip-c"]
+
+    # Réactiver ip-b pour qu'ip-c devienne la moins récemment utilisée (LRU)
+    now[0] = 112.0
+    assert limiter.check_and_record("ip-b") is None
+
+    # Aucune clé n'est expirée à t=113.0 : ip-c (LRU) doit être évincée
+    now[0] = 113.0
+    assert limiter.check_and_record("ip-d") is None
+    assert len(limiter._hits) <= 2
+    assert list(limiter._hits.keys()) == ["ip-b", "ip-d"]
+
+    # ip-b a conservé son compteur (2 hits) et déclenche un Retry-After au 3e appel
+    retry_after = limiter.check_and_record("ip-b")
+    assert retry_after is not None
+    assert retry_after >= 1.0
+
+
+def test_firestore_targeted_reads_skip_load_preferences(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie que api_auth_google et _get_authenticated_profile font des lectures Firestore ciblées."""
+    fake_client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=fake_client)
+    alice = _make_profile(profile_id="alice", name="Alice", email="alice@example.com")
+    store.save_profile(alice)
+
+    def _forbid_load_preferences() -> tuple[PreferencesConfig, int]:
+        raise AssertionError("load_preferences() ne doit pas être appelé")
+
+    monkeypatch.setattr(store, "load_preferences", _forbid_load_preferences)
+
+    get_profile_calls: list[str] = []
+    get_by_email_calls: list[str] = []
+    orig_get_profile = store.get_profile
+    orig_get_profile_by_email = store.get_profile_by_email
+
+    def _spy_get_profile(profile_id: str) -> PortfolioProfile | None:
+        get_profile_calls.append(profile_id)
+        return orig_get_profile(profile_id)
+
+    def _spy_get_profile_by_email(email: str) -> PortfolioProfile | None:
+        get_by_email_calls.append(email)
+        return orig_get_profile_by_email(email)
+
+    monkeypatch.setattr(store, "get_profile", _spy_get_profile)
+    monkeypatch.setattr(store, "get_profile_by_email", _spy_get_profile_by_email)
+
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    # 1. Connexion Google -> get_profile_by_email sans load_preferences
+    login_resp = client.post("/api/auth/google", json={"id_token": "alice-token"})
+    assert login_resp.status_code == 200
+    assert login_resp.json()["profile"]["id"] == "alice"
+    assert get_by_email_calls == ["alice@example.com"]
+    assert get_profile_calls == []
+
+    # 2. /api/me -> get_profile sans load_preferences
+    me_resp = client.get("/api/me")
+    assert me_resp.status_code == 200
+    assert me_resp.json()["id"] == "alice"
+    assert get_profile_calls == ["alice"]
+
+    # 3. Erreur FirestoreStoreError -> 503 sur get_profile et get_profile_by_email
+    def _raise_firestore_error(_arg: str) -> PortfolioProfile | None:
+        raise FirestoreStoreError("Firestore indisponible")
+
+    monkeypatch.setattr(store, "get_profile_by_email", _raise_firestore_error)
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 503
+
+    monkeypatch.setattr(store, "get_profile", _raise_firestore_error)
+    assert client.get("/api/me").status_code == 503
+
+    # 4. Profil supprimé (None) -> 401
+    monkeypatch.setattr(store, "get_profile", lambda _pid: None)
+    assert client.get("/api/me").status_code == 401
