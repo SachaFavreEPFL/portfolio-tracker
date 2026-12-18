@@ -25,6 +25,7 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
   const [strategy, setStrategy] = useState('Croissance long terme et qualité');
   const [maxPositionPct, setMaxPositionPct] = useState('25');
   const [baseCurrency, setBaseCurrency] = useState('EUR');
+  const [includeEtfs, setIncludeEtfs] = useState(true);
   const [inviteCode, setInviteCode] = useState('');
 
   const handleGoogleCredential = async (idToken: string) => {
@@ -64,6 +65,7 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
         strategy: strategy.trim(),
         max_position_pct: Number.isFinite(parsedPct) ? parsedPct : 25,
         base_currency: baseCurrency.trim() || null,
+        include_etfs: includeEtfs,
         invite_code: inviteCode.trim() || null,
       });
       if (res.profile) {
@@ -249,6 +251,18 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
                 </select>
               </div>
             </div>
+
+            <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-white/[0.02] px-3.5 py-2.5 text-sm cursor-pointer">
+              <span className="text-slate-700 dark:text-[#F8FAFC]">
+                Inclure des propositions d&apos;ETF (diversification)
+              </span>
+              <input
+                type="checkbox"
+                checked={includeEtfs}
+                onChange={(e) => setIncludeEtfs(e.target.checked)}
+                className="h-4 w-4 shrink-0 accent-[#6366F1]"
+              />
+            </label>
 
             <div>
               <label className="block text-xs font-medium text-slate-600 dark:text-[#94A3B8] mb-1">

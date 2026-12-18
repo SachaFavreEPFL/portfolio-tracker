@@ -254,6 +254,69 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _build_etf_evaluation_prompt(
+    stock: StockData,
+    *,
+    stock_json: str,
+    date_line: str,
+    context_block: str,
+) -> str:
+    """Construit le prompt d'évaluation Gemini adapté aux ETF (indice, TER, encours, diversification)."""
+    return (
+        "Tu es un analyste financier rigoureux spécialisé dans les ETF (fonds indiciels cotés). "
+        "Évalue l'ETF ci-dessous en croisant les données de marché fournies avec une recherche Google "
+        "sur ses caractéristiques et son actualité récente (indice suivi, frais courants / TER, "
+        "encours sous gestion / AUM, liquidité, méthode de réplication physique ou synthétique, "
+        "diversification géographique et sectorielle, risques macroéconomiques ou de change) "
+        "et réponds en français au format JSON structuré.\n"
+        "Les métriques d'entreprise individuelle (PER, Free Cash Flow, ROE, marges) ne s'appliquent "
+        "pas à un ETF : ne pénalise jamais leur absence dans les données yfinance et appuie-toi sur "
+        "Google Search pour vérifier les critères propres aux ETF.\n"
+        f"{date_line}"
+        "- verdict : exactement une valeur parmi ACHAT, CONSERVER ou VENDRE.\n"
+        "- breakdown : décomposition obligatoire en 4 piliers de 0 à 25 chacun "
+        "(équilibre strict 50 % construction/frais + 50 % dynamique macro/risques) :\n"
+        "  * fundamentals (0-25) : qualité de l'ETF et de sa construction — pertinence de l'indice suivi, "
+        "diversification géographique et sectorielle, solidité de l'émetteur, encours (AUM), liquidité "
+        "et qualité de réplication.\n"
+        "  * valuation (0-25) : compétitivité des frais courants (TER / expense ratio), efficacité de suivi "
+        "(tracking difference) et attractivité de la valorisation agrégée de l'indice sous-jacent au regard "
+        "de ses perspectives.\n"
+        "  * catalysts_news (0-25) : dynamique récente et catalyseurs macroéconomiques/sectoriels de l'indice "
+        "suivi issus de Google Search (flux de collecte, cycle économique, politiques monétaires, tendances "
+        "structurelles porteuses).\n"
+        "  * risks_news (0-25) : maîtrise des risques macroéconomiques, géopolitiques, de change, de "
+        "concentration (poids du top 10, d'un pays ou d'un secteur) et de liquidité issus de Google Search "
+        "(25 = risques très faibles, 0 = risque critique majeur).\n"
+        "- score : entier compris entre 0 (très défavorable) et 100 (très favorable), "
+        "OBLIGATOIREMENT égal à fundamentals + valuation + catalysts_news + risks_news, "
+        "calibré selon la grille suivante :\n"
+        "  * 85-100 (ACHAT forte conviction) : ETF cœur de portefeuille très diversifié, TER très bas, "
+        "encours élevé/liquide, dynamique macro porteuse et risques bien maîtrisés.\n"
+        "  * 75-84 (ACHAT) : ETF solide, frais compétitifs, bonne diversification et couple rendement/risque "
+        "favorable.\n"
+        "  * 70-74 (ACHAT opportuniste) : profil positif mais frais/concentration plus marqués ou risques "
+        "macro notables à surveiller.\n"
+        "  * 55-69 (CONSERVER sain / valorisation exigeante) : ETF de qualité mais indice sous-jacent cher, "
+        "concentration élevée ou potentiel limité à court terme.\n"
+        "  * 40-54 (CONSERVER sous surveillance) : risques macro/géopolitiques majeurs, frais élevés ou "
+        "liquidité/encours fragiles justifiant la prudence.\n"
+        "  * 0-39 (VENDRE) : frais excessifs, encours/liquidité insuffisants, indice structurellement dégradé "
+        "ou risque majeur non compensé.\n"
+        "- Cohérence stricte entre breakdown, score et verdict : "
+        "score == fundamentals + valuation + catalysts_news + risks_news, et "
+        "0-39 => VENDRE, 40-69 => CONSERVER, 70-100 => ACHAT.\n"
+        f"- comment : avis concis et purement analytique en français ({MAX_COMMENT_LENGTH} caractères maximum) "
+        "résumant la thèse ETF (indice suivi, TER, diversification, encours/risques macro) pour un tableur, "
+        "sans répéter la note ni la décision (Achat/Conserver/Vendre) qui figurent déjà dans d'autres colonnes.\n"
+        "- summary : synthèse concise et factuelle intégrant indice suivi, frais/TER, encours, diversification "
+        "et contexte macro récent.\n"
+        "- strengths : liste des principaux points forts observables de l'ETF.\n"
+        "- risks : liste des principaux risques ou points de vigilance (concentration, change, macro, TER, liquidité).\n\n"
+        f"Données de l'ETF :\n{stock_json}{context_block}"
+    )
+
+
 def _build_evaluation_prompt(
     stock: StockData,
     *,
@@ -270,11 +333,18 @@ def _build_evaluation_prompt(
     cleaned_context = portfolio_context.strip() if portfolio_context is not None else ""
     context_block = (
         "\n\nContexte portefeuille du profil (tiens compte de la stratégie, "
-        "du poids actuel de l'action et de l'exposition maximale autorisée) :\n"
+        "du poids actuel du titre et de l'exposition maximale autorisée) :\n"
         f"{cleaned_context}"
         if cleaned_context
         else ""
     )
+    if stock.quote_type == "ETF":
+        return _build_etf_evaluation_prompt(
+            stock,
+            stock_json=stock_json,
+            date_line=date_line,
+            context_block=context_block,
+        )
     extra_context_parts: list[str] = []
     if stock.sector is not None:
         extra_context_parts.append(f"secteur={stock.sector}")
@@ -369,6 +439,8 @@ def _format_suggest_position(
 ) -> str:
     """Formate une ligne de contexte non confidentiel pour les prompts portefeuille."""
     details: list[str] = []
+    if position.quote_type:
+        details.append(f"type={position.quote_type}")
     if include_weight and position.weight_pct is not None:
         details.append(f"poids={position.weight_pct:.1f}%")
     if position.sector:
@@ -433,6 +505,7 @@ def _build_advise_prompt(
     strategy: str,
     max_position_pct: float,
     has_budget: bool,
+    include_etfs: bool = True,
     analysis_date: str | None = None,
 ) -> str:
     """Construit un prompt strictement anonymisé pour le conseil global d'amélioration."""
@@ -456,6 +529,7 @@ def _build_advise_prompt(
         else "- Aucune action en watchlist."
     )
 
+    type_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="quote_type"))
     sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
     country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
     currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
@@ -475,6 +549,18 @@ def _build_advise_prompt(
         else "- Mode diagnostic global (sans nouveau budget à déployer) : mets `allocation_pct` à null "
         "pour chaque recommandation.\n"
     )
+    etf_instructions = (
+        "- Préférence ETF activée (`include_etfs=True`) : intègre les ETF existants dans le diagnostic "
+        "global (ex. approche Core-Satellite : cœur ETF diversifié + satellites actions individuelles) "
+        "et propose des actions `INITIER`, `RENFORCER` ou `DIVERSIFIER` sur des ETF pertinents si cela "
+        "améliore la diversification ou la structure du portefeuille.\n"
+        if include_etfs
+        else "- Préférence ETF désactivée (`include_etfs=False`) : tiens compte des éventuels ETF déjà "
+        "détenus dans le diagnostic global (y compris `ALLEGER` si pertinent), mais propose EXCLUSIVEMENT "
+        "des actions individuelles (`EQUITY`) pour toute nouvelle idée ou recommandation d'achat "
+        "(`INITIER`, `RENFORCER`, `DIVERSIFIER`) — ne recommande pas d'ETF.\n"
+    )
+    symbol_examples = "MSFT, ASML.AS, MC.PA, IWDA.AS, CW8.PA" if include_etfs else "MSFT, ASML.AS, MC.PA"
 
     return (
         "Tu es un conseiller financier rigoureux. À partir de l'état anonymisé du portefeuille "
@@ -483,14 +569,16 @@ def _build_advise_prompt(
         f"{date_line}"
         f"Stratégie du portefeuille : {cleaned_strategy}\n"
         f"Exposition maximale cible par position : {max_position_pct:.1f}%\n"
+        f"Inclure des ETF dans les recommandations : {'Oui' if include_etfs else 'Non (actions individuelles uniquement)'}\n"
         f"Nombre de lignes détenues : {len(held_positions)} | En watchlist : {len(watchlist_positions)}\n\n"
         "Agrégats calculés sur les positions détenues :\n"
+        f"- Répartition par type d'actif : {type_summary}\n"
         f"- Répartition sectorielle : {sector_summary}\n"
         f"- Répartition géographique : {country_summary}\n"
         f"- Répartition par devise : {currency_summary}\n"
         f"- Alertes dépassement seuil max (exceeds_max_weight) : {exceeds_summary}\n\n"
         f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
-        f"Actions suivies en watchlist (non détenues) :\n{watchlist_block}\n\n"
+        f"Titres suivis en watchlist (non détenus) :\n{watchlist_block}\n\n"
         "Contraintes impératives :\n"
         "- Réponds en français au format JSON strict conforme au schéma : "
         '{"diagnosis": "...", "recommendations": [{"action", "symbol", "name", "sector", "allocation_pct", "rationale"}]}.\n'
@@ -502,10 +590,11 @@ def _build_advise_prompt(
         "  * `ALLEGER` : uniquement pour un symbole déjà présent dans les positions détenues.\n"
         "  * `INITIER` : uniquement pour un symbole non détenu (en watchlist ou absent du portefeuille).\n"
         "  * `DIVERSIFIER` : uniquement pour une nouvelle idée absente à la fois des positions détenues et de la watchlist.\n"
+        f"{etf_instructions}"
         f"{budget_instructions}"
-        "- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules (ex. MSFT, ASML.AS, MC.PA).\n"
+        f"- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules (ex. {symbol_examples}).\n"
         f"- Chaque `rationale` justifie la décision en français en la reliant au portefeuille ({MAX_RATIONALE_LENGTH} caractères maximum).\n"
-        "- Utilise Google Search pour vérifier les fondamentaux et l'actualité récente des entreprises citées."
+        "- Utilise Google Search pour vérifier les fondamentaux (ou l'indice/TER/encours pour un ETF) et l'actualité récente des titres cités."
     )
 
 
@@ -516,9 +605,10 @@ def _build_suggest_prompt(
     strategy: str,
     max_position_pct: float,
     excluded_symbols: set[str],
+    include_etfs: bool = True,
     analysis_date: str | None = None,
 ) -> str:
-    """Construit un prompt strictement anonymisé pour suggérer 3 actions de diversification."""
+    """Construit un prompt strictement anonymisé pour suggérer 3 titres de diversification."""
     date_line = f"Date d'analyse : {analysis_date}\n" if analysis_date else ""
     cleaned_strategy = strategy.strip() or "Diversification équilibrée long terme."
     held_block = (
@@ -535,32 +625,52 @@ def _build_suggest_prompt(
             for position in watchlist_positions
         )
         if watchlist_positions
-        else "- Aucune action en watchlist."
+        else "- Aucun titre en watchlist."
     )
     excluded_list = ", ".join(sorted(excluded_symbols)) if excluded_symbols else "aucun"
 
+    if include_etfs:
+        intro_target = "3 nouvelles idées d'investissement distinctes (actions individuelles et/ou ETF)"
+        etf_rule = (
+            "- Préférence ETF activée (`include_etfs=True`) : autorise le mix actions individuelles + ETF "
+            "et inclus de préférence au moins 1 ETF pertinent (ex. ETF monde, géographique, sectoriel ou "
+            "cœur de portefeuille) pour combler les trous de diversification.\n"
+        )
+        symbol_examples = "MSFT, ASML.AS, MC.PA, IWDA.AS, CW8.PA"
+        name_desc = "le nom de l'entreprise ou de l'ETF"
+    else:
+        intro_target = "3 nouvelles actions individuelles distinctes"
+        etf_rule = (
+            "- Préférence ETF désactivée (`include_etfs=False`) : propose EXCLUSIVEMENT des actions "
+            "individuelles (`EQUITY`). Ne propose AUCUN ETF, fonds indiciel ou tracker.\n"
+        )
+        symbol_examples = "MSFT, ASML.AS, MC.PA"
+        name_desc = "le nom de l'entreprise"
+
     return (
         "Tu es un analyste financier rigoureux. À partir du profil d'exposition ci-dessous "
-        "et d'une recherche Google sur l'actualité boursière récente, propose exactement "
-        "3 nouvelles actions distinctes pour diversifier ce portefeuille.\n"
+        f"et d'une recherche Google sur l'actualité boursière récente, propose exactement "
+        f"{intro_target} pour diversifier ce portefeuille.\n"
         f"{date_line}"
         f"Stratégie du portefeuille : {cleaned_strategy}\n"
-        f"Exposition maximale cible par position : {max_position_pct:.1f}%\n\n"
+        f"Exposition maximale cible par position : {max_position_pct:.1f}%\n"
+        f"Inclure des ETF : {'Oui' if include_etfs else 'Non (actions individuelles uniquement)'}\n\n"
         f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
-        f"Actions déjà suivies en watchlist :\n{watchlist_block}\n\n"
+        f"Titres déjà suivis en watchlist :\n{watchlist_block}\n\n"
         f"Symboles STRICTEMENT EXCLUS (déjà détenus ou en watchlist) : {excluded_list}\n\n"
         "Contraintes impératives :\n"
         "- Réponds en français au format JSON strict conforme au schéma : "
         '{"ideas": [{"symbol", "name", "sector", "rationale"}]}.\n'
         "- Propose EXACTEMENT 3 idées distinctes (3 symboles différents).\n"
+        f"{etf_rule}"
         "- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules "
-        "(ex. MSFT, ASML.AS, MC.PA) et ne doit JAMAIS figurer dans la liste des symboles exclus.\n"
-        "- Chaque `name` est le nom de l'entreprise, `sector` le secteur ou l'axe de "
+        f"(ex. {symbol_examples}) et ne doit JAMAIS figurer dans la liste des symboles exclus.\n"
+        f"- Chaque `name` est {name_desc}, `sector` le secteur ou l'axe de "
         "diversification apporté (géographie, secteur, devise ou facteur).\n"
-        f"- Chaque `rationale` explique en français pourquoi l'action diversifie le portefeuille "
-        f"et reste cohérente avec la stratégie ({MAX_RATIONALE_LENGTH} caractères maximum).\n"
-        "- Utilise Google Search pour vérifier les fondamentaux et l'actualité récente des "
-        "entreprises proposées."
+        f"- Chaque `rationale` explique en français pourquoi le titre diversifie le portefeuille "
+        f"et reste cohérent avec la stratégie ({MAX_RATIONALE_LENGTH} caractères maximum).\n"
+        "- Utilise Google Search pour vérifier les fondamentaux (ou l'indice/TER/encours pour un ETF) "
+        "et l'actualité récente des titres proposés."
     )
 
 
@@ -804,8 +914,9 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
         watchlist_positions: Sequence[SuggestPositionContext],
         strategy: str,
         max_position_pct: float,
+        include_etfs: bool = True,
     ) -> DiversificationSuggestions:
-        """Propose 3 nouvelles actions de diversification sans transmettre de données confidentielles."""
+        """Propose 3 nouvelles idées de diversification sans transmettre de données confidentielles."""
         excluded_symbols = {
             normalize_symbol(position.symbol, field_name="symbol")
             for position in (*held_positions, *watchlist_positions)
@@ -817,6 +928,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
             strategy=strategy,
             max_position_pct=max_position_pct,
             excluded_symbols=excluded_symbols,
+            include_etfs=include_etfs,
             analysis_date=analysis_date,
         )
         excluded_note = ", ".join(sorted(excluded_symbols)) if excluded_symbols else "aucun"
@@ -1021,6 +1133,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
         strategy: str,
         max_position_pct: float,
         budget_amount: float | None = None,
+        include_etfs: bool = True,
     ) -> PortfolioAdvice:
         """Analyse le portefeuille et propose 3 à 5 actions concrètes sans fuiter de données absolues."""
         if budget_amount is not None:
@@ -1050,6 +1163,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
             strategy=strategy,
             max_position_pct=max_position_pct,
             has_budget=budget_amount is not None,
+            include_etfs=include_etfs,
             analysis_date=analysis_date,
         )
 

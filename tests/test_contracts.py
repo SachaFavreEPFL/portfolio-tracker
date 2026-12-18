@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -11,13 +12,19 @@ from portfolio_tracker.contracts import (
     MAX_DIAGNOSIS_LENGTH,
     MAX_RATIONALE_LENGTH,
     AdviseActionType,
+    AlertKind,
+    AlertSettings,
+    ApiUsageLog,
+    ApiUsageStore,
     DiversificationIdea,
     DiversificationSuggestions,
+    PendingAlert,
     PortfolioAdvice,
     PortfolioAdviceItem,
     PortfolioProfile,
     PreferencesConfig,
     StockAdvisor,
+    StockAlert,
     StockData,
     StockSuggester,
     SuggestPositionContext,
@@ -154,8 +161,9 @@ def test_stock_suggester_protocol_signature_is_compatible() -> None:
             watchlist_positions: Sequence[SuggestPositionContext],
             strategy: str,
             max_position_pct: float,
+            include_etfs: bool = True,
         ) -> DiversificationSuggestions:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct, include_etfs)
             return DiversificationSuggestions(
                 ideas=[_idea("JNJ"), _idea("ASML.AS"), _idea("SAP.DE")],
                 model="dummy-model",
@@ -449,3 +457,235 @@ def test_preferences_config_enforces_email_uniqueness() -> None:
                 PortfolioProfile(id="p2", name="P2", email="  ALICE@EXAMPLE.COM ", strategy="S2"),
             ]
         )
+
+
+def test_api_usage_log_validation_immutability_and_protocol() -> None:
+    naive_ts = datetime(2026, 4, 1, 12, 0, 0)
+    offset_expire = datetime(2026, 7, 1, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    log = ApiUsageLog(
+        timestamp=naive_ts,
+        provider="gemini",
+        operation="  evaluate  ",
+        actor_type="user",
+        actor_id="  sacha  ",
+        symbols=[" aapl ", "msft"],
+        status="success",
+        error_type="  ",
+        error_message=None,
+        duration_ms=42,
+        expire_at=offset_expire,
+    )
+
+    assert log.timestamp == datetime(2026, 4, 1, 12, 0, 0, tzinfo=UTC)
+    assert log.expire_at == datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+    assert log.operation == "evaluate"
+    assert log.actor_id == "sacha"
+    assert log.symbols == ["AAPL", "MSFT"]
+    assert log.error_type is None
+    assert log.duration_ms == 42
+
+    with pytest.raises(ValidationError):
+        log.status = "error"  # type: ignore[misc]
+
+    for invalid_kwargs in (
+        {"duration_ms": -1},
+        {"duration_ms": True},
+        {"provider": "other"},
+        {"actor_type": "system"},
+        {"status": "pending"},
+        {"operation": "   "},
+        {"actor_id": ""},
+        {"symbols": ["BAD!"]},
+    ):
+        base: dict[str, object] = {
+            "timestamp": naive_ts,
+            "provider": "yfinance",
+            "operation": "search",
+            "actor_type": "job",
+            "actor_id": "job:refresh-catalog",
+            "symbols": ["AAPL"],
+            "status": "error",
+            "error_type": "MarketDataError",
+            "error_message": "timeout",
+            "duration_ms": 10,
+            "expire_at": offset_expire,
+        }
+        base.update(invalid_kwargs)
+        with pytest.raises(ValidationError):
+            ApiUsageLog.model_validate(base)
+
+    class _DummyStore:
+        def record_call(self, entry: ApiUsageLog) -> None:
+            _ = entry
+
+    store: ApiUsageStore = _DummyStore()
+    store.record_call(log)
+
+
+def test_alert_settings_defaults_validation_and_legacy_migration() -> None:
+    defaults = AlertSettings()
+    assert defaults.enabled is True
+    assert defaults.notify_rebalance is True
+    assert defaults.notify_watch is True
+    assert defaults.score_drop_threshold == 10
+    assert defaults.cooldown_hours == 168
+
+    # Rétrocompatibilité des anciens profils : migration douce + extra="ignore"
+    legacy = AlertSettings.model_validate(
+        {
+            "enabled": True,
+            "score_delta_threshold": 15,
+            "price_change_pct_threshold": 8.0,
+            "near_52w_margin_pct": 5.0,
+            "cooldown_hours": 72,
+            "notify_overweight": False,
+            "unknown_legacy_field": "ignored",
+        }
+    )
+    assert legacy.enabled is True
+    assert legacy.notify_rebalance is False
+    assert legacy.notify_watch is True
+    assert legacy.score_drop_threshold == 15
+    assert legacy.cooldown_hours == 72
+    assert not hasattr(legacy, "price_change_pct_threshold")
+    assert not hasattr(legacy, "near_52w_margin_pct")
+    assert not hasattr(legacy, "score_delta_threshold")
+    assert not hasattr(legacy, "notify_overweight")
+
+    # Les nouveaux champs priment sur les anciens s'ils coexistent
+    mixed = AlertSettings.model_validate(
+        {
+            "notify_rebalance": True,
+            "notify_overweight": False,
+            "score_drop_threshold": 20,
+            "score_delta_threshold": 5,
+        }
+    )
+    assert mixed.notify_rebalance is True
+    assert mixed.score_drop_threshold == 20
+
+    # Rejet des booléens pour les champs numériques
+    for bad_payload in (
+        {"score_drop_threshold": True},
+        {"score_drop_threshold": 0},
+        {"score_drop_threshold": 101},
+        {"cooldown_hours": False},
+        {"cooldown_hours": -1},
+    ):
+        with pytest.raises(ValidationError):
+            AlertSettings.model_validate(bad_payload)
+
+
+def test_alert_models_accept_only_rebalance_and_watch() -> None:
+    allowed: tuple[AlertKind, ...] = ("REBALANCE", "WATCH")
+    for kind in allowed:
+        alert = StockAlert(symbol="  nvda ", kind=kind, title="Titre", detail="Détail")
+        assert alert.symbol == "NVDA"
+        assert alert.kind == kind
+
+        pending = PendingAlert(
+            id="alert-1",
+            symbol="msft",
+            kind=kind,
+            title="Titre",
+            detail="Détail",
+            created_at=datetime(2026, 12, 18, 12, 0),
+        )
+        assert pending.symbol == "MSFT"
+        assert pending.created_at.tzinfo == UTC
+        assert pending.read is False
+
+    for legacy_kind in (
+        "NEAR_52W_LOW",
+        "NEAR_52W_HIGH",
+        "PRICE_SURGE",
+        "PRICE_DROP",
+        "SCORE_SURGE",
+        "SCORE_DROP",
+        "VERDICT_UPGRADE",
+        "VERDICT_DOWNGRADE",
+        "OVERWEIGHT",
+    ):
+        with pytest.raises(ValidationError):
+            StockAlert(
+                symbol="NVDA",
+                kind=legacy_kind,  # type: ignore[arg-type]
+                title="Titre",
+                detail="Détail",
+            )
+        with pytest.raises(ValidationError):
+            PendingAlert(
+                id="alert-legacy",
+                symbol="NVDA",
+                kind=legacy_kind,  # type: ignore[arg-type]
+                title="Titre",
+                detail="Détail",
+            )
+
+
+def test_stock_data_quote_type_validation_and_legacy_fallback() -> None:
+    legacy = StockData.model_validate({"symbol": "AAPL", "name": "Apple Inc."})
+    assert legacy.quote_type is None
+
+    equity = StockData(symbol="AAPL", name="Apple Inc.", quote_type="EQUITY")
+    assert equity.quote_type == "EQUITY"
+
+    etf = StockData(symbol="CW8.PA", name="Amundi MSCI World", quote_type="ETF")
+    assert etf.quote_type == "ETF"
+
+    explicit_none = StockData(symbol="NVDA", name="NVIDIA", quote_type=None)
+    assert explicit_none.quote_type is None
+
+    for bad_quote_type in ("MUTUALFUND", "INDEX", "etf", "equity", "", 123):
+        with pytest.raises(ValidationError):
+            StockData.model_validate(
+                {
+                    "symbol": "TEST",
+                    "name": "Test Corp",
+                    "quote_type": bad_quote_type,
+                }
+            )
+
+
+def test_portfolio_profile_include_etfs_defaults_and_backwards_compatibility() -> None:
+    default_profile = PortfolioProfile(
+        id="alice",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance long terme",
+    )
+    assert default_profile.include_etfs is True
+
+    no_etf_profile = PortfolioProfile(
+        id="bob",
+        name="Bob",
+        email="bob@example.com",
+        strategy="Actions individuelles uniquement",
+        include_etfs=False,
+    )
+    assert no_etf_profile.include_etfs is False
+
+    # Rétrocompatibilité : un profil existant sans champ include_etfs revient avec True.
+    legacy = PortfolioProfile.model_validate(
+        {
+            "id": "legacy-user",
+            "name": "Legacy",
+            "email": "legacy@example.com",
+            "strategy": "Croissance",
+        }
+    )
+    assert legacy.include_etfs is True
+
+
+def test_suggest_position_context_supports_quote_type() -> None:
+    default_ctx = SuggestPositionContext(symbol="AAPL")
+    assert default_ctx.quote_type is None
+
+    etf_ctx = SuggestPositionContext(symbol="CW8.PA", quote_type="ETF")
+    assert etf_ctx.quote_type == "ETF"
+
+    equity_ctx = SuggestPositionContext(symbol="NVDA", quote_type="EQUITY")
+    assert equity_ctx.quote_type == "EQUITY"
+
+    with pytest.raises(ValidationError):
+        SuggestPositionContext.model_validate({"symbol": "CW8.PA", "quote_type": "MUTUALFUND"})

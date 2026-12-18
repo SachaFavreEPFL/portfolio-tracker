@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from fastapi.testclient import TestClient
 from google.oauth2 import id_token
 
+from portfolio_tracker.alerts import JsonAlertStateStore
 from portfolio_tracker.contracts import (
+    AlertKind,
     CatalogEntry,
     DiversificationIdea,
     DiversificationSuggestions,
@@ -22,16 +24,26 @@ from portfolio_tracker.contracts import (
     PortfolioProfile,
     PortfolioSnapshot,
     PreferencesConfig,
+    StockAlert,
     StockData,
     StockEvaluation,
     SuggestPositionContext,
 )
-from portfolio_tracker.firestore_store import FirestorePortfolioStore, FirestoreStoreError
+from portfolio_tracker.evaluator import EvaluationError
+from portfolio_tracker.firestore_store import (
+    FirestorePortfolioStore,
+    FirestoreStoreError,
+    InMemoryAlertInboxStore,
+    InMemoryApiUsageStore,
+)
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.gcs_store import GcsPreconditionError
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.web import (
     CONTENT_SECURITY_POLICY,
+    MONTHLY_JOB_SECRET_HEADER,
+    PWA_SESSION_COOKIE_NAME,
+    _sign_session_token,
     _SlidingWindowRateLimiter,
     create_app,
 )
@@ -124,6 +136,7 @@ class _FakeEvaluator:
 class _FakeSuggester:
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[str]]] = []
+        self.detailed_calls: list[dict[str, Any]] = []
 
     def suggest_diversification(
         self,
@@ -132,9 +145,18 @@ class _FakeSuggester:
         watchlist_positions: Sequence[SuggestPositionContext],
         strategy: str,
         max_position_pct: float,
+        include_etfs: bool = True,
     ) -> DiversificationSuggestions:
-        _ = (watchlist_positions, max_position_pct)
         self.calls.append((strategy, [p.symbol for p in held_positions]))
+        self.detailed_calls.append(
+            {
+                "held_positions": list(held_positions),
+                "watchlist_positions": list(watchlist_positions),
+                "strategy": strategy,
+                "max_position_pct": max_position_pct,
+                "include_etfs": include_etfs,
+            }
+        )
         return DiversificationSuggestions(
             ideas=[
                 DiversificationIdea(
@@ -164,6 +186,7 @@ class _FakeSuggester:
 class _FakeAdvisor:
     def __init__(self) -> None:
         self.calls: list[float | None] = []
+        self.detailed_calls: list[dict[str, Any]] = []
 
     def advise_portfolio(
         self,
@@ -173,9 +196,19 @@ class _FakeAdvisor:
         strategy: str,
         max_position_pct: float,
         budget_amount: float | None = None,
+        include_etfs: bool = True,
     ) -> PortfolioAdvice:
-        _ = (held_positions, watchlist_positions, strategy, max_position_pct)
         self.calls.append(budget_amount)
+        self.detailed_calls.append(
+            {
+                "held_positions": list(held_positions),
+                "watchlist_positions": list(watchlist_positions),
+                "strategy": strategy,
+                "max_position_pct": max_position_pct,
+                "budget_amount": budget_amount,
+                "include_etfs": include_etfs,
+            }
+        )
         is_budget = budget_amount is not None
         return PortfolioAdvice(
             diagnosis="Portefeuille concentré sur la technologie.",
@@ -517,6 +550,8 @@ def test_business_api_endpoints_and_strict_session_isolation(
         ("POST", "/api/advise"),
         ("PATCH", "/api/profile"),
         ("PATCH", "/api/profile/alerts"),
+        ("GET", "/api/alerts"),
+        ("POST", "/api/alerts/ack"),
     ):
         assert anon.request(method, path).status_code == 401
 
@@ -1815,3 +1850,824 @@ def test_api_search_stock_creates_new_catalog_entry_via_atomic_update(
     assert persisted.evaluation is None
     assert persisted.evaluation_updated_at is None
 
+
+def test_api_routes_record_user_usage_telemetry_and_skip_catalog_hits(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    alice = PortfolioProfile(
+        id="alice",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance",
+        snapshot=PortfolioSnapshot(
+            positions=[
+                PortfolioPosition(symbol="AAPL", shares=2.0),
+                PortfolioPosition(symbol="MSFT", shares=0.0),
+            ],
+            updated_at=now,
+        ),
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    aapl_stock = StockData(
+        symbol="AAPL",
+        name="Apple Inc.",
+        price=200.0,
+        currency="EUR",
+        sector="Technology",
+    )
+    msft_stock = StockData(
+        symbol="MSFT",
+        name="Microsoft Corp.",
+        price=410.0,
+        currency="EUR",
+        sector="Technology",
+    )
+    aapl_eval = StockEvaluation(
+        symbol="AAPL",
+        score=82,
+        verdict="ACHAT",
+        comment="Position solide.",
+        summary="Solidité financière.",
+        strengths=["Marges"],
+        risks=["Valorisation"],
+        model="gemini-test",
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=aapl_stock,
+            evaluation=aapl_eval,
+            updated_at=now,
+            market_updated_at=now,
+            evaluation_updated_at=now,
+        )
+    )
+
+    class _FakeMarketData:
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            _ = force_refresh
+            norm = symbol.strip().upper()
+            if norm == "MSFT":
+                return msft_stock
+            if norm == "NVDA":
+                return StockData(
+                    symbol="NVDA",
+                    name="NVIDIA Corp.",
+                    price=135.0,
+                    currency="EUR",
+                    sector="Technology",
+                )
+            raise StockNotFoundError(f"{norm} introuvable")
+
+    class _FakeGemini:
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            if stock.symbol == "NVDA":
+                raise EvaluationError(
+                    "HTTP 403 ?key=AIzaSySecretUserEvalKey1234567890"
+                )
+            return aapl_eval.model_copy(update={"symbol": stock.symbol, "score": 75})
+
+        def suggest_diversification(self, **kwargs: Any) -> DiversificationSuggestions:
+            _ = kwargs
+            return DiversificationSuggestions(
+                model="gemini-test",
+                ideas=[
+                    DiversificationIdea(
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        rationale="Défensif.",
+                    ),
+                    DiversificationIdea(
+                        symbol="XOM",
+                        name="Exxon Mobil",
+                        sector="Énergie",
+                        rationale="Couverture inflation.",
+                    ),
+                    DiversificationIdea(
+                        symbol="PG",
+                        name="Procter & Gamble",
+                        sector="Consommation",
+                        rationale="Flux stables.",
+                    ),
+                ],
+            )
+
+        def advise_portfolio(self, **kwargs: Any) -> PortfolioAdvice:
+            _ = kwargs
+            return PortfolioAdvice(
+                model="gemini-test",
+                diagnosis="Portefeuille concentré sur la technologie.",
+                recommendations=[
+                    PortfolioAdviceItem(
+                        action="ALLEGER",
+                        symbol="AAPL",
+                        name="Apple Inc.",
+                        sector="Technology",
+                        rationale="Réduire la concentration.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="DIVERSIFIER",
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        rationale="Ajouter un pilier défensif.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="DIVERSIFIER",
+                        symbol="XOM",
+                        name="Exxon Mobil",
+                        sector="Énergie",
+                        rationale="Couvrir l'inflation.",
+                    ),
+                ],
+            )
+
+    usage_store = InMemoryApiUsageStore()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    gemini = _FakeGemini()
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        api_usage_store=usage_store,
+        market_data=_FakeMarketData(),
+        evaluator=gemini,
+        suggester=gemini,
+        advisor=gemini,
+        google_oauth_client_id="test-client-id",
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # 1. /api/portfolio : AAPL est en catalogue -> 0 appel yfinance
+    assert client.get("/api/portfolio").status_code == 200
+    assert usage_store.logs == []
+
+    # 2. /api/eval/AAPL : hit catalogue -> 0 appel externe
+    assert client.post("/api/eval/AAPL").status_code == 200
+    assert usage_store.logs == []
+
+    # 3. /api/stocks/msft/search -> yfinance search success
+    assert client.post("/api/stocks/msft/search").status_code == 200
+    assert len(usage_store.logs) == 1
+    search_log = usage_store.logs[-1]
+    assert search_log.provider == "yfinance"
+    assert search_log.operation == "search"
+    assert search_log.actor_type == "user"
+    assert search_log.actor_id == "alice"
+    assert search_log.symbols == ["MSFT"]
+    assert search_log.status == "success"
+
+    # 4. /api/eval/NVDA -> yfinance quote success + gemini evaluate error (sanitisé)
+    eval_resp = client.post("/api/eval/NVDA")
+    assert eval_resp.status_code == 503
+    assert len(usage_store.logs) == 3
+    yf_quote_log, gemini_eval_log = usage_store.logs[1], usage_store.logs[2]
+    assert yf_quote_log.provider == "yfinance"
+    assert yf_quote_log.operation == "quote"
+    assert yf_quote_log.symbols == ["NVDA"]
+    assert yf_quote_log.status == "success"
+    assert gemini_eval_log.provider == "gemini"
+    assert gemini_eval_log.operation == "evaluate"
+    assert gemini_eval_log.actor_type == "user"
+    assert gemini_eval_log.actor_id == "alice"
+    assert gemini_eval_log.symbols == ["NVDA"]
+    assert gemini_eval_log.status == "error"
+    assert gemini_eval_log.error_type == "EvaluationError"
+    assert "AIzaSySecretUserEvalKey1234567890" not in str(gemini_eval_log.error_message)
+
+    # 5. /api/suggest -> gemini suggest success
+    assert client.post("/api/suggest").status_code == 200
+    suggest_log = usage_store.logs[-1]
+    assert suggest_log.provider == "gemini"
+    assert suggest_log.operation == "suggest"
+    assert suggest_log.actor_type == "user"
+    assert suggest_log.actor_id == "alice"
+    assert suggest_log.symbols == ["AAPL", "MSFT"]
+    assert suggest_log.status == "success"
+
+    # 6. /api/advise -> gemini advise success
+    assert client.post("/api/advise").status_code == 200
+    advise_log = usage_store.logs[-1]
+    assert advise_log.provider == "gemini"
+    assert advise_log.operation == "advise"
+    assert advise_log.actor_type == "user"
+    assert advise_log.actor_id == "alice"
+    assert advise_log.symbols == ["AAPL", "MSFT"]
+    assert advise_log.status == "success"
+
+
+def test_api_tickers_index_requires_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie que GET /api/tickers/index exige une session authentifiée et renvoie l'index statique."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    unauth = client.get("/api/tickers/index")
+    assert unauth.status_code == 401
+
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    resp = client.get("/api/tickers/index")
+    assert resp.status_code == 200
+    assert resp.headers.get("Cache-Control") == "private, max-age=3600"
+
+    items = resp.json()
+    assert isinstance(items, list)
+    assert len(items) > 100
+    by_symbol = {item["s"]: item for item in items}
+    for expected in ("AAPL", "CW8.PA", "MC.PA", "SAP.DE", "SPY", "QQQ"):
+        assert expected in by_symbol
+        assert set(by_symbol[expected].keys()) == {"s", "n", "e", "t"}
+
+
+def test_api_tickers_index_merges_catalog_without_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie la fusion de l'index statique avec le catalogue Firestore sans doublons."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple Duplicate Entry", price=210.0),
+            updated_at=now,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="RKLB",
+            stock=StockData(symbol="RKLB", name="Rocket Lab USA Inc.", price=22.5),
+            updated_at=now,
+        )
+    )
+
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/tickers/index")
+    assert resp.status_code == 200
+    items = resp.json()
+
+    aapl_entries = [item for item in items if item["s"] == "AAPL"]
+    assert len(aapl_entries) == 1
+    assert aapl_entries[0]["n"] == "Apple Inc."
+
+    rklb_entries = [item for item in items if item["s"] == "RKLB"]
+    assert rklb_entries == [
+        {"s": "RKLB", "n": "Rocket Lab USA Inc.", "e": "", "t": "EQUITY"}
+    ]
+
+
+def test_api_tickers_index_uses_1h_memory_cache_and_refreshes_after_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie le cache mémoire serveur TTL 1h (3600s) et le rafraîchissement après expiration."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+
+    list_calls = 0
+    orig_list_symbols = catalog_store.list_symbols
+
+    def _spy_list_symbols() -> set[str]:
+        nonlocal list_calls
+        list_calls += 1
+        return orig_list_symbols()
+
+    monkeypatch.setattr(catalog_store, "list_symbols", _spy_list_symbols)
+
+    current_time = 1000.0
+    monkeypatch.setattr("portfolio_tracker.web.time.monotonic", lambda: current_time)
+
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp1 = client.get("/api/tickers/index")
+    assert resp1.status_code == 200
+    assert resp1.headers.get("Cache-Control") == "private, max-age=3600"
+    assert list_calls == 1
+    assert all(item["s"] != "ASTS" for item in resp1.json())
+
+    # Ajoute un nouveau titre au catalogue pendant la fenêtre de cache (t = 1500s < 4600s).
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="ASTS",
+            stock=StockData(symbol="ASTS", name="AST SpaceMobile Inc.", price=25.0),
+            updated_at=now,
+        )
+    )
+    current_time = 1500.0
+    resp2 = client.get("/api/tickers/index")
+    assert resp2.status_code == 200
+    assert resp2.headers.get("Cache-Control") == "private, max-age=3600"
+    assert list_calls == 1
+    assert all(item["s"] != "ASTS" for item in resp2.json())
+
+    # Après expiration du TTL (3600s), le cache est rechargé avec ASTS.
+    current_time = 4600.0
+    resp3 = client.get("/api/tickers/index")
+    assert resp3.status_code == 200
+    assert list_calls == 2
+    assert any(
+        item == {"s": "ASTS", "n": "AST SpaceMobile Inc.", "e": "", "t": "EQUITY"}
+        for item in resp3.json()
+    )
+
+
+def test_api_tickers_index_uses_list_entries_without_n_plus_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vérifie que /api/tickers/index utilise list_entries() sans appeler list_symbols() ni get_entry()."""
+
+    class _BatchCatalogStore:
+        def __init__(self, entries: list[CatalogEntry]) -> None:
+            self._entries = entries
+            self.list_entries_calls = 0
+            self.list_symbols_calls = 0
+            self.get_entry_calls = 0
+
+        def list_entries(self) -> list[CatalogEntry]:
+            self.list_entries_calls += 1
+            return list(self._entries)
+
+        def list_symbols(self) -> set[str]:
+            self.list_symbols_calls += 1
+            raise AssertionError("list_symbols() ne doit pas être appelé quand list_entries() existe")
+
+        def get_entry(self, symbol: str) -> CatalogEntry:
+            self.get_entry_calls += 1
+            raise AssertionError(f"get_entry({symbol!r}) ne doit pas être appelé en mode batch")
+
+    now = datetime(2026, 4, 15, 10, 0, tzinfo=UTC)
+    catalog_store = _BatchCatalogStore(
+        [
+            CatalogEntry(
+                symbol="AAPL",
+                stock=StockData(symbol="AAPL", name="Apple Duplicate Entry", price=210.0),
+                updated_at=now,
+            ),
+            CatalogEntry(
+                symbol="RKLB",
+                stock=StockData(symbol="RKLB", name="Rocket Lab USA Inc.", price=22.5),
+                updated_at=now,
+            ),
+            CatalogEntry(
+                symbol="ZETF.TEST",
+                stock=StockData(
+                    symbol="ZETF.TEST",
+                    name="Test Global ETF",
+                    price=125.0,
+                    quote_type="ETF",
+                ),
+                updated_at=now,
+            ),
+        ]
+    )
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,  # type: ignore[arg-type]
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/tickers/index")
+    assert resp.status_code == 200
+    assert catalog_store.list_entries_calls == 1
+    assert catalog_store.list_symbols_calls == 0
+    assert catalog_store.get_entry_calls == 0
+
+    items = resp.json()
+    aapl_entries = [item for item in items if item["s"] == "AAPL"]
+    assert len(aapl_entries) == 1
+    assert aapl_entries[0]["n"] == "Apple Inc."
+    assert {"s": "RKLB", "n": "Rocket Lab USA Inc.", "e": "", "t": "EQUITY"} in items
+    assert {"s": "ZETF.TEST", "n": "Test Global ETF", "e": "", "t": "ETF"} in items
+
+
+def test_api_alerts_list_ack_and_refresh_catalog_inbox(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie GET /api/alerts, POST /api/alerts/ack, validation PATCH /api/profile/alerts et /jobs/refresh-catalog."""
+    alice = _make_profile(
+        profile_id="alice",
+        name="Alice",
+        email="alice@example.com",
+        positions=[PortfolioPosition(symbol="AAPL", shares=2)],
+    )
+    bob = _make_profile(
+        profile_id="bob",
+        name="Bob",
+        email="bob@example.com",
+        positions=[PortfolioPosition(symbol="NVDA", shares=1)],
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice, bob]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = datetime(2026, 12, 16, 7, 0, tzinfo=UTC)
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="CONSERVER",
+                score=55,
+                comment="Neutre.",
+                summary="Résumé.",
+                strengths=["Écosystème"],
+                risks=["Croissance"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="NVDA",
+            stock=StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="NVDA",
+                verdict="ACHAT",
+                score=82,
+                comment="Solide.",
+                summary="Résumé.",
+                strengths=["IA"],
+                risks=["Valorisation"],
+                model="gemini-test",
+            ),
+            updated_at=datetime.now(UTC),
+        )
+    )
+
+    class _UpgradingEvaluator:
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            return StockEvaluation(
+                symbol=stock.symbol,
+                verdict="ACHAT",
+                score=80,
+                comment="Point d'entrée.",
+                summary="Résumé.",
+                strengths=["Marges"],
+                risks=["Cycle"],
+                model="gemini-test",
+            )
+
+    inbox_store = InMemoryAlertInboxStore()
+    alert_state_store = JsonAlertStateStore(directory=tmp_path / "alerts")
+    secret = "refresh-inbox-secret"
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "alice-token": {"email": "alice@example.com", "email_verified": True},
+            "bob-token": {"email": "bob@example.com", "email_verified": True},
+        },
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        alert_state_store=alert_state_store,
+        alert_inbox_store=inbox_store,
+        market_data=_FakeMarketDataProvider(
+            {
+                "AAPL": StockData(symbol="AAPL", name="Apple", price=170.0, currency="USD"),
+                "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
+            }
+        ),
+        evaluator=_UpgradingEvaluator(),
+        monthly_job_secret=secret,
+        google_oauth_client_id="test-client-id",
+    )
+
+    alice_client = TestClient(app, headers={"Origin": "http://testserver"})
+    bob_client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert alice_client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    assert bob_client.post("/api/auth/google", json={"id_token": "bob-token"}).status_code == 200
+
+    # Validation booléens sur PATCH /api/profile/alerts
+    bad_patch = alice_client.patch(
+        "/api/profile/alerts",
+        json={"score_drop_threshold": True},
+    )
+    assert bad_patch.status_code == 422
+
+    # 1er refresh : déclenche des alertes pour Alice et les enregistre dans l'inbox
+    resp1 = alice_client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
+    assert resp1.status_code == 200
+    triggered_count = resp1.json()["alerts"]["triggered"]
+    assert triggered_count >= 1
+
+    # 2e refresh immédiat : cooldown actif -> aucune alerte supplémentaire dans l'inbox
+    resp2 = alice_client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
+    assert resp2.status_code == 200
+    assert resp2.json()["alerts"]["triggered"] == 0
+
+    # GET /api/alerts retourne les alertes d'Alice (isolées de Bob)
+    alice_alerts_resp = alice_client.get("/api/alerts")
+    assert alice_alerts_resp.status_code == 200
+    alice_alerts = alice_alerts_resp.json()["alerts"]
+    assert len(alice_alerts) == triggered_count
+    assert bob_client.get("/api/alerts").json()["alerts"] == []
+
+    # Ajoute une alerte supplémentaire à Alice pour tester l'acquittement partiel puis global
+    sample_kind: AlertKind = get_args(AlertKind)[0]
+    extra = inbox_store.append_alerts(
+        "alice",
+        [StockAlert(symbol="MSFT", kind=sample_kind, title="Test", detail="Détail")],
+        now=datetime.now(UTC) + timedelta(seconds=1),
+    )
+    assert len(alice_client.get("/api/alerts").json()["alerts"]) == triggered_count + 1
+
+    ack_partial = alice_client.post(
+        "/api/alerts/ack",
+        json={"alert_ids": [extra[0].id]},
+    )
+    assert ack_partial.status_code == 200
+    assert ack_partial.json() == {"acked": 1, "remaining": triggered_count}
+
+    ack_all = alice_client.post("/api/alerts/ack")
+    assert ack_all.status_code == 200
+    assert ack_all.json() == {"acked": triggered_count, "remaining": 0}
+    assert alice_client.get("/api/alerts").json()["alerts"] == []
+
+
+def test_etf_register_profile_update_quote_type_and_ai_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "default-token": {"email": "default@example.com", "email_verified": True},
+            "noetf-token": {"email": "noetf@example.com", "email_verified": True},
+        },
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    etf_stock = StockData(
+        symbol="IWDA.AS",
+        name="iShares Core MSCI World UCITS ETF",
+        price=100.0,
+        currency="EUR",
+        quote_type="ETF",
+    )
+    equity_stock = StockData(
+        symbol="AAPL",
+        name="Apple Inc.",
+        price=200.0,
+        currency="USD",
+        sector="Technology",
+        country="United States",
+        quote_type="EQUITY",
+    )
+    watch_etf = StockData(
+        symbol="CW8.PA",
+        name="Amundi MSCI World UCITS ETF",
+        price=500.0,
+        currency="EUR",
+        quote_type="ETF",
+    )
+    now = datetime.now(UTC)
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="IWDA.AS",
+            stock=etf_stock,
+            updated_at=now,
+            market_updated_at=now,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=equity_stock,
+            updated_at=now,
+            market_updated_at=now,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="CW8.PA",
+            stock=watch_etf,
+            updated_at=now,
+            market_updated_at=now,
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "IWDA.AS": etf_stock,
+            "AAPL": equity_stock,
+            "CW8.PA": watch_etf,
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.9),
+        }
+    )
+    evaluator = _FakeEvaluator()
+    suggester = _FakeSuggester()
+    advisor = _FakeAdvisor()
+
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        suggester=suggester,
+        advisor=advisor,
+        api_usage_store=InMemoryApiUsageStore(),
+        ai_cooldown_seconds=0.0,
+    )
+
+    # 1. Inscription par défaut -> include_etfs=True
+    client_default = TestClient(app, headers={"Origin": "http://testserver"})
+    reg_default = client_default.post(
+        "/api/auth/register",
+        json={
+            "id_token": "default-token",
+            "name": "Alice ETF",
+            "strategy": "Core-Satellite",
+            "max_position_pct": 30.0,
+            "base_currency": "EUR",
+        },
+    )
+    assert reg_default.status_code == 201
+    assert reg_default.json()["profile"]["include_etfs"] is True
+    assert client_default.get("/api/me").json()["include_etfs"] is True
+
+    # 2. Inscription avec include_etfs=False explicite
+    client_noetf = TestClient(app, headers={"Origin": "http://testserver"})
+    reg_noetf = client_noetf.post(
+        "/api/auth/register",
+        json={
+            "id_token": "noetf-token",
+            "name": "Bob Actions",
+            "strategy": "Stock picking pur",
+            "max_position_pct": 25.0,
+            "base_currency": "EUR",
+            "include_etfs": False,
+        },
+    )
+    assert reg_noetf.status_code == 201
+    assert reg_noetf.json()["profile"]["include_etfs"] is False
+    assert client_noetf.get("/api/me").json()["include_etfs"] is False
+
+    # 3. Ajout d'un ETF + une action détenus + un ETF en watchlist pour Alice
+    assert client_default.post("/api/positions/buy", json={"symbol": "IWDA.AS", "quantity": 5}).status_code == 200
+    assert client_default.post("/api/positions/buy", json={"symbol": "AAPL", "quantity": 2}).status_code == 200
+    assert client_default.post("/api/positions/watch", json={"symbol": "CW8.PA"}).status_code == 200
+
+    # 4. GET /api/portfolio expose quote_type sur positions et watchlist
+    pf_resp = client_default.get("/api/portfolio")
+    assert pf_resp.status_code == 200
+    pf = pf_resp.json()
+    pos_by_sym = {item["symbol"]: item for item in pf["positions"]}
+    assert pos_by_sym["IWDA.AS"]["quote_type"] == "ETF"
+    assert pos_by_sym["AAPL"]["quote_type"] == "EQUITY"
+    assert pf["watchlist"][0]["symbol"] == "CW8.PA"
+    assert pf["watchlist"][0]["quote_type"] == "ETF"
+
+    # 5. POST /api/stocks/{symbol}/search et /api/eval/{symbol} exposent quote_type
+    search_resp = client_default.post("/api/stocks/IWDA.AS/search")
+    assert search_resp.status_code == 200
+    assert search_resp.json()["stock"]["quote_type"] == "ETF"
+
+    eval_resp = client_default.post("/api/eval/IWDA.AS")
+    assert eval_resp.status_code == 200
+    assert eval_resp.json()["stock"]["quote_type"] == "ETF"
+
+    # 6. POST /api/suggest et /api/advise transmettent include_etfs=True et quote_type
+    assert client_default.post("/api/suggest").status_code == 200
+    assert len(suggester.detailed_calls) == 1
+    suggest_call_1 = suggester.detailed_calls[0]
+    assert suggest_call_1["include_etfs"] is True
+    held_types = {p.symbol: p.quote_type for p in suggest_call_1["held_positions"]}
+    watch_types = {p.symbol: p.quote_type for p in suggest_call_1["watchlist_positions"]}
+    assert held_types == {"IWDA.AS": "ETF", "AAPL": "EQUITY"}
+    assert watch_types == {"CW8.PA": "ETF"}
+
+    assert client_default.post("/api/advise").status_code == 200
+    assert len(advisor.detailed_calls) == 1
+    advise_call_1 = advisor.detailed_calls[0]
+    assert advise_call_1["include_etfs"] is True
+    assert {p.symbol: p.quote_type for p in advise_call_1["held_positions"]} == {
+        "IWDA.AS": "ETF",
+        "AAPL": "EQUITY",
+    }
+    assert {p.symbol: p.quote_type for p in advise_call_1["watchlist_positions"]} == {
+        "CW8.PA": "ETF",
+    }
+
+    # 7. PATCH /api/profile désactive include_etfs et répercute sur /api/suggest & /api/advise
+    patch_resp = client_default.patch("/api/profile", json={"include_etfs": False})
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["include_etfs"] is False
+    assert client_default.get("/api/me").json()["include_etfs"] is False
+
+    assert client_default.post("/api/suggest").status_code == 200
+    assert suggester.detailed_calls[-1]["include_etfs"] is False
+
+    assert client_default.post("/api/advise").status_code == 200
+    assert advisor.detailed_calls[-1]["include_etfs"] is False
+
+
+def test_short_pwa_session_secret_fails_closed_with_503(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie qu'un PWA_SESSION_SECRET < 32 caractères provoque HTTP 503 sur auth et /api/me."""
+    short_secret = "trop-court"
+    monkeypatch.setenv("PWA_SESSION_SECRET", short_secret)
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com")
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "alice-token": {"email": "alice@example.com", "email_verified": True},
+            "bob-token": {"email": "bob@example.com", "email_verified": True},
+        },
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    google_resp = client.post("/api/auth/google", json={"id_token": "alice-token"})
+    assert google_resp.status_code == 503
+    assert PWA_SESSION_COOKIE_NAME not in google_resp.cookies
+    assert short_secret not in google_resp.json()["detail"]
+
+    register_resp = client.post(
+        "/api/auth/register",
+        json={
+            "id_token": "bob-token",
+            "name": "Bob",
+            "strategy": "Croissance",
+        },
+    )
+    assert register_resp.status_code == 503
+    assert PWA_SESSION_COOKIE_NAME not in register_resp.cookies
+    assert short_secret not in register_resp.json()["detail"]
+
+    me_unauth_resp = client.get("/api/me")
+    assert me_unauth_resp.status_code == 503
+    assert short_secret not in me_unauth_resp.json()["detail"]
+
+    forged_cookie = _sign_session_token(alice.id, short_secret)
+    client.cookies.set(PWA_SESSION_COOKIE_NAME, forged_cookie)
+    me_signed_resp = client.get("/api/me")
+    assert me_signed_resp.status_code == 503
+    assert short_secret not in me_signed_resp.json()["detail"]

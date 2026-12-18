@@ -12,18 +12,12 @@ SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
+QuoteType = Literal["EQUITY", "ETF"]
 AdviseActionType = Literal["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"]
-AlertKind = Literal[
-    "VERDICT_UPGRADE",
-    "VERDICT_DOWNGRADE",
-    "SCORE_SURGE",
-    "SCORE_DROP",
-    "PRICE_SURGE",
-    "PRICE_DROP",
-    "NEAR_52W_LOW",
-    "NEAR_52W_HIGH",
-    "OVERWEIGHT",
-]
+ApiUsageProvider = Literal["yfinance", "gemini"]
+ApiUsageActorType = Literal["user", "job"]
+ApiUsageStatus = Literal["success", "error"]
+AlertKind = Literal["REBALANCE", "WATCH"]
 
 VERDICT_DISPLAY_LABELS: dict[Verdict, str] = {
     "ACHAT": "Achat",
@@ -70,6 +64,7 @@ class StockData(BaseModel):
     operating_cash_flow: float | None = None
     return_on_equity: float | None = None
     earnings_growth: float | None = None
+    quote_type: QuoteType | None = None
 
     @field_validator("symbol", "name", mode="before")
     @classmethod
@@ -298,19 +293,29 @@ class PortfolioValuation(BaseModel):
 class AlertSettings(BaseModel):
     """Paramètres d'alertes passives d'un profil."""
 
-    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False, extra="ignore")
 
     enabled: bool = True
-    score_delta_threshold: int = Field(default=10, ge=1, le=100)
-    price_change_pct_threshold: float = Field(default=8.0, gt=0, le=100)
-    near_52w_margin_pct: float = Field(default=5.0, ge=0, le=50)
-    cooldown_hours: int = Field(default=72, ge=0)
-    notify_overweight: bool = True
+    notify_rebalance: bool = True
+    notify_watch: bool = True
+    score_drop_threshold: int = Field(default=10, ge=1, le=100)
+    cooldown_hours: int = Field(default=168, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_fields(cls, data: Any) -> Any:
+        # Assure la rétrocompatibilité des anciens profils (champs supprimés ou renommés).
+        if not isinstance(data, Mapping):
+            return data
+        migrated = dict(data)
+        if "score_drop_threshold" not in migrated and migrated.get("score_delta_threshold") is not None:
+            migrated["score_drop_threshold"] = migrated["score_delta_threshold"]
+        if "notify_rebalance" not in migrated and migrated.get("notify_overweight") is not None:
+            migrated["notify_rebalance"] = migrated["notify_overweight"]
+        return migrated
 
     @field_validator(
-        "score_delta_threshold",
-        "price_change_pct_threshold",
-        "near_52w_margin_pct",
+        "score_drop_threshold",
         "cooldown_hours",
         mode="before",
     )
@@ -334,11 +339,41 @@ class StockAlert(BaseModel):
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
 
-
     @field_validator("title", "detail", mode="before")
     @classmethod
     def _validate_non_empty_texts(cls, value: Any) -> str:
         return _require_non_empty_str(value)
+
+
+class PendingAlert(BaseModel):
+    """Alerte persistée dans la boîte de réception d'un profil."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False, extra="ignore")
+
+    id: str
+    symbol: str
+    kind: AlertKind
+    title: str
+    detail: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    read: bool = False
+
+    @field_validator("id", "title", "detail", mode="before")
+    @classmethod
+    def _validate_non_empty_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("created_at", mode="after")
+    @classmethod
+    def _normalize_created_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
 
 class AlertStateStore(Protocol):
@@ -360,6 +395,7 @@ class PortfolioProfile(BaseModel):
     strategy: str
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
+    include_etfs: bool = True
     alerts: AlertSettings = Field(default_factory=AlertSettings)
     snapshot: PortfolioSnapshot = Field(
         default_factory=lambda: PortfolioSnapshot(updated_at=datetime.now(UTC))
@@ -593,6 +629,7 @@ class SuggestPositionContext(BaseModel):
     score: int | None = None
     verdict: str | None = None
     summary: str | None = None
+    quote_type: QuoteType | None = None
 
     @field_validator("symbol", mode="before")
     @classmethod
@@ -678,6 +715,7 @@ class StockSuggester(Protocol):
         watchlist_positions: Sequence[SuggestPositionContext],
         strategy: str,
         max_position_pct: float,
+        include_etfs: bool = True,
     ) -> DiversificationSuggestions: ...
 
 
@@ -809,4 +847,76 @@ class StockAdvisor(Protocol):
         strategy: str,
         max_position_pct: float,
         budget_amount: float | None = None,
+        include_etfs: bool = True,
     ) -> PortfolioAdvice: ...
+
+
+def _ensure_utc_datetime(value: Any, *, field_name: str) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field_name} doit être un datetime valide.")
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+class ApiUsageLog(BaseModel):
+    """Journal immuable d'un appel externe réel vers yfinance ou Gemini."""
+
+    model_config = ConfigDict(frozen=True)
+
+    timestamp: datetime
+    provider: ApiUsageProvider
+    operation: str
+    actor_type: ApiUsageActorType
+    actor_id: str
+    symbols: list[str] = Field(default_factory=list)
+    status: ApiUsageStatus
+    error_type: str | None = None
+    error_message: str | None = None
+    duration_ms: int = Field(ge=0)
+    expire_at: datetime
+
+    @field_validator("timestamp", "expire_at", mode="after")
+    @classmethod
+    def _normalize_timestamps(cls, value: datetime, info: Any) -> datetime:
+        return _ensure_utc_datetime(value, field_name=str(info.field_name or "timestamp"))
+
+    @field_validator("operation", mode="before")
+    @classmethod
+    def _validate_operation(cls, value: Any) -> str:
+        return _normalize_bounded_text(value, max_length=64, field_name="operation")
+
+    @field_validator("actor_id", mode="before")
+    @classmethod
+    def _validate_actor_id(cls, value: Any) -> str:
+        return _normalize_bounded_text(value, max_length=128, field_name="actor_id")
+
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def _validate_symbols(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise ValueError("symbols doit être une liste de symboles.")
+        return [normalize_symbol(item, field_name="symbols") for item in value]
+
+    @field_validator("error_type", "error_message", mode="before")
+    @classmethod
+    def _normalize_optional_error_text(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Ce champ d'erreur doit être une chaîne de caractères.")
+        stripped = value.strip()
+        return stripped if stripped else None
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def _validate_duration_ms(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="duration_ms")
+
+
+class ApiUsageStore(Protocol):
+    """Contrat d'interface pour la journalisation des appels API externes."""
+
+    def record_call(self, log: ApiUsageLog) -> None: ...

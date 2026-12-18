@@ -60,6 +60,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   const [strategy, setStrategy] = useState(profile.strategy);
   const [maxPosPct, setMaxPosPct] = useState(String(profile.max_position_pct));
   const [baseCurrency, setBaseCurrency] = useState(profile.base_currency ?? 'EUR');
+  const [includeEtfs, setIncludeEtfs] = useState(profile.include_etfs ?? true);
   const [profileSaving, setProfileSaving] = useState(false);
   const [profileMsg, setProfileMsg] = useState<string | null>(null);
 
@@ -69,6 +70,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     setStrategy(profile.strategy);
     setMaxPosPct(String(profile.max_position_pct));
     setBaseCurrency(profile.base_currency ?? 'EUR');
+    setIncludeEtfs(profile.include_etfs ?? true);
   }, [profile]);
 
   const handleSuggest = async () => {
@@ -138,6 +140,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         strategy: strategy.trim(),
         max_position_pct: Number(maxPosPct),
         base_currency: baseCurrency.trim() || null,
+        include_etfs: includeEtfs,
       });
       onProfileUpdated(updated);
       setProfileMsg('Profil et stratégie mis à jour.');
@@ -367,12 +370,24 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           </label>
 
           <label className="flex items-center justify-between text-sm">
-            <span>Alerter en cas de surpondération</span>
+            <span>À rééquilibrer (surpondération ou verdict VENDRE)</span>
             <input
               type="checkbox"
-              checked={alerts.notify_overweight}
+              checked={alerts.notify_rebalance}
               onChange={(e) =>
-                setAlerts({ ...alerts, notify_overweight: e.target.checked })
+                setAlerts({ ...alerts, notify_rebalance: e.target.checked })
+              }
+              className="h-4 w-4 accent-[#6366F1]"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-sm">
+            <span>À surveiller (dégradation ou opportunité watchlist)</span>
+            <input
+              type="checkbox"
+              checked={alerts.notify_watch}
+              onChange={(e) =>
+                setAlerts({ ...alerts, notify_watch: e.target.checked })
               }
               className="h-4 w-4 accent-[#6366F1]"
             />
@@ -381,50 +396,15 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
-                Delta score (/100)
+                Chute de score min. (/100)
               </label>
               <input
                 type="number"
                 min={1}
                 max={100}
-                value={alerts.score_delta_threshold}
+                value={alerts.score_drop_threshold}
                 onChange={(e) =>
-                  setAlerts({ ...alerts, score_delta_threshold: Number(e.target.value) })
-                }
-                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
-                Variation cours (%)
-              </label>
-              <input
-                type="number"
-                min={0.5}
-                max={100}
-                step="0.5"
-                value={alerts.price_change_pct_threshold}
-                onChange={(e) =>
-                  setAlerts({
-                    ...alerts,
-                    price_change_pct_threshold: Number(e.target.value),
-                  })
-                }
-                className="input-surface w-full px-3 py-2 text-sm tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
-                Marge 52 sem. (%)
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={50}
-                step="0.5"
-                value={alerts.near_52w_margin_pct}
-                onChange={(e) =>
-                  setAlerts({ ...alerts, near_52w_margin_pct: Number(e.target.value) })
+                  setAlerts({ ...alerts, score_drop_threshold: Number(e.target.value) })
                 }
                 className="input-surface w-full px-3 py-2 text-sm tabular-nums"
               />
@@ -522,6 +502,16 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               </select>
             </div>
           </div>
+
+          <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
+            <span>Inclure des propositions d&apos;ETF (diversification)</span>
+            <input
+              type="checkbox"
+              checked={includeEtfs}
+              onChange={(e) => setIncludeEtfs(e.target.checked)}
+              className="h-4 w-4 shrink-0 accent-[#6366F1]"
+            />
+          </label>
 
           {profileMsg && <p className="text-xs text-[#10B981]">{profileMsg}</p>}
 

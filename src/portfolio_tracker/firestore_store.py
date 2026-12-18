@@ -2,26 +2,31 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
 import threading
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from portfolio_tracker.contracts import (
+    AlertKind,
     AlertSettings,
     AlertStateStore,
+    ApiUsageLog,
+    ApiUsageStore,
     CatalogEntry,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
     PortfolioStore,
     PreferencesConfig,
+    StockAlert,
     StockCatalogStore,
     StockData,
     merge_catalog_market_data,
@@ -36,6 +41,34 @@ CLOUD_RUN_SERVICE_ENV_VAR = "K_SERVICE"
 DEFAULT_PROFILES_COLLECTION = "profiles"
 DEFAULT_CATALOG_COLLECTION = "catalog"
 DEFAULT_ALERT_STATES_COLLECTION = "alert_states"
+DEFAULT_ALERT_INBOX_COLLECTION = "alert_inbox"
+DEFAULT_ALERT_INBOX_LIMIT = 20
+DEFAULT_API_USAGE_LOGS_COLLECTION = "api_usage_logs"
+DEFAULT_API_USAGE_TTL_DAYS = 90
+
+logger = logging.getLogger(__name__)
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_KEY]"),
+    (
+        re.compile(
+            r"([?&](?:key|api_key|apikey|token|secret|access_token)=)[^&\s\"'<>]+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"((?:api_key|apikey|x-goog-api-key|secret|password|token)\s*[:=]\s*[\"']?)[^\s\"',;}{]+",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+)
 
 _ZERO_SHARES_EPSILON = 1e-9
 _PROFILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
@@ -443,6 +476,7 @@ class FirestorePortfolioStore(PortfolioStore):
         strategy: str,
         max_position_pct: float = 25.0,
         base_currency: str | None = None,
+        include_etfs: bool = True,
         max_profiles: int = 5,
         id_generator: Callable[[set[str]], str] | None = None,
     ) -> PortfolioProfile:
@@ -484,6 +518,7 @@ class FirestorePortfolioStore(PortfolioStore):
                 strategy=strategy,
                 max_position_pct=max_position_pct,
                 base_currency=base_currency,
+                include_etfs=include_etfs,
                 alerts=AlertSettings(),
                 snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
             )
@@ -1037,3 +1072,532 @@ class FirestoreAlertStateStore(AlertStateStore):
             raise FirestoreStoreError(
                 f"Impossible d'enregistrer alert_states/{validated_id} : {exc}"
             ) from exc
+
+
+class PendingAlert(BaseModel):
+    """Alerte passive non lue persistée dans la boîte de réception d'un profil."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    id: str
+    symbol: str
+    kind: AlertKind
+    title: str
+    detail: str
+    created_at: datetime
+
+    @field_validator("id", "title", "detail", mode="before")
+    @classmethod
+    def _validate_non_empty_text(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Ce champ doit être une chaîne non vide.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Ce champ ne peut pas être vide.")
+        return cleaned
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_alert_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def _normalize_created_at(cls, value: Any) -> datetime:
+        if isinstance(value, datetime):
+            return _to_utc(value)
+        if isinstance(value, str):
+            return _to_utc(datetime.fromisoformat(value))
+        raise ValueError("created_at doit être un horodatage ISO ou datetime.")
+
+
+class AlertInboxStore(Protocol):
+    """Contrat de lecture/écriture des alertes non lues d'un profil."""
+
+    def list_unread(self, profile_id: str) -> list[PendingAlert]: ...
+
+    def append_alerts(
+        self,
+        profile_id: str,
+        alerts: Sequence[StockAlert],
+        *,
+        now: datetime | None = None,
+    ) -> list[PendingAlert]: ...
+
+    def ack_alerts(
+        self,
+        profile_id: str,
+        alert_ids: Sequence[str] | None = None,
+    ) -> tuple[int, int]: ...
+
+
+def _validate_alert_inbox_limit(max_alerts: int) -> int:
+    if isinstance(max_alerts, bool) or not isinstance(max_alerts, int) or max_alerts <= 0:
+        raise ValueError("max_alerts doit être un entier strictement positif.")
+    return max_alerts
+
+
+def _serialize_pending_alert(alert: PendingAlert) -> dict[str, Any]:
+    return {
+        "id": alert.id,
+        "symbol": alert.symbol,
+        "kind": alert.kind,
+        "title": alert.title,
+        "detail": alert.detail,
+        "created_at": _to_utc(alert.created_at),
+    }
+
+
+def _parse_alert_inbox_doc(
+    data: Any,
+    *,
+    profile_id: str,
+    max_alerts: int,
+) -> list[PendingAlert]:
+    if data is None:
+        return []
+    if not isinstance(data, Mapping):
+        raise FirestoreStoreError(
+            f"Boîte d'alertes invalide dans alert_inbox/{profile_id} : dictionnaire attendu."
+        )
+    raw_alerts = data.get("alerts")
+    if raw_alerts is None:
+        return []
+    if not isinstance(raw_alerts, list):
+        raise FirestoreStoreError(
+            f"Boîte d'alertes invalide dans alert_inbox/{profile_id} : liste attendue pour 'alerts'."
+        )
+
+    parsed: list[PendingAlert] = []
+    for item in raw_alerts:
+        if not isinstance(item, Mapping):
+            raise FirestoreStoreError(
+                f"Entrée d'alerte invalide dans alert_inbox/{profile_id} : dictionnaire attendu."
+            )
+        try:
+            parsed.append(PendingAlert.model_validate(dict(item)))
+        except ValidationError as exc:
+            raise FirestoreStoreError(
+                f"Alerte invalide dans alert_inbox/{profile_id} : {exc}"
+            ) from exc
+
+    parsed.sort(key=lambda item: item.created_at, reverse=True)
+    return parsed[:max_alerts]
+
+
+def _build_pending_alerts(
+    alerts: Sequence[StockAlert],
+    *,
+    now: datetime | None,
+) -> list[PendingAlert]:
+    timestamp = _to_utc(now if now is not None else datetime.now(UTC))
+    return [
+        PendingAlert(
+            id=uuid.uuid4().hex,
+            symbol=alert.symbol,
+            kind=alert.kind,
+            title=alert.title,
+            detail=alert.detail,
+            created_at=timestamp,
+        )
+        for alert in alerts
+    ]
+
+
+class FirestoreAlertInboxStore(AlertInboxStore):
+    """Stockage Firestore (collection `alert_inbox`) des alertes non lues par profil."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_ALERT_INBOX_COLLECTION,
+        max_alerts: int = DEFAULT_ALERT_INBOX_LIMIT,
+        client: Any | None = None,
+    ) -> None:
+        self._project_id = resolve_firestore_project_id(project_id)
+        self._database = resolve_firestore_database(database)
+        self._collection_name = _require_non_empty_name(
+            collection_name,
+            field_name="collection_name",
+        )
+        self._max_alerts = _validate_alert_inbox_limit(max_alerts)
+        self._client = client
+        self._client_lock = threading.Lock()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
+
+    @property
+    def max_alerts(self) -> int:
+        return self._max_alerts
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_firestore_client(
+                        project_id=self._project_id,
+                        database=self._database,
+                    )
+        return self._client
+
+    def _collection(self) -> Any:
+        client = self._get_client()
+        try:
+            return client.collection(self._collection_name)
+        except FirestoreStoreError:
+            raise
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
+            ) from exc
+
+    def list_unread(self, profile_id: str) -> list[PendingAlert]:
+        """Retourne les alertes non lues d'un profil (les plus récentes en premier)."""
+        validated_id = _validate_profile_id(profile_id)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            snapshot = doc_ref.get()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture de alert_inbox/{validated_id} : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire alert_inbox/{validated_id} : {exc}"
+            ) from exc
+
+        if not getattr(snapshot, "exists", False):
+            return []
+        return _parse_alert_inbox_doc(
+            snapshot.to_dict(),
+            profile_id=validated_id,
+            max_alerts=self._max_alerts,
+        )
+
+    def append_alerts(
+        self,
+        profile_id: str,
+        alerts: Sequence[StockAlert],
+        *,
+        now: datetime | None = None,
+    ) -> list[PendingAlert]:
+        """Ajoute des alertes non lues en conservant au plus `max_alerts` entrées récentes."""
+        validated_id = _validate_profile_id(profile_id)
+        if not alerts:
+            return []
+
+        new_items = _build_pending_alerts(alerts, now=now)
+        client = self._get_client()
+        doc_ref = self._collection().document(validated_id)
+
+        def _tx_append(transaction: Any) -> list[PendingAlert]:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            existing = (
+                _parse_alert_inbox_doc(
+                    snapshot.to_dict(),
+                    profile_id=validated_id,
+                    max_alerts=self._max_alerts,
+                )
+                if getattr(snapshot, "exists", False)
+                else []
+            )
+            combined = new_items + existing
+            combined.sort(key=lambda item: item.created_at, reverse=True)
+            bounded = combined[: self._max_alerts]
+            transaction.set(
+                doc_ref,
+                {"alerts": [_serialize_pending_alert(item) for item in bounded]},
+            )
+            return new_items
+
+        try:
+            return _run_transaction(client, _tx_append)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de l'écriture de alert_inbox/{validated_id} : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'enregistrer alert_inbox/{validated_id} : {exc}"
+            ) from exc
+
+    def ack_alerts(
+        self,
+        profile_id: str,
+        alert_ids: Sequence[str] | None = None,
+    ) -> tuple[int, int]:
+        """Acquitte tout ou partie des alertes d'un profil ; retourne `(acked, remaining)`."""
+        validated_id = _validate_profile_id(profile_id)
+        target_ids: set[str] | None = None
+        if alert_ids is not None:
+            target_ids = {str(aid).strip() for aid in alert_ids if str(aid).strip()}
+
+        client = self._get_client()
+        doc_ref = self._collection().document(validated_id)
+
+        def _tx_ack(transaction: Any) -> tuple[int, int]:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            if not getattr(snapshot, "exists", False):
+                return 0, 0
+            existing = _parse_alert_inbox_doc(
+                snapshot.to_dict(),
+                profile_id=validated_id,
+                max_alerts=self._max_alerts,
+            )
+            if not existing:
+                return 0, 0
+            if target_ids is None:
+                acked = len(existing)
+                remaining: list[PendingAlert] = []
+            else:
+                if not target_ids:
+                    return 0, len(existing)
+                remaining = [item for item in existing if item.id not in target_ids]
+                acked = len(existing) - len(remaining)
+            if acked > 0:
+                transaction.set(
+                    doc_ref,
+                    {"alerts": [_serialize_pending_alert(item) for item in remaining]},
+                )
+            return acked, len(remaining)
+
+        try:
+            return _run_transaction(client, _tx_ack)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de l'acquittement de alert_inbox/{validated_id} : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'acquitter alert_inbox/{validated_id} : {exc}"
+            ) from exc
+
+
+class InMemoryAlertInboxStore(AlertInboxStore):
+    """Stockage mémoire thread-safe des alertes non lues par profil (local et tests)."""
+
+    def __init__(self, *, max_alerts: int = DEFAULT_ALERT_INBOX_LIMIT) -> None:
+        self._max_alerts = _validate_alert_inbox_limit(max_alerts)
+        self._lock = threading.Lock()
+        self._items: dict[str, list[PendingAlert]] = {}
+
+    @property
+    def max_alerts(self) -> int:
+        return self._max_alerts
+
+    def list_unread(self, profile_id: str) -> list[PendingAlert]:
+        validated_id = _validate_profile_id(profile_id)
+        with self._lock:
+            return list(self._items.get(validated_id, []))
+
+    def append_alerts(
+        self,
+        profile_id: str,
+        alerts: Sequence[StockAlert],
+        *,
+        now: datetime | None = None,
+    ) -> list[PendingAlert]:
+        validated_id = _validate_profile_id(profile_id)
+        if not alerts:
+            return []
+        new_items = _build_pending_alerts(alerts, now=now)
+        with self._lock:
+            existing = list(self._items.get(validated_id, []))
+            combined = new_items + existing
+            combined.sort(key=lambda item: item.created_at, reverse=True)
+            self._items[validated_id] = combined[: self._max_alerts]
+        return new_items
+
+    def ack_alerts(
+        self,
+        profile_id: str,
+        alert_ids: Sequence[str] | None = None,
+    ) -> tuple[int, int]:
+        validated_id = _validate_profile_id(profile_id)
+        target_ids: set[str] | None = None
+        if alert_ids is not None:
+            target_ids = {str(aid).strip() for aid in alert_ids if str(aid).strip()}
+
+        with self._lock:
+            existing = list(self._items.get(validated_id, []))
+            if not existing:
+                return 0, 0
+            if target_ids is None:
+                self._items[validated_id] = []
+                return len(existing), 0
+            if not target_ids:
+                return 0, len(existing)
+            remaining = [item for item in existing if item.id not in target_ids]
+            acked = len(existing) - len(remaining)
+            if acked > 0:
+                self._items[validated_id] = remaining
+            return acked, len(remaining)
+
+
+def create_alert_inbox_store(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+    collection_name: str = DEFAULT_ALERT_INBOX_COLLECTION,
+    max_alerts: int = DEFAULT_ALERT_INBOX_LIMIT,
+    client: Any | None = None,
+    require_firestore: bool | None = None,
+) -> AlertInboxStore:
+    """Sélectionne FirestoreAlertInboxStore sur Cloud Run / GCP configuré, sinon InMemoryAlertInboxStore."""
+    resolved_project = resolve_firestore_project_id(project_id)
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+    if resolved_project or is_cloud_run or require_firestore is True:
+        return FirestoreAlertInboxStore(
+            project_id=resolved_project,
+            database=database,
+            collection_name=collection_name,
+            max_alerts=max_alerts,
+            client=client,
+        )
+    return InMemoryAlertInboxStore(max_alerts=max_alerts)
+
+
+def sanitize_usage_error_message(
+    message: str | None,
+    *,
+    max_length: int = 500,
+) -> str | None:
+    """Nettoie un message d'erreur pour ne jamais persister de clé API ni de secret."""
+    if message is None:
+        return None
+    cleaned = message.strip()
+    if not cleaned:
+        return None
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    if len(cleaned) > max_length:
+        return f"{cleaned[: max_length - 3]}..."
+    return cleaned
+
+
+class FirestoreApiUsageStore(ApiUsageStore):
+    """Stockage Firestore (collection `api_usage_logs`) en écriture best-effort."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_API_USAGE_LOGS_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        self._project_id = resolve_firestore_project_id(project_id)
+        self._database = resolve_firestore_database(database)
+        self._collection_name = _require_non_empty_name(
+            collection_name,
+            field_name="collection_name",
+        )
+        self._client = client
+        self._client_lock = threading.Lock()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_firestore_client(
+                        project_id=self._project_id,
+                        database=self._database,
+                    )
+        return self._client
+
+    def record_call(self, log: ApiUsageLog) -> None:
+        """Enregistre un appel API externe dans Firestore sans jamais faire échouer l'appelant."""
+        try:
+            payload: dict[str, Any] = {
+                "timestamp": _to_utc(log.timestamp),
+                "provider": log.provider,
+                "operation": log.operation,
+                "actor_type": log.actor_type,
+                "actor_id": log.actor_id,
+                "symbols": list(log.symbols),
+                "status": log.status,
+                "error_type": log.error_type,
+                "error_message": sanitize_usage_error_message(log.error_message),
+                "duration_ms": log.duration_ms,
+                "expire_at": _to_utc(log.expire_at),
+            }
+            collection = self._get_client().collection(self._collection_name)
+            collection.document().set(payload)
+        except Exception as exc:
+            logger.warning(
+                "Échec best-effort de télémétrie API dans %s (%s) : %s",
+                self._collection_name,
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+
+
+class InMemoryApiUsageStore(ApiUsageStore):
+    """Stockage mémoire thread-safe des logs d'usage API (local et tests)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._logs: list[ApiUsageLog] = []
+
+    @property
+    def logs(self) -> list[ApiUsageLog]:
+        with self._lock:
+            return list(self._logs)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._logs.clear()
+
+    def record_call(self, log: ApiUsageLog) -> None:
+        sanitized = (
+            log.model_copy(
+                update={"error_message": sanitize_usage_error_message(log.error_message)}
+            )
+            if log.error_message is not None
+            else log
+        )
+        with self._lock:
+            self._logs.append(sanitized)
+
+
+def create_api_usage_store(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+    collection_name: str = DEFAULT_API_USAGE_LOGS_COLLECTION,
+    client: Any | None = None,
+    require_firestore: bool | None = None,
+) -> ApiUsageStore:
+    """Sélectionne FirestoreApiUsageStore sur Cloud Run / GCP configuré, sinon InMemoryApiUsageStore."""
+    resolved_project = resolve_firestore_project_id(project_id)
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+    if resolved_project or is_cloud_run or require_firestore is True:
+        return FirestoreApiUsageStore(
+            project_id=resolved_project,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+    return InMemoryApiUsageStore()

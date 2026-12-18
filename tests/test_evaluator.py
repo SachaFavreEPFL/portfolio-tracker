@@ -2786,3 +2786,266 @@ def test_advise_portfolio_rejects_invalid_budget_amount() -> None:
                 budget_amount=bad_budget,  # type: ignore[arg-type]
             )
     assert not called
+
+
+# --- Support ETF (evaluate, suggest_diversification, advise_portfolio) ---
+
+
+def test_evaluate_prompt_adapts_for_etf_vs_equity() -> None:
+    etf = StockData(
+        symbol="IWDA.AS",
+        name="iShares Core MSCI World UCITS ETF",
+        currency="EUR",
+        price=98.4,
+        fifty_two_week_low=82.0,
+        fifty_two_week_high=103.5,
+        quote_type="ETF",
+    )
+    equity = _sample_stock().model_copy(update={"quote_type": "EQUITY"})
+
+    etf_prompt = _build_evaluation_prompt(etf, analysis_date="2026-04-15")
+    equity_prompt = _build_evaluation_prompt(equity, analysis_date="2026-04-15")
+
+    assert "spécialisé dans les ETF" in etf_prompt
+    assert "indice suivi" in etf_prompt
+    assert "TER" in etf_prompt
+    assert "encours" in etf_prompt
+    assert "diversification géographique et sectorielle" in etf_prompt
+    assert "ne pénalise jamais leur absence" in etf_prompt
+    assert "IWDA.AS" in etf_prompt
+    assert "PER fwd" not in etf_prompt
+
+    assert "PER fwd" in equity_prompt
+    assert "spécialisé dans les ETF" not in equity_prompt
+
+    captured_prompts: list[str] = []
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return _gemini_response_from_text(
+            json.dumps(
+                _valid_evaluation_payload(
+                    verdict="ACHAT",
+                    score=84,
+                    comment="ETF MSCI World cœur de portefeuille, TER bas et forte liquidité.",
+                    summary="Exposition mondiale diversifiée à frais réduits.",
+                )
+            )
+        )
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    result = evaluator.evaluate(etf)
+
+    assert len(captured_prompts) == 1
+    assert "spécialisé dans les ETF" in captured_prompts[0]
+    assert result.symbol == "IWDA.AS"
+    assert result.verdict == "ACHAT"
+    assert result.score == 84
+    assert result.breakdown is not None
+
+
+def test_suggest_diversification_prompt_respects_include_etfs_and_quote_type() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    captured_prompts: list[str] = []
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return _gemini_response_from_text(
+            json.dumps(
+                {
+                    "ideas": [
+                        {
+                            "symbol": "VWCE.DE",
+                            "name": "Vanguard FTSE All-World UCITS ETF",
+                            "sector": "ETF Monde",
+                            "rationale": "Diversification mondiale à faibles frais.",
+                        },
+                        {
+                            "symbol": "JNJ",
+                            "name": "Johnson & Johnson",
+                            "sector": "Santé",
+                            "rationale": "Exposition défensive.",
+                        },
+                        {
+                            "symbol": "MC.PA",
+                            "name": "LVMH",
+                            "sector": "Luxe",
+                            "rationale": "Diversification européenne.",
+                        },
+                    ]
+                }
+            )
+        )
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    held = [
+        SuggestPositionContext(
+            symbol="IWDA.AS",
+            weight_pct=50.0,
+            currency="EUR",
+            score=84,
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="NVDA",
+            weight_pct=50.0,
+            sector="Technology",
+            country="United States",
+            currency="USD",
+            score=80,
+            quote_type="EQUITY",
+        ),
+    ]
+    watchlist = [
+        SuggestPositionContext(symbol="CW8.PA", currency="EUR", quote_type="ETF"),
+    ]
+
+    evaluator.suggest_diversification(
+        held_positions=held,
+        watchlist_positions=watchlist,
+        strategy="Core-Satellite long terme",
+        max_position_pct=25.0,
+        include_etfs=True,
+    )
+    evaluator.suggest_diversification(
+        held_positions=held,
+        watchlist_positions=watchlist,
+        strategy="Core-Satellite long terme",
+        max_position_pct=25.0,
+        include_etfs=False,
+    )
+
+    assert len(captured_prompts) == 2
+    prompt_with_etf, prompt_without_etf = captured_prompts
+
+    for prompt in (prompt_with_etf, prompt_without_etf):
+        assert "IWDA.AS (type=ETF" in prompt
+        assert "NVDA (type=EQUITY" in prompt
+        assert "CW8.PA (type=ETF" in prompt
+
+    assert "include_etfs=True" in prompt_with_etf
+    assert "au moins 1 ETF pertinent" in prompt_with_etf
+    assert "Inclure des ETF : Oui" in prompt_with_etf
+
+    assert "include_etfs=False" in prompt_without_etf
+    assert "EXCLUSIVEMENT des actions individuelles (`EQUITY`)" in prompt_without_etf
+    assert "AUCUN ETF" in prompt_without_etf
+    assert "Inclure des ETF : Non" in prompt_without_etf
+
+
+def test_advise_portfolio_prompt_respects_include_etfs_and_quote_type() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    captured_prompts: list[str] = []
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return _gemini_response_from_text(
+            json.dumps(
+                _valid_advise_payload(
+                    [
+                        {
+                            "action": "RENFORCER",
+                            "symbol": "IWDA.AS",
+                            "name": "iShares Core MSCI World",
+                            "sector": "ETF Monde",
+                            "allocation_pct": None,
+                            "rationale": "Renforcer le cœur ETF diversifié.",
+                        },
+                        {
+                            "action": "ALLEGER",
+                            "symbol": "NVDA",
+                            "name": "NVIDIA",
+                            "sector": "Technology",
+                            "allocation_pct": None,
+                            "rationale": "Ramener sous le plafond cible.",
+                        },
+                        {
+                            "action": "DIVERSIFIER",
+                            "symbol": "JNJ",
+                            "name": "Johnson & Johnson",
+                            "sector": "Healthcare",
+                            "allocation_pct": None,
+                            "rationale": "Ajouter un satellite défensif.",
+                        },
+                    ]
+                )
+            )
+        )
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    held = [
+        SuggestPositionContext(
+            symbol="IWDA.AS",
+            weight_pct=40.0,
+            currency="EUR",
+            score=84,
+            verdict="ACHAT",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="NVDA",
+            weight_pct=60.0,
+            sector="Technology",
+            country="United States",
+            currency="USD",
+            score=78,
+            verdict="ACHAT",
+            quote_type="EQUITY",
+        ),
+    ]
+    watchlist = [
+        SuggestPositionContext(symbol="EIMI.L", currency="USD", quote_type="ETF"),
+    ]
+
+    evaluator.advise_portfolio(
+        held_positions=held,
+        watchlist_positions=watchlist,
+        strategy="Core-Satellite équilibré",
+        max_position_pct=25.0,
+        include_etfs=True,
+    )
+    evaluator.advise_portfolio(
+        held_positions=held,
+        watchlist_positions=watchlist,
+        strategy="Core-Satellite équilibré",
+        max_position_pct=25.0,
+        include_etfs=False,
+    )
+
+    assert len(captured_prompts) == 2
+    prompt_with_etf, prompt_without_etf = captured_prompts
+
+    for prompt in (prompt_with_etf, prompt_without_etf):
+        assert "Répartition par type d'actif : EQUITY: 60.0% (1 ligne), ETF: 40.0% (1 ligne)" in prompt
+        assert "IWDA.AS (type=ETF" in prompt
+        assert "NVDA (type=EQUITY" in prompt
+        assert "EIMI.L (type=ETF" in prompt
+
+    assert "include_etfs=True" in prompt_with_etf
+    assert "Core-Satellite" in prompt_with_etf
+    assert "Inclure des ETF dans les recommandations : Oui" in prompt_with_etf
+
+    assert "include_etfs=False" in prompt_without_etf
+    assert "EXCLUSIVEMENT des actions individuelles (`EQUITY`)" in prompt_without_etf
+    assert "ne recommande pas d'ETF" in prompt_without_etf
+    assert "Inclure des ETF dans les recommandations : Non" in prompt_without_etf

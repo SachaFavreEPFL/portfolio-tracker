@@ -1,8 +1,17 @@
-import React from 'react';
-import { AlertTriangle, Eye, RefreshCw, TrendingUp } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  Check,
+  CheckCheck,
+  Eye,
+  RefreshCw,
+  TrendingUp,
+} from 'lucide-react';
+import { ApiError, api } from '../api/client';
 import { AllocationChart } from '../components/AllocationChart';
 import { VerdictBadge } from '../components/VerdictBadge';
-import type { PortfolioResponse, ProfileOut } from '../types/api';
+import type { PortfolioResponse, ProfileOut, UnreadAlert } from '../types/api';
 
 interface PortfolioPageProps {
   profile: ProfileOut;
@@ -36,6 +45,61 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   onSelectSymbol,
 }) => {
   const currency = portfolio?.currency ?? profile.base_currency ?? 'EUR';
+  const [alerts, setAlerts] = useState<UnreadAlert[]>([]);
+  const [ackingAll, setAckingAll] = useState(false);
+  const [ackingId, setAckingId] = useState<string | null>(null);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
+
+  const loadAlerts = useCallback(async () => {
+    try {
+      const res = await api.getAlerts();
+      setAlerts(res.alerts);
+      setAlertsError(null);
+    } catch {
+      // Ne pas bloquer l'affichage du portefeuille si /api/alerts échoue
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAlerts();
+  }, [profile.id, portfolio?.updated_at, loadAlerts]);
+
+  const handleAckAll = async () => {
+    setAckingAll(true);
+    setAlertsError(null);
+    try {
+      await api.ackAlerts();
+      setAlerts([]);
+    } catch (err) {
+      setAlertsError(
+        err instanceof ApiError
+          ? err.message
+          : 'Impossible de marquer les alertes comme lues.',
+      );
+    } finally {
+      setAckingAll(false);
+    }
+  };
+
+  const handleAckOne = async (alertId: string) => {
+    setAckingId(alertId);
+    setAlertsError(null);
+    try {
+      await api.ackAlerts([alertId]);
+      setAlerts((prev) => prev.filter((item) => item.id !== alertId));
+    } catch (err) {
+      setAlertsError(
+        err instanceof ApiError
+          ? err.message
+          : 'Impossible de marquer cette alerte comme lue.',
+      );
+    } finally {
+      setAckingId(null);
+    }
+  };
+
+  const rebalanceAlerts = alerts.filter((a) => a.kind === 'REBALANCE');
+  const watchAlerts = alerts.filter((a) => a.kind === 'WATCH');
 
   return (
     <div className="space-y-6">
@@ -66,6 +130,108 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         >
           {error}
         </div>
+      )}
+
+      {/* Encart alertes non lues */}
+      {alerts.length > 0 && (
+        <section
+          aria-label="Alertes non lues"
+          className="card-surface p-5 space-y-4 border-l-4 border-l-[#F59E0B]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Bell className="w-4 h-4 text-[#F59E0B]" />
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-700 dark:text-[#F8FAFC]">
+                Alertes ({alerts.length})
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleAckAll()}
+              disabled={ackingAll}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-white/[0.06] hover:bg-slate-200 dark:hover:bg-white/[0.12] transition-colors disabled:opacity-50"
+            >
+              <CheckCheck className="w-3.5 h-3.5" />
+              {ackingAll ? 'Acquittement…' : 'Tout marquer comme lu'}
+            </button>
+          </div>
+
+          {alertsError && (
+            <p className="text-xs text-[#EF4444]">{alertsError}</p>
+          )}
+
+          {[
+            {
+              key: 'REBALANCE',
+              label: 'À rééquilibrer',
+              items: rebalanceAlerts,
+              headingClass: 'text-[#EF4444]',
+              rowClass: 'bg-[#EF4444]/5 border-[#EF4444]/20',
+            },
+            {
+              key: 'WATCH',
+              label: 'À surveiller',
+              items: watchAlerts,
+              headingClass: 'text-[#3B82F6]',
+              rowClass: 'bg-[#3B82F6]/5 border-[#3B82F6]/20',
+            },
+          ]
+            .filter((group) => group.items.length > 0)
+            .map((group) => (
+              <div key={group.key} className="space-y-2">
+                <h3
+                  className={`text-xs font-semibold uppercase tracking-wider ${group.headingClass}`}
+                >
+                  {group.label} ({group.items.length})
+                </h3>
+                <div className="space-y-2">
+                  {group.items.map((alert) => (
+                    <div
+                      key={alert.id}
+                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 border ${group.rowClass}`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectSymbol(alert.symbol)}
+                        className="text-left min-w-0 flex-1 group"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-sm group-hover:text-[#6366F1] transition-colors">
+                            {alert.symbol}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-700 dark:text-[#F8FAFC]">
+                            {alert.title}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-[#94A3B8] mt-0.5">
+                          {alert.detail}
+                        </p>
+                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSymbol(alert.symbol)}
+                          className="px-2.5 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
+                        >
+                          Voir la fiche
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleAckOne(alert.id)}
+                          disabled={ackingId === alert.id || ackingAll}
+                          aria-label={`Marquer l'alerte ${alert.symbol} comme lue`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-500 dark:text-[#94A3B8] hover:bg-slate-200/70 dark:hover:bg-white/[0.08] transition-colors disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Lue
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+        </section>
       )}
 
       {/* KPIs */}
@@ -145,6 +311,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-sm">{pos.symbol}</span>
+                      {pos.quote_type === 'ETF' && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
+                          ETF
+                        </span>
+                      )}
                       {pos.name && (
                         <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
                           {pos.name}
@@ -219,6 +390,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-sm">{item.symbol}</span>
+                    {item.quote_type === 'ETF' && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
+                        ETF
+                      </span>
+                    )}
                     {item.name && (
                       <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
                         {item.name}

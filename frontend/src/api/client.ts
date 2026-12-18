@@ -1,5 +1,7 @@
 import type {
+  AckAlertsResponse,
   AlertSettings,
+  AlertsResponse,
   AuthConfigResponse,
   AuthGoogleResponse,
   DeletePositionResponse,
@@ -12,6 +14,7 @@ import type {
   ProfileOut,
   RegisterRequest,
   StockSearchResponse,
+  TickerIndexEntry,
   TradeRequest,
   UpdateProfileRequest,
   WatchRequest,
@@ -110,6 +113,9 @@ export const api = {
       method: 'POST',
     }),
 
+  getTickerIndex: (): Promise<TickerIndexEntry[]> =>
+    request('/api/tickers/index'),
+
   evaluateSymbol: (symbol: string): Promise<EvalResponse> =>
     request(`/api/eval/${encodeURIComponent(symbol)}`, {
       method: 'POST',
@@ -136,5 +142,15 @@ export const api = {
     request('/api/profile/alerts', {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  getAlerts: (): Promise<AlertsResponse> => request('/api/alerts'),
+
+  ackAlerts: (alertIds?: string[]): Promise<AckAlertsResponse> =>
+    request('/api/alerts/ack', {
+      method: 'POST',
+      body: JSON.stringify(
+        alertIds !== undefined ? { alert_ids: alertIds } : {},
+      ),
     }),
 };

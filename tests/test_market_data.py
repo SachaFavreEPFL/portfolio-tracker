@@ -1283,3 +1283,74 @@ def test_get_extracts_country_and_handles_legacy_cache_without_country(tmp_path:
     )
     cached_apple = legacy_provider.get("AAPL")
     assert cached_apple.country is None
+
+
+@pytest.mark.parametrize(
+    ("raw_quote_type", "expected"),
+    [
+        ("EQUITY", "EQUITY"),
+        ("  equity  ", "EQUITY"),
+        ("ETF", "ETF"),
+        (" etf ", "ETF"),
+        ("MUTUALFUND", None),
+        ("INDEX", None),
+        ("", None),
+        ("   ", None),
+        (None, None),
+        (123, None),
+    ],
+)
+def test_get_extracts_and_normalizes_quote_type(
+    tmp_path: Path, raw_quote_type: object, expected: str | None
+) -> None:
+    cache_file = tmp_path / "stocks.json"
+    info: dict[str, object] = {
+        "shortName": "Sample Instrument",
+        "currency": "EUR",
+        "currentPrice": 120.0,
+    }
+    if raw_quote_type is not None:
+        info["quoteType"] = raw_quote_type
+
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=MagicMock(return_value=_make_mock_ticker(info)),
+    )
+
+    stock = provider.get("SAMPLE")
+    assert stock.quote_type == expected
+
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["SAMPLE"]["data"]["quote_type"] == expected
+
+
+def test_get_reads_legacy_cache_without_quote_type_as_none(tmp_path: Path) -> None:
+    legacy_cache = tmp_path / "legacy_stocks.json"
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    legacy_cache.write_text(
+        json.dumps(
+            {
+                "CW8.PA": {
+                    "fetched_at": now.isoformat(),
+                    "data": {
+                        "symbol": "CW8.PA",
+                        "name": "Amundi MSCI World UCITS ETF",
+                        "currency": "EUR",
+                        "price": 540.0,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ticker_factory = MagicMock()
+    provider = YFinanceMarketDataProvider(
+        cache_path=legacy_cache,
+        ticker_factory=ticker_factory,
+        clock=lambda: now,
+    )
+
+    cached_etf = provider.get("CW8.PA")
+    assert cached_etf.quote_type is None
+    assert cached_etf.price == 540.0
+    ticker_factory.assert_not_called()

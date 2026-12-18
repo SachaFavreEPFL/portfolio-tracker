@@ -23,8 +23,13 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
 )
 from portfolio_tracker.evaluator import EvaluationError
+from portfolio_tracker.firestore_store import InMemoryAlertInboxStore, InMemoryApiUsageStore
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
-from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
+from portfolio_tracker.market_data import (
+    MarketDataError,
+    StockNotFoundError,
+    YFinanceMarketDataProvider,
+)
 from portfolio_tracker.web import (
     _GOOGLE_OIDC_REQUEST,
     AI_COOLDOWN_SECONDS_ENV_VAR,
@@ -2338,8 +2343,9 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
             watchlist_positions: Sequence[Any],
             strategy: str,
             max_position_pct: float,
+            include_etfs: bool = True,
         ) -> DiversificationSuggestions:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct, include_etfs)
             self.suggest_calls += 1
             return DiversificationSuggestions(
                 ideas=[
@@ -2435,8 +2441,9 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
             watchlist_positions: Sequence[Any],
             strategy: str,
             max_position_pct: float,
+            include_etfs: bool = True,
         ) -> DiversificationSuggestions:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
+            _ = (held_positions, watchlist_positions, strategy, max_position_pct, include_etfs)
             self.suggest_calls += 1
             return DiversificationSuggestions(
                 ideas=[
@@ -2530,8 +2537,16 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
             strategy: str,
             max_position_pct: float,
             budget_amount: float | None = None,
+            include_etfs: bool = True,
         ) -> PortfolioAdvice:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct, budget_amount)
+            _ = (
+                held_positions,
+                watchlist_positions,
+                strategy,
+                max_position_pct,
+                budget_amount,
+                include_etfs,
+            )
             self.advise_calls += 1
             return PortfolioAdvice(
                 diagnosis="Portefeuille équilibré à diversifier en Santé.",
@@ -2690,24 +2705,30 @@ def test_refresh_catalog_evaluates_passive_alerts_with_cooldown(
             )
 
     alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
+    inbox_store = InMemoryAlertInboxStore()
     secret = "refresh-alerts-secret"
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
         catalog_store=catalog_store,
         alert_state_store=alert_store,
+        alert_inbox_store=inbox_store,
         market_data=market_data,
         evaluator=_UpgradingEvaluator(),
         monthly_job_secret=secret,
     )
     client = TestClient(app)
 
-    # 1er run : alertes évaluées et persistées (PRICE_DROP, SCORE_SURGE, VERDICT_UPGRADE)
+    # 1er run : alerte REBALANCE (surpondération > 25 %) évaluée et persistée dans l'inbox
     resp1 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
     assert resp1.status_code == 200
     body1 = resp1.json()
-    assert body1["alerts"]["triggered"] == 3
+    assert body1["alerts"]["triggered"] == 1
     assert body1["alerts"]["sent"] == 0
     assert body1["alerts"]["errors"] == []
+    unread = inbox_store.list_unread("alice")
+    assert len(unread) == 1
+    assert unread[0].kind == "REBALANCE"
+    assert unread[0].symbol == "AAPL"
 
     # 2e run immédiat : cooldown actif -> aucune nouvelle alerte déclenchée
     resp2 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
@@ -2715,6 +2736,7 @@ def test_refresh_catalog_evaluates_passive_alerts_with_cooldown(
     body2 = resp2.json()
     assert body2["alerts"]["triggered"] == 0
     assert body2["alerts"]["sent"] == 0
+    assert len(inbox_store.list_unread("alice")) == 1
 
 
 def test_spa_frontend_not_mounted_when_directory_absent(
@@ -2808,3 +2830,259 @@ def test_spa_serves_security_headers_and_no_cache_on_pwa_shell_files(
     assert health_resp.headers.get("X-Frame-Options") == "DENY"
     assert health_resp.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
     assert health_resp.headers.get("Content-Security-Policy")
+
+
+def test_refresh_catalog_records_job_usage_telemetry_and_skips_fresh_gemini(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    aapl_stock = StockData(
+        symbol="AAPL",
+        name="Apple Inc.",
+        price=200.0,
+        currency="USD",
+        sector="Technology",
+    )
+    msft_stock = StockData(
+        symbol="MSFT",
+        name="Microsoft Corp.",
+        price=410.0,
+        currency="USD",
+        sector="Technology",
+    )
+    fresh_eval = StockEvaluation(
+        symbol="AAPL",
+        score=80,
+        verdict="ACHAT",
+        comment="Position solide.",
+        summary="Solidité financière.",
+        strengths=["Marges"],
+        risks=["Valorisation"],
+        model="gemini-test",
+    )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=aapl_stock,
+            evaluation=fresh_eval,
+            updated_at=now - timedelta(hours=1),
+            market_updated_at=now - timedelta(hours=1),
+            evaluation_updated_at=now - timedelta(hours=1),
+        )
+    )
+
+    store = _FakePortfolioStore(
+        PreferencesConfig(
+            profiles=[
+                PortfolioProfile(
+                    id="alice",
+                    name="Alice",
+                    email="alice@example.com",
+                    strategy="Croissance",
+                    snapshot=PortfolioSnapshot(
+                        positions=[
+                            PortfolioPosition(symbol="AAPL", shares=1.0),
+                            PortfolioPosition(symbol="MSFT", shares=1.0),
+                            PortfolioPosition(symbol="BAD", shares=1.0),
+                        ],
+                        updated_at=now,
+                    ),
+                )
+            ]
+        )
+    )
+    usage_store = InMemoryApiUsageStore()
+    market_data = _FakeMarketDataProvider(
+        stocks={"AAPL": aapl_stock, "MSFT": msft_stock},
+        errors={"BAD": StockNotFoundError("BAD introuvable")},
+    )
+    evaluator = _SimpleStockEvaluator()
+
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        api_usage_store=usage_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret="job-secret",
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: "job-secret"},
+    )
+    assert resp.status_code == 200
+
+    logs = usage_store.logs
+    assert all(log.actor_type == "job" for log in logs)
+    assert all(log.actor_id == "job:refresh-catalog" for log in logs)
+    assert all(log.operation == "catalog_refresh" for log in logs)
+
+    yf_logs = [log for log in logs if log.provider == "yfinance"]
+    assert {(tuple(log.symbols), log.status) for log in yf_logs} == {
+        (("AAPL",), "success"),
+        (("MSFT",), "success"),
+        (("BAD",), "error"),
+    }
+    bad_log = next(log for log in yf_logs if log.symbols == ["BAD"])
+    assert bad_log.error_type == "StockNotFoundError"
+
+    # AAPL a un verdict frais -> 0 appel Gemini ; BAD a échoué sur yfinance -> 0 appel Gemini.
+    gemini_logs = [log for log in logs if log.provider == "gemini"]
+    assert len(gemini_logs) == 1
+    assert gemini_logs[0].symbols == ["MSFT"]
+    assert gemini_logs[0].status == "success"
+
+
+def test_monthly_run_records_job_usage_telemetry_and_skips_catalog_hits(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    aapl_stock = StockData(
+        symbol="AAPL",
+        name="Apple Inc.",
+        price=200.0,
+        currency="EUR",
+        sector="Technology",
+    )
+    nvda_stock = StockData(
+        symbol="NVDA",
+        name="NVIDIA Corp.",
+        price=135.0,
+        currency="EUR",
+        sector="Technology",
+    )
+    aapl_eval = StockEvaluation(
+        symbol="AAPL",
+        score=80,
+        verdict="ACHAT",
+        comment="Position solide.",
+        summary="Solidité financière.",
+        strengths=["Marges"],
+        risks=["Valorisation"],
+        model="gemini-test",
+    )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=aapl_stock,
+            evaluation=aapl_eval,
+            updated_at=now,
+            market_updated_at=now,
+            evaluation_updated_at=now,
+        )
+    )
+
+    store = _FakePortfolioStore(
+        PreferencesConfig(
+            profiles=[
+                PortfolioProfile(
+                    id="alice",
+                    name="Alice",
+                    email="alice@example.com",
+                    strategy="Croissance",
+                    snapshot=PortfolioSnapshot(
+                        positions=[
+                            PortfolioPosition(symbol="AAPL", shares=1.0),
+                            PortfolioPosition(symbol="NVDA", shares=2.0),
+                        ],
+                        updated_at=now,
+                    ),
+                )
+            ]
+        )
+    )
+    usage_store = InMemoryApiUsageStore()
+    market_data = _FakeMarketDataProvider(stocks={"NVDA": nvda_stock})
+    class _FailingUsageEvaluator:
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            raise EvaluationError(
+                f"HTTP 503 pour {stock.symbol} ?key=AIzaSySecretMonthlyKey1234567890"
+            )
+
+    evaluator = _FailingUsageEvaluator()
+
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        api_usage_store=usage_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret="job-secret",
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/jobs/monthly-run",
+        headers={MONTHLY_JOB_SECRET_HEADER: "job-secret"},
+    )
+    assert resp.status_code == 200
+
+    logs = usage_store.logs
+    assert all(log.actor_type == "job" for log in logs)
+    assert all(log.actor_id == "job:monthly-run" for log in logs)
+    assert all(log.operation == "monthly_run" for log in logs)
+
+    # AAPL était frais dans le catalogue : ni yfinance ni Gemini ne doivent être tracés pour AAPL.
+    yf_logs = [log for log in logs if log.provider == "yfinance"]
+    assert [(log.symbols, log.status) for log in yf_logs] == [(["NVDA"], "success")]
+
+    gemini_logs = [log for log in logs if log.provider == "gemini"]
+    assert len(gemini_logs) == 1
+    assert gemini_logs[0].symbols == ["NVDA"]
+    assert gemini_logs[0].status == "error"
+    assert gemini_logs[0].error_type == "EvaluationError"
+    assert "AIzaSySecretMonthlyKey1234567890" not in str(gemini_logs[0].error_message)
+
+
+def test_yfinance_local_cache_hit_does_not_emit_usage_log(tmp_path: Path) -> None:
+    calls = 0
+
+    class _FakeTicker:
+        def __init__(self, symbol: str) -> None:
+            nonlocal calls
+            calls += 1
+            self.info = {
+                "shortName": f"{symbol} Inc.",
+                "regularMarketPrice": 150.0,
+                "currency": "USD",
+                "sector": "Technology",
+            }
+            self.fast_info: dict[str, Any] = {}
+
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    provider = YFinanceMarketDataProvider(
+        cache_path=tmp_path / "yf_cache.json",
+        ticker_factory=_FakeTicker,
+        clock=lambda: now,
+    )
+
+    store = _FakePortfolioStore(
+        PreferencesConfig(
+            profiles=[
+                PortfolioProfile(
+                    id="alice",
+                    name="Alice",
+                    email="alice@example.com",
+                    strategy="Croissance",
+                )
+            ]
+        )
+    )
+    usage_store = InMemoryApiUsageStore()
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        api_usage_store=usage_store,
+        market_data=provider,
+        monthly_job_secret="job-secret",
+    )
+    assert app is not None
+    # Premier appel : réel -> non caché
+    provider.get("AAPL")
+    assert provider.last_call_was_cache_hit() is False
+    # Deuxième appel : cache JSON local -> caché
+    provider.get("AAPL")
+    assert provider.last_call_was_cache_hit() is True
+    assert calls == 1

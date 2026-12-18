@@ -114,161 +114,128 @@ def compute_profile_weights(
     }
 
 
-def _evaluate_variation_alerts(
+def _evaluate_rebalance_alert(
     *,
     symbol: str,
     is_holder: bool,
     weight_pct: float | None,
     profile: PortfolioProfile,
-    previous: CatalogEntry,
+    previous: CatalogEntry | None,
     current: CatalogEntry,
-) -> list[StockAlert]:
-    """Évalue les règles de variation (verdict, score, cours) entre deux états du catalogue."""
-    alerts: list[StockAlert] = []
-    settings = profile.alerts
-    prev_eval = previous.evaluation
+) -> StockAlert | None:
+    """Évalue la règle REBALANCE sur position détenue (surpondération ou passage à VENDRE)."""
+    if not is_holder or not profile.alerts.notify_rebalance:
+        return None
+
+    is_overweight = weight_pct is not None and weight_pct > profile.max_position_pct
+    prev_eval = previous.evaluation if previous is not None else None
     curr_eval = current.evaluation
+    became_sell = (
+        prev_eval is not None
+        and curr_eval is not None
+        and prev_eval.verdict != "VENDRE"
+        and curr_eval.verdict == "VENDRE"
+    )
 
-    if prev_eval is not None and curr_eval is not None:
-        # Passage à ACHAT : watcher ou possesseur sous sa limite d'exposition.
-        is_under_max_weight = weight_pct is None or weight_pct <= profile.max_position_pct
-        if prev_eval.verdict != "ACHAT" and curr_eval.verdict == "ACHAT":
-            if not is_holder or is_under_max_weight:
-                alerts.append(
-                    StockAlert(
-                        symbol=symbol,
-                        kind="VERDICT_UPGRADE",
-                        title="Passage à ACHAT",
-                        detail=f"Verdict passé de {prev_eval.verdict} à ACHAT ({curr_eval.score}/100).",
-                    )
-                )
-
-        # Passage à VENDRE : possesseur uniquement.
-        if is_holder and prev_eval.verdict != "VENDRE" and curr_eval.verdict == "VENDRE":
-            alerts.append(
-                StockAlert(
-                    symbol=symbol,
-                    kind="VERDICT_DOWNGRADE",
-                    title="Passage à VENDRE",
-                    detail=f"Verdict passé de {prev_eval.verdict} à VENDRE ({curr_eval.score}/100).",
-                )
-            )
-
-        score_delta = curr_eval.score - prev_eval.score
-        if score_delta >= settings.score_delta_threshold:
-            alerts.append(
-                StockAlert(
-                    symbol=symbol,
-                    kind="SCORE_SURGE",
-                    title=f"Forte hausse de note (+{score_delta} pts)",
-                    detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
-                )
-            )
-        elif is_holder and -score_delta >= settings.score_delta_threshold:
-            alerts.append(
-                StockAlert(
-                    symbol=symbol,
-                    kind="SCORE_DROP",
-                    title=f"Forte baisse de note ({score_delta} pts)",
-                    detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
-                )
-            )
-
-    prev_price = previous.stock.price
-    curr_price = current.stock.price
-    if (
-        prev_price is not None
-        and curr_price is not None
-        and math.isfinite(prev_price)
-        and math.isfinite(curr_price)
-        and prev_price > 0
-        and curr_price >= 0
-    ):
-        price_delta_pct = ((curr_price - prev_price) / prev_price) * 100.0
-        currency = current.stock.currency or ""
-        currency_suffix = f" {currency}" if currency else ""
-        if is_holder and price_delta_pct >= settings.price_change_pct_threshold:
-            alerts.append(
-                StockAlert(
-                    symbol=symbol,
-                    kind="PRICE_SURGE",
-                    title=f"Forte hausse de cours (+{price_delta_pct:.1f}%)",
-                    detail=f"Cours passé de {prev_price:.2f} à {curr_price:.2f}{currency_suffix}.",
-                )
-            )
-        elif price_delta_pct <= -settings.price_change_pct_threshold:
-            role_hint = " (point d'entrée potentiel)" if not is_holder else ""
-            alerts.append(
-                StockAlert(
-                    symbol=symbol,
-                    kind="PRICE_DROP",
-                    title=f"Forte baisse de cours ({price_delta_pct:.1f}%){role_hint}",
-                    detail=f"Cours passé de {prev_price:.2f} à {curr_price:.2f}{currency_suffix}.",
-                )
-            )
-
-    return alerts
-
-
-def _evaluate_level_alerts(
-    *,
-    symbol: str,
-    is_holder: bool,
-    weight_pct: float | None,
-    profile: PortfolioProfile,
-    current: CatalogEntry,
-) -> list[StockAlert]:
-    """Évalue les règles de seuils instantanés (bornes 52 semaines et surpondération)."""
-    alerts: list[StockAlert] = []
-    settings = profile.alerts
-    stock = current.stock
-    curr_price = stock.price
-    margin_ratio = settings.near_52w_margin_pct / 100.0
-
-    if curr_price is not None and math.isfinite(curr_price) and curr_price > 0:
-        low_52w = stock.fifty_two_week_low
-        if low_52w is not None and math.isfinite(low_52w) and low_52w > 0:
-            if curr_price <= low_52w * (1.0 + margin_ratio):
-                alerts.append(
-                    StockAlert(
-                        symbol=symbol,
-                        kind="NEAR_52W_LOW",
-                        title="Proche du plus bas 52 sem.",
-                        detail=f"Cours à {curr_price:.2f} (plus bas 52 sem. : {low_52w:.2f}).",
-                    )
-                )
-
-        high_52w = stock.fifty_two_week_high
-        if is_holder and high_52w is not None and math.isfinite(high_52w) and high_52w > 0:
-            if curr_price >= high_52w * (1.0 - margin_ratio):
-                alerts.append(
-                    StockAlert(
-                        symbol=symbol,
-                        kind="NEAR_52W_HIGH",
-                        title="Proche du plus haut 52 sem.",
-                        detail=f"Cours à {curr_price:.2f} (plus haut 52 sem. : {high_52w:.2f}).",
-                    )
-                )
-
-    if (
-        settings.notify_overweight
-        and is_holder
-        and weight_pct is not None
-        and weight_pct > profile.max_position_pct
-    ):
-        alerts.append(
-            StockAlert(
-                symbol=symbol,
-                kind="OVERWEIGHT",
-                title=f"Position surpondérée ({weight_pct:.1f}%)",
-                detail=(
-                    f"Poids de {weight_pct:.1f}% supérieur à la limite "
-                    f"de {profile.max_position_pct:.1f}%."
-                ),
-            )
+    if is_overweight and became_sell:
+        assert weight_pct is not None
+        assert prev_eval is not None and curr_eval is not None
+        return StockAlert(
+            symbol=symbol,
+            kind="REBALANCE",
+            title=f"Rééquilibrage recommandé ({weight_pct:.1f}% · VENDRE)",
+            detail=(
+                f"Poids de {weight_pct:.1f}% > {profile.max_position_pct:.1f}% "
+                f"et verdict passé de {prev_eval.verdict} à VENDRE ({curr_eval.score}/100)."
+            ),
         )
 
-    return alerts
+    if is_overweight:
+        assert weight_pct is not None
+        return StockAlert(
+            symbol=symbol,
+            kind="REBALANCE",
+            title=f"Position surpondérée ({weight_pct:.1f}%)",
+            detail=(
+                f"Poids de {weight_pct:.1f}% supérieur à la limite "
+                f"de {profile.max_position_pct:.1f}%."
+            ),
+        )
+
+    if became_sell:
+        assert prev_eval is not None and curr_eval is not None
+        return StockAlert(
+            symbol=symbol,
+            kind="REBALANCE",
+            title="Passage à VENDRE",
+            detail=f"Verdict passé de {prev_eval.verdict} à VENDRE ({curr_eval.score}/100).",
+        )
+
+    return None
+
+
+def _evaluate_watch_alert(
+    *,
+    symbol: str,
+    is_holder: bool,
+    profile: PortfolioProfile,
+    previous: CatalogEntry | None,
+    current: CatalogEntry,
+) -> StockAlert | None:
+    """Évalue la règle WATCH (dégradation sur position détenue ou passage à ACHAT en watchlist)."""
+    settings = profile.alerts
+    if not settings.notify_watch or previous is None:
+        return None
+
+    prev_eval = previous.evaluation
+    curr_eval = current.evaluation
+    if prev_eval is None or curr_eval is None:
+        return None
+
+    if is_holder:
+        downgraded_to_hold = prev_eval.verdict == "ACHAT" and curr_eval.verdict == "CONSERVER"
+        score_drop = prev_eval.score - curr_eval.score
+        # Évite le doublon lorsqu'un passage à VENDRE déclenche déjà REBALANCE.
+        became_sell = prev_eval.verdict != "VENDRE" and curr_eval.verdict == "VENDRE"
+        significant_score_drop = (
+            score_drop >= settings.score_drop_threshold and not became_sell
+        )
+
+        if downgraded_to_hold and significant_score_drop:
+            return StockAlert(
+                symbol=symbol,
+                kind="WATCH",
+                title=f"Dégradation à CONSERVER (-{score_drop} pts)",
+                detail=(
+                    f"Verdict passé de ACHAT à CONSERVER et note passée de "
+                    f"{prev_eval.score}/100 à {curr_eval.score}/100."
+                ),
+            )
+        if downgraded_to_hold:
+            return StockAlert(
+                symbol=symbol,
+                kind="WATCH",
+                title="Dégradation à CONSERVER",
+                detail=f"Verdict passé de ACHAT à CONSERVER ({curr_eval.score}/100).",
+            )
+        if significant_score_drop:
+            return StockAlert(
+                symbol=symbol,
+                kind="WATCH",
+                title=f"Forte baisse de note (-{score_drop} pts)",
+                detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
+            )
+        return None
+
+    if prev_eval.verdict in ("CONSERVER", "VENDRE") and curr_eval.verdict == "ACHAT":
+        return StockAlert(
+            symbol=symbol,
+            kind="WATCH",
+            title="Passage à ACHAT",
+            detail=f"Verdict passé de {prev_eval.verdict} à ACHAT ({curr_eval.score}/100).",
+        )
+
+    return None
 
 
 def evaluate_profile_alerts(
@@ -278,8 +245,10 @@ def evaluate_profile_alerts(
     current_entries: Mapping[str, CatalogEntry],
     weights_by_symbol: Mapping[str, float] | None = None,
 ) -> list[StockAlert]:
-    """Évalue l'ensemble des règles d'alertes passives pour un profil donné."""
+    """Évalue les règles REBALANCE et WATCH pour un profil donné."""
     if not profile.alerts.enabled:
+        return []
+    if not profile.alerts.notify_rebalance and not profile.alerts.notify_watch:
         return []
 
     resolved_weights = (
@@ -299,28 +268,26 @@ def evaluate_profile_alerts(
         weight_pct = resolved_weights.get(symbol)
         previous = previous_entries.get(symbol)
 
-        # À l'initialisation (previous is None), aucune alerte de variation pour éviter le bruit.
-        if previous is not None:
-            alerts.extend(
-                _evaluate_variation_alerts(
-                    symbol=symbol,
-                    is_holder=is_holder,
-                    weight_pct=weight_pct,
-                    profile=profile,
-                    previous=previous,
-                    current=current,
-                )
-            )
-
-        alerts.extend(
-            _evaluate_level_alerts(
-                symbol=symbol,
-                is_holder=is_holder,
-                weight_pct=weight_pct,
-                profile=profile,
-                current=current,
-            )
+        rebalance_alert = _evaluate_rebalance_alert(
+            symbol=symbol,
+            is_holder=is_holder,
+            weight_pct=weight_pct,
+            profile=profile,
+            previous=previous,
+            current=current,
         )
+        if rebalance_alert is not None:
+            alerts.append(rebalance_alert)
+
+        watch_alert = _evaluate_watch_alert(
+            symbol=symbol,
+            is_holder=is_holder,
+            profile=profile,
+            previous=previous,
+            current=current,
+        )
+        if watch_alert is not None:
+            alerts.append(watch_alert)
 
     return alerts
 

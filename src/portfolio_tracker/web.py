@@ -47,6 +47,11 @@ from portfolio_tracker.alerts import (
 from portfolio_tracker.contracts import (
     AlertSettings,
     AlertStateStore,
+    ApiUsageActorType,
+    ApiUsageLog,
+    ApiUsageProvider,
+    ApiUsageStatus,
+    ApiUsageStore,
     CatalogEntry,
     MarketDataProvider,
     PortfolioPosition,
@@ -67,11 +72,16 @@ from portfolio_tracker.contracts import (
 )
 from portfolio_tracker.evaluator import GeminiStockEvaluator
 from portfolio_tracker.firestore_store import (
+    DEFAULT_API_USAGE_TTL_DAYS,
+    AlertInboxStore,
     FirestoreConflictError,
     FirestoreLimitError,
     FirestoreNotFoundError,
     FirestorePortfolioStore,
     FirestoreStoreError,
+    create_alert_inbox_store,
+    create_api_usage_store,
+    sanitize_usage_error_message,
 )
 from portfolio_tracker.gcs_catalog import (
     _to_utc,
@@ -135,12 +145,15 @@ DEFAULT_SEARCH_RATE_LIMIT_MAX = 20
 DEFAULT_SEARCH_RATE_LIMIT_WINDOW_SECONDS = 60.0
 GOOGLE_OAUTH_CLIENT_ID_ENV_VAR = "GOOGLE_OAUTH_CLIENT_ID"
 PWA_SESSION_SECRET_ENV_VAR = "PWA_SESSION_SECRET"
+MIN_PWA_SESSION_SECRET_LENGTH = 32
 PWA_INVITE_CODE_ENV_VAR = "PWA_INVITE_CODE"
 PWA_MAX_PROFILES_ENV_VAR = "PWA_MAX_PROFILES"
 DEFAULT_PWA_MAX_PROFILES = 5
 PWA_SESSION_COOKIE_NAME = "pt_session"
 PWA_SESSION_TTL_SECONDS = 7 * 24 * 3600
 PORTFOLIO_FRONTEND_DIR_ENV_VAR = "PORTFOLIO_FRONTEND_DIR"
+TICKER_INDEX_PATH = Path(__file__).resolve().parent / "data" / "ticker_index.json"
+TICKER_INDEX_CACHE_TTL_SECONDS = 3600.0
 ZERO_SHARES_EPSILON = 1e-9
 MAX_OPTIMISTIC_SAVE_RETRIES = 3
 
@@ -618,12 +631,69 @@ class _CatalogBackedMarketDataProvider:
         return stock
 
 
+class _TrackedMarketDataProvider:
+    """Enveloppe de MarketDataProvider journalisant les appels yfinance réels (hors cache)."""
+
+    def __init__(
+        self,
+        inner: MarketDataProvider,
+        *,
+        operation: str,
+        actor_type: ApiUsageActorType,
+        actor_id: str,
+        record_usage: Callable[..., None],
+    ) -> None:
+        self._inner = inner
+        self._operation = operation
+        self._actor_type = actor_type
+        self._actor_id = actor_id
+        self._record_usage = record_usage
+
+    def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+        normalized = symbol.strip().upper()
+        symbols = [normalized] if normalized else []
+        started = time.perf_counter()
+        try:
+            stock = self._inner.get(symbol, force_refresh=force_refresh)
+        except Exception as exc:
+            duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+            self._record_usage(
+                provider="yfinance",
+                operation=self._operation,
+                actor_type=self._actor_type,
+                actor_id=self._actor_id,
+                symbols=symbols,
+                status="error",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                duration_ms=duration_ms,
+            )
+            raise
+
+        cache_hit_fn = getattr(self._inner, "last_call_was_cache_hit", None)
+        if callable(cache_hit_fn) and cache_hit_fn():
+            return stock
+
+        duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        self._record_usage(
+            provider="yfinance",
+            operation=self._operation,
+            actor_type=self._actor_type,
+            actor_id=self._actor_id,
+            symbols=symbols,
+            status="success",
+            duration_ms=duration_ms,
+        )
+        return stock
+
+
 def _dispatch_refresh_alerts(
     *,
     profiles: Sequence[PortfolioProfile],
     previous_entries: Mapping[str, CatalogEntry | None],
     current_entries: Mapping[str, CatalogEntry],
     get_alert_state_store: Callable[[], AlertStateStore],
+    get_alert_inbox_store: Callable[[], AlertInboxStore] | None = None,
 ) -> dict[str, Any]:
     """Évalue et enregistre l'état des alertes passives par profil sans faire échouer le job."""
     triggered_count = 0
@@ -635,6 +705,7 @@ def _dispatch_refresh_alerts(
 
     now = datetime.now(UTC)
     resolved_alert_store: AlertStateStore | None = None
+    resolved_inbox_store: AlertInboxStore | None = None
 
     for profile in profiles:
         if not profile.alerts.enabled:
@@ -664,6 +735,10 @@ def _dispatch_refresh_alerts(
                 continue
 
             resolved_alert_store.save_state(profile.id, updated_state)
+            if get_alert_inbox_store is not None:
+                if resolved_inbox_store is None:
+                    resolved_inbox_store = get_alert_inbox_store()
+                resolved_inbox_store.append_alerts(profile.id, triggered, now=now)
             triggered_count += len(triggered)
         except Exception as exc:
             logger.warning(
@@ -876,6 +951,7 @@ def _serialize_profile(profile: PortfolioProfile) -> dict[str, Any]:
         "strategy": profile.strategy,
         "max_position_pct": profile.max_position_pct,
         "base_currency": profile.base_currency,
+        "include_etfs": profile.include_etfs,
         "alerts": profile.alerts.model_dump(mode="json"),
     }
 
@@ -899,6 +975,37 @@ def _serialize_catalog_eval_summary(entry: CatalogEntry | None) -> dict[str, Any
     }
 
 
+def _load_static_ticker_index(index_path: Path = TICKER_INDEX_PATH) -> list[dict[str, str]]:
+    """Charge l'index statique embarqué des tickers (Actions & ETF)."""
+    if not index_path.is_file():
+        logger.warning("Index statique des tickers introuvable : %s", index_path)
+        return []
+    try:
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Impossible de charger l'index statique des tickers : %s", exc)
+        return []
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        symbol = str(item.get("s", "")).strip().upper()
+        name = str(item.get("n", "")).strip()
+        if not symbol or not name:
+            continue
+        entries.append(
+            {
+                "s": symbol,
+                "n": name,
+                "e": str(item.get("e", "")).strip(),
+                "t": str(item.get("t", "EQUITY")).strip() or "EQUITY",
+            }
+        )
+    return entries
+
+
 class _GoogleAuthRequest(BaseModel):
     id_token: str
 
@@ -916,6 +1023,7 @@ class _RegisterRequest(BaseModel):
     strategy: str = Field(max_length=500)
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
+    include_etfs: bool = True
     invite_code: str | None = None
 
     @field_validator("id_token", "name", "strategy", mode="before")
@@ -981,6 +1089,7 @@ class _ProfileUpdateRequest(BaseModel):
     strategy: str | None = Field(default=None, max_length=500)
     max_position_pct: float | None = Field(default=None, gt=0, le=100)
     base_currency: str | None = None
+    include_etfs: bool | None = None
 
     @field_validator("name", "strategy", mode="before")
     @classmethod
@@ -1001,24 +1110,21 @@ class _ProfileUpdateRequest(BaseModel):
 
 class _AlertSettingsUpdateRequest(BaseModel):
     enabled: bool | None = None
-    score_delta_threshold: int | None = Field(default=None, ge=1, le=100)
-    price_change_pct_threshold: float | None = Field(default=None, gt=0, le=100)
-    near_52w_margin_pct: float | None = Field(default=None, ge=0, le=50)
+    notify_rebalance: bool | None = None
+    notify_watch: bool | None = None
+    score_drop_threshold: int | None = Field(default=None, ge=1, le=100)
     cooldown_hours: int | None = Field(default=None, ge=0)
-    notify_overweight: bool | None = None
 
-    @field_validator(
-        "score_delta_threshold",
-        "price_change_pct_threshold",
-        "near_52w_margin_pct",
-        "cooldown_hours",
-        mode="before",
-    )
+    @field_validator("score_drop_threshold", "cooldown_hours", mode="before")
     @classmethod
     def _reject_bool_numbers(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("Ce paramètre doit être un nombre.")
         return value
+
+
+class _AlertAckRequest(BaseModel):
+    alert_ids: list[str] | None = None
 
 
 class _ProfileAiCooldown:
@@ -1147,6 +1253,8 @@ def create_app(
     store: PortfolioStore | None = None,
     catalog_store: StockCatalogStore | None = None,
     alert_state_store: AlertStateStore | None = None,
+    alert_inbox_store: AlertInboxStore | None = None,
+    api_usage_store: ApiUsageStore | None = None,
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
     suggester: StockSuggester | None = None,
@@ -1206,6 +1314,8 @@ def create_app(
     cached_store: PortfolioStore | None = store
     cached_catalog_store: StockCatalogStore | None = catalog_store
     cached_alert_state_store: AlertStateStore | None = alert_state_store
+    cached_alert_inbox_store: AlertInboxStore | None = alert_inbox_store
+    cached_api_usage_store: ApiUsageStore | None = api_usage_store
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
     cached_suggester: StockSuggester | None = suggester
@@ -1214,6 +1324,8 @@ def create_app(
     deps_lock = threading.RLock()
     monthly_run_lock = threading.Lock()
     catalog_refresh_lock = threading.Lock()
+    ticker_index_lock = threading.Lock()
+    ticker_index_cache: tuple[float, list[dict[str, str]]] | None = None
 
     def _get_store() -> PortfolioStore:
         nonlocal cached_store
@@ -1235,6 +1347,109 @@ def create_app(
             if cached_alert_state_store is None:
                 cached_alert_state_store = create_alert_state_store()
             return cached_alert_state_store
+
+    def _get_alert_inbox_store() -> AlertInboxStore:
+        nonlocal cached_alert_inbox_store
+        with deps_lock:
+            if cached_alert_inbox_store is None:
+                cached_alert_inbox_store = create_alert_inbox_store()
+            return cached_alert_inbox_store
+
+    def _get_api_usage_store() -> ApiUsageStore:
+        nonlocal cached_api_usage_store
+        with deps_lock:
+            if cached_api_usage_store is None:
+                cached_api_usage_store = create_api_usage_store()
+            return cached_api_usage_store
+
+    def _record_api_usage(
+        *,
+        provider: ApiUsageProvider,
+        operation: str,
+        actor_type: ApiUsageActorType,
+        actor_id: str,
+        symbols: Sequence[str],
+        status: ApiUsageStatus,
+        duration_ms: int,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        now = datetime.now(UTC)
+        try:
+            log = ApiUsageLog(
+                timestamp=now,
+                provider=provider,
+                operation=operation,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                symbols=list(symbols),
+                status=status,
+                error_type=error_type,
+                error_message=sanitize_usage_error_message(error_message),
+                duration_ms=max(0, duration_ms),
+                expire_at=now + timedelta(days=DEFAULT_API_USAGE_TTL_DAYS),
+            )
+            _get_api_usage_store().record_call(log)
+        except Exception as exc:
+            logger.warning(
+                "Impossible d'enregistrer le log de télémétrie API (%s) : %s",
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+
+    def _track_market_data(
+        *,
+        operation: str,
+        actor_type: ApiUsageActorType,
+        actor_id: str,
+        provider: MarketDataProvider | None = None,
+    ) -> MarketDataProvider:
+        inner = provider if provider is not None else _get_market_data()
+        return _TrackedMarketDataProvider(
+            inner,
+            operation=operation,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            record_usage=_record_api_usage,
+        )
+
+    def _call_with_usage_tracking(
+        *,
+        provider: ApiUsageProvider,
+        operation: str,
+        actor_type: ApiUsageActorType,
+        actor_id: str,
+        symbols: Sequence[str],
+        fn: Callable[[], Any],
+    ) -> Any:
+        started = time.perf_counter()
+        try:
+            result = fn()
+        except Exception as exc:
+            duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+            _record_api_usage(
+                provider=provider,
+                operation=operation,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                symbols=symbols,
+                status="error",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                duration_ms=duration_ms,
+            )
+            raise
+        duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        _record_api_usage(
+            provider=provider,
+            operation=operation,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            symbols=symbols,
+            status="success",
+            duration_ms=duration_ms,
+        )
+        return result
 
     def _get_market_data() -> MarketDataProvider:
         nonlocal cached_market_data
@@ -1463,7 +1678,15 @@ def create_app(
             max_age_days = resolve_catalog_gemini_max_age_days()
             price_delta_pct = resolve_catalog_gemini_price_delta_pct()
             resolved_catalog_store = _get_catalog_store()
-            resolved_market_data = _get_market_data() if active_symbols else None
+            resolved_market_data = (
+                _track_market_data(
+                    operation="catalog_refresh",
+                    actor_type="job",
+                    actor_id="job:refresh-catalog",
+                )
+                if active_symbols
+                else None
+            )
             resolved_evaluator = _get_evaluator() if active_symbols else None
         except Exception as exc:
             logger.error(
@@ -1586,7 +1809,14 @@ def create_app(
                     continue
 
                 try:
-                    evaluation = resolved_evaluator.evaluate(fresh_stock)
+                    evaluation = _call_with_usage_tracking(
+                        provider="gemini",
+                        operation="catalog_refresh",
+                        actor_type="job",
+                        actor_id="job:refresh-catalog",
+                        symbols=[symbol],
+                        fn=lambda: resolved_evaluator.evaluate(fresh_stock),
+                    )
                 except Exception as exc:
                     errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
                     logger.warning(
@@ -1629,6 +1859,7 @@ def create_app(
             previous_entries=previous_entries,
             current_entries=daily_views,
             get_alert_state_store=_get_alert_state_store,
+            get_alert_inbox_store=_get_alert_inbox_store,
         )
         payload: dict[str, Any] = {
             "status": "error" if all_active_failed else ("ok" if not errors else "partial_error"),
@@ -1678,7 +1909,11 @@ def create_app(
         try:
             resolved_catalog_store = _get_catalog_store()
             resolved_catalog_max_age = _get_catalog_max_age()
-            resolved_market_data = _get_market_data()
+            resolved_market_data = _track_market_data(
+                operation="monthly_run",
+                actor_type="job",
+                actor_id="job:monthly-run",
+            )
             resolved_evaluator = _get_evaluator()
         except Exception as exc:
             logger.error(
@@ -1805,7 +2040,14 @@ def create_app(
 
                     stock = profile_stocks[symbol]
                     try:
-                        evaluation = resolved_evaluator.evaluate(stock)
+                        evaluation = _call_with_usage_tracking(
+                            provider="gemini",
+                            operation="monthly_run",
+                            actor_type="job",
+                            actor_id="job:monthly-run",
+                            symbols=[symbol],
+                            fn=lambda: resolved_evaluator.evaluate(stock),
+                        )
                         eval_now = datetime.now(UTC)
                         new_entry = CatalogEntry(
                             symbol=symbol,
@@ -1971,6 +2213,16 @@ def create_app(
             )
         return email.strip().lower()
 
+    def _ensure_valid_session_secret_length(secret: str) -> None:
+        if secret and len(secret) < MIN_PWA_SESSION_SECRET_LENGTH:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Secret de session PWA trop court "
+                    f"(minimum {MIN_PWA_SESSION_SECRET_LENGTH} caractères)."
+                ),
+            )
+
     def _set_session_cookie(response: Response, request: Request, profile_id: str) -> None:
         secret = _get_pwa_session_secret()
         if not secret:
@@ -1978,6 +2230,7 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Secret de session PWA non configuré.",
             )
+        _ensure_valid_session_secret_length(secret)
         signed = _sign_session_token(profile_id, secret)
         response.set_cookie(
             key=PWA_SESSION_COOKIE_NAME,
@@ -1991,6 +2244,7 @@ def create_app(
 
     def _get_authenticated_profile(request: Request) -> PortfolioProfile:
         secret = _get_pwa_session_secret()
+        _ensure_valid_session_secret_length(secret)
         cookie_token = request.cookies.get(PWA_SESSION_COOKIE_NAME, "")
         if not secret or not cookie_token:
             raise HTTPException(
@@ -2161,10 +2415,85 @@ def create_app(
             )
             return None
 
+    def _get_merged_ticker_index() -> list[dict[str, str]]:
+        """Retourne l'index statique fusionné avec le catalogue (cache mémoire TTL 1h)."""
+        nonlocal ticker_index_cache
+        now_monotonic = time.monotonic()
+        with ticker_index_lock:
+            if ticker_index_cache is not None:
+                cached_at, cached_items = ticker_index_cache
+                if now_monotonic - cached_at < TICKER_INDEX_CACHE_TTL_SECONDS:
+                    return cached_items
+
+            static_entries = _load_static_ticker_index()
+            seen_symbols = {item["s"] for item in static_entries}
+            merged = list(static_entries)
+            catalog_read_ok = True
+
+            def _append_catalog_entry(sym: str, entry: CatalogEntry) -> None:
+                seen_symbols.add(sym)
+                merged.append(
+                    {
+                        "s": sym,
+                        "n": entry.stock.name,
+                        "e": "",
+                        "t": entry.stock.quote_type or "EQUITY",
+                    }
+                )
+
+            catalog_store = _get_catalog_store()
+            list_entries = getattr(catalog_store, "list_entries", None)
+            if callable(list_entries):
+                # Lecture groupée en un seul stream Firestore pour éviter le schéma N+1.
+                try:
+                    catalog_entries = list_entries()
+                except Exception as exc:
+                    catalog_read_ok = False
+                    logger.warning(
+                        "Impossible de lister le catalogue pour l'index tickers (%s) : %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    catalog_entries = []
+
+                for entry in sorted(
+                    catalog_entries,
+                    key=lambda item: item.symbol.strip().upper(),
+                ):
+                    sym = entry.symbol.strip().upper()
+                    if not sym or sym in seen_symbols:
+                        continue
+                    _append_catalog_entry(sym, entry)
+            else:
+                try:
+                    catalog_symbols = catalog_store.list_symbols()
+                except Exception as exc:
+                    catalog_read_ok = False
+                    logger.warning(
+                        "Impossible de lister le catalogue pour l'index tickers (%s) : %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    catalog_symbols = set()
+
+                for raw_sym in sorted(catalog_symbols):
+                    sym = raw_sym.strip().upper()
+                    if not sym or sym in seen_symbols:
+                        continue
+                    entry = _get_catalog_entry_safe(sym)
+                    if entry is None:
+                        continue
+                    _append_catalog_entry(sym, entry)
+
+            if catalog_read_ok:
+                ticker_index_cache = (now_monotonic, merged)
+            return merged
+
     def _build_api_advice_context(
         profile: PortfolioProfile,
         *,
         include_analysis: bool,
+        market_data: MarketDataProvider | None = None,
     ) -> tuple[list[SuggestPositionContext], list[SuggestPositionContext]]:
         held_positions = [
             pos for pos in profile.snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON
@@ -2189,7 +2518,10 @@ def create_app(
                     "snapshot": profile.snapshot.model_copy(update={"positions": held_positions})
                 }
             )
-            provider = _CatalogBackedMarketDataProvider(cached_stocks, _get_market_data())
+            provider = _CatalogBackedMarketDataProvider(
+                cached_stocks,
+                market_data if market_data is not None else _get_market_data(),
+            )
             try:
                 valuation = valuate_portfolio(held_profile, provider)
             except Exception as exc:
@@ -2221,6 +2553,7 @@ def create_app(
                 summary=(
                     entry_eval.summary if (include_analysis and entry_eval is not None) else None
                 ),
+                quote_type=stock.quote_type if stock is not None else None,
             )
 
         return (
@@ -2325,6 +2658,7 @@ def create_app(
                     strategy=payload.strategy,
                     max_position_pct=payload.max_position_pct,
                     base_currency=payload.base_currency,
+                    include_etfs=payload.include_etfs,
                     max_profiles=max_profiles,
                     id_generator=lambda existing_ids: _generate_unique_profile_id(
                         payload.name, token_email, existing_ids
@@ -2389,6 +2723,7 @@ def create_app(
                         strategy=payload.strategy,
                         max_position_pct=payload.max_position_pct,
                         base_currency=payload.base_currency,
+                        include_etfs=payload.include_etfs,
                         alerts=AlertSettings(),
                         snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
                     )
@@ -2460,7 +2795,11 @@ def create_app(
             pos for pos in profile.snapshot.positions if pos.shares < ZERO_SHARES_EPSILON
         ]
 
-        market_provider = _get_market_data()
+        market_provider = _track_market_data(
+            operation="quote",
+            actor_type="user",
+            actor_id=profile.id,
+        )
         for pos in held_positions:
             sym = pos.symbol.strip().upper()
             if sym in resolved_stocks:
@@ -2519,6 +2858,7 @@ def create_app(
                 {
                     "symbol": sym,
                     "name": pos_stock.name if pos_stock is not None else sym,
+                    "quote_type": pos_stock.quote_type if pos_stock is not None else None,
                     "shares": pos.shares,
                     "avg_cost": pos.avg_cost,
                     "price": (
@@ -2546,6 +2886,7 @@ def create_app(
                 {
                     "symbol": sym,
                     "name": watch_stock.name if watch_stock is not None else sym,
+                    "quote_type": watch_stock.quote_type if watch_stock is not None else None,
                     "shares": 0.0,
                     "price": watch_stock.price if watch_stock is not None else None,
                     "currency": watch_stock.currency if watch_stock is not None else None,
@@ -2768,6 +3109,15 @@ def create_app(
                 headers={"Retry-After": str(retry_after)},
             )
 
+    @application.get("/api/tickers/index")
+    def api_tickers_index(
+        response: Response,
+        _profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> list[dict[str, str]]:
+        """Retourne l'index statique fusionné avec le catalogue pour l'autocomplétion."""
+        response.headers["Cache-Control"] = "private, max-age=3600"
+        return _get_merged_ticker_index()
+
     @application.post("/api/stocks/{symbol}/search")
     def api_search_stock(
         symbol: str,
@@ -2784,7 +3134,11 @@ def create_app(
             ) from exc
 
         try:
-            fresh_stock = _get_market_data().get(normalized)
+            fresh_stock = _track_market_data(
+                operation="search",
+                actor_type="user",
+                actor_id=profile.id,
+            ).get(normalized)
         except StockNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -2859,7 +3213,11 @@ def create_app(
             }
 
         try:
-            stock = _get_market_data().get(normalized)
+            stock = _track_market_data(
+                operation="quote",
+                actor_type="user",
+                actor_id=profile.id,
+            ).get(normalized)
         except StockNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -2883,7 +3241,14 @@ def create_app(
         record_success = False
         try:
             try:
-                evaluation = resolved_evaluator.evaluate(stock)
+                evaluation = _call_with_usage_tracking(
+                    provider="gemini",
+                    operation="evaluate",
+                    actor_type="user",
+                    actor_id=profile.id,
+                    symbols=[normalized],
+                    fn=lambda: resolved_evaluator.evaluate(stock),
+                )
             except Exception as exc:
                 status_code = (
                     status.HTTP_503_SERVICE_UNAVAILABLE
@@ -2942,14 +3307,33 @@ def create_app(
         record_success = False
         try:
             held_contexts, watchlist_contexts = _build_api_advice_context(
-                profile, include_analysis=False
+                profile,
+                include_analysis=False,
+                market_data=_track_market_data(
+                    operation="quote",
+                    actor_type="user",
+                    actor_id=profile.id,
+                ),
+            )
+            context_symbols = list(
+                dict.fromkeys(
+                    item.symbol for item in (*held_contexts, *watchlist_contexts)
+                )
             )
             try:
-                suggestions = resolved_suggester.suggest_diversification(
-                    held_positions=held_contexts,
-                    watchlist_positions=watchlist_contexts,
-                    strategy=profile.strategy,
-                    max_position_pct=profile.max_position_pct,
+                suggestions = _call_with_usage_tracking(
+                    provider="gemini",
+                    operation="suggest",
+                    actor_type="user",
+                    actor_id=profile.id,
+                    symbols=context_symbols,
+                    fn=lambda: resolved_suggester.suggest_diversification(
+                        held_positions=held_contexts,
+                        watchlist_positions=watchlist_contexts,
+                        strategy=profile.strategy,
+                        max_position_pct=profile.max_position_pct,
+                        include_etfs=profile.include_etfs,
+                    ),
                 )
             except Exception as exc:
                 status_code = (
@@ -2991,15 +3375,34 @@ def create_app(
         record_success = False
         try:
             held_contexts, watchlist_contexts = _build_api_advice_context(
-                profile, include_analysis=True
+                profile,
+                include_analysis=True,
+                market_data=_track_market_data(
+                    operation="quote",
+                    actor_type="user",
+                    actor_id=profile.id,
+                ),
+            )
+            context_symbols = list(
+                dict.fromkeys(
+                    item.symbol for item in (*held_contexts, *watchlist_contexts)
+                )
             )
             try:
-                advice = resolved_advisor.advise_portfolio(
-                    held_positions=held_contexts,
-                    watchlist_positions=watchlist_contexts,
-                    strategy=profile.strategy,
-                    max_position_pct=profile.max_position_pct,
-                    budget_amount=budget_amount,
+                advice = _call_with_usage_tracking(
+                    provider="gemini",
+                    operation="advise",
+                    actor_type="user",
+                    actor_id=profile.id,
+                    symbols=context_symbols,
+                    fn=lambda: resolved_advisor.advise_portfolio(
+                        held_positions=held_contexts,
+                        watchlist_positions=watchlist_contexts,
+                        strategy=profile.strategy,
+                        max_position_pct=profile.max_position_pct,
+                        budget_amount=budget_amount,
+                        include_etfs=profile.include_etfs,
+                    ),
                 )
             except Exception as exc:
                 status_code = (
@@ -3066,6 +3469,36 @@ def create_app(
             profile.id, _apply, action_label="api_profile_alerts"
         )
         return updated.alerts.model_dump(mode="json")
+
+    @application.get("/api/alerts")
+    def api_alerts_list(
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Retourne les alertes passives non lues du profil authentifié."""
+        alerts = _get_alert_inbox_store().list_unread(profile.id)
+        return {
+            "alerts": [
+                {
+                    "id": item.id,
+                    "symbol": item.symbol,
+                    "kind": item.kind,
+                    "title": item.title,
+                    "detail": item.detail,
+                    "created_at": item.created_at.isoformat(),
+                }
+                for item in alerts
+            ]
+        }
+
+    @application.post("/api/alerts/ack")
+    def api_alerts_ack(
+        payload: _AlertAckRequest | None = None,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, int]:
+        """Acquitte tout ou partie des alertes non lues du profil authentifié."""
+        alert_ids = payload.alert_ids if payload is not None else None
+        acked, remaining = _get_alert_inbox_store().ack_alerts(profile.id, alert_ids)
+        return {"acked": acked, "remaining": remaining}
 
     # ------------------------------------------------------------------
     # Service statique SPA conditionnel (Spec 16)

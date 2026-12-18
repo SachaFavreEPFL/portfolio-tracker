@@ -41,3 +41,9 @@ ignore = ["E501"]
 python_version = "3.12"
 mypy_path = "src"
 ignore_missing_imports = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+portfolio_tracker = ["data/*.json"]

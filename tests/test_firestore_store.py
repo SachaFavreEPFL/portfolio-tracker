@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
@@ -15,25 +15,33 @@ from portfolio_tracker.alerts import (
     create_alert_state_store,
 )
 from portfolio_tracker.contracts import (
+    AlertKind,
     AlertSettings,
+    ApiUsageLog,
     CatalogEntry,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
     PreferencesConfig,
+    StockAlert,
     StockData,
     StockEvaluation,
     expected_verdict_for_score,
 )
 from portfolio_tracker.firestore_store import (
     CLOUD_RUN_SERVICE_ENV_VAR,
+    DEFAULT_ALERT_INBOX_COLLECTION,
+    DEFAULT_ALERT_INBOX_LIMIT,
     DEFAULT_ALERT_STATES_COLLECTION,
+    DEFAULT_API_USAGE_LOGS_COLLECTION,
     DEFAULT_CATALOG_COLLECTION,
     DEFAULT_PROFILES_COLLECTION,
     FIRESTORE_DATABASE_ENV_VAR,
     FIRESTORE_PROJECT_ENV_VAR,
     GOOGLE_CLOUD_PROJECT_ENV_VAR,
+    FirestoreAlertInboxStore,
     FirestoreAlertStateStore,
+    FirestoreApiUsageStore,
     FirestoreCatalogStore,
     FirestoreConflictError,
     FirestoreLimitError,
@@ -41,8 +49,13 @@ from portfolio_tracker.firestore_store import (
     FirestorePortfolioStore,
     FirestoreStoreError,
     GoogleAPIError,
+    InMemoryAlertInboxStore,
+    InMemoryApiUsageStore,
+    create_alert_inbox_store,
+    create_api_usage_store,
     resolve_firestore_database,
     resolve_firestore_project_id,
+    sanitize_usage_error_message,
 )
 from portfolio_tracker.gcs_catalog import GcsCatalogStore, JsonCatalogStore, create_catalog_store
 from portfolio_tracker.gcs_store import (
@@ -1111,3 +1124,278 @@ def test_get_profile_by_email_uses_targeted_query_without_full_scan(
     collection.query_error = GoogleAPIError("timeout")
     with pytest.raises(FirestoreStoreError, match="Erreur Firestore"):
         store.get_profile_by_email("sacha@example.com")
+
+
+def test_sanitize_usage_error_message_redacts_secrets_and_truncates() -> None:
+    assert sanitize_usage_error_message(None) is None
+    assert sanitize_usage_error_message("   ") is None
+
+    raw = (
+        "GET https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyDummySecretKey1234567890 "
+        "Authorization: Bearer ya29.secret-token-value "
+        "api_key=my_secret_123 x-goog-api-key: secret_header_val"
+    )
+    cleaned = sanitize_usage_error_message(raw)
+    assert cleaned is not None
+    assert "AIzaSyDummySecretKey1234567890" not in cleaned
+    assert "ya29.secret-token-value" not in cleaned
+    assert "my_secret_123" not in cleaned
+    assert "secret_header_val" not in cleaned
+    assert "[REDACTED" in cleaned
+
+    long_msg = "x" * 600
+    truncated = sanitize_usage_error_message(long_msg, max_length=100)
+    assert truncated is not None
+    assert len(truncated) == 100
+    assert truncated.endswith("...")
+
+
+def test_firestore_api_usage_store_writes_sanitized_log_and_is_best_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved_docs: list[dict[str, Any]] = []
+
+    class _FakeUsageDocRef:
+        def __init__(self, *, should_fail: bool = False) -> None:
+            self._should_fail = should_fail
+
+        def set(self, payload: dict[str, Any]) -> None:
+            if self._should_fail:
+                raise GoogleAPIError("firestore unavailable")
+            saved_docs.append(payload)
+
+    class _FakeUsageCollection:
+        def __init__(self, *, should_fail: bool = False) -> None:
+            self._should_fail = should_fail
+
+        def document(self) -> _FakeUsageDocRef:
+            return _FakeUsageDocRef(should_fail=self._should_fail)
+
+    class _FakeUsageClient:
+        def __init__(self, *, should_fail: bool = False) -> None:
+            self._col = _FakeUsageCollection(should_fail=should_fail)
+            self.requested_collections: list[str] = []
+
+        def collection(self, name: str) -> _FakeUsageCollection:
+            self.requested_collections.append(name)
+            return self._col
+
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    log = ApiUsageLog(
+        timestamp=now,
+        provider="gemini",
+        operation="evaluate",
+        actor_type="user",
+        actor_id="alice",
+        symbols=["AAPL"],
+        status="error",
+        error_type="EvaluationError",
+        error_message="HTTP 403 ?key=AIzaSySecretKey123456789012345",
+        duration_ms=125,
+        expire_at=now + timedelta(days=90),
+    )
+
+    ok_client = _FakeUsageClient()
+    store = FirestoreApiUsageStore(client=ok_client)
+    assert store.collection_name == DEFAULT_API_USAGE_LOGS_COLLECTION
+    store.record_call(log)
+
+    assert ok_client.requested_collections == [DEFAULT_API_USAGE_LOGS_COLLECTION]
+    assert len(saved_docs) == 1
+    doc = saved_docs[0]
+    assert doc["provider"] == "gemini"
+    assert doc["operation"] == "evaluate"
+    assert doc["actor_type"] == "user"
+    assert doc["actor_id"] == "alice"
+    assert doc["symbols"] == ["AAPL"]
+    assert doc["status"] == "error"
+    assert doc["error_type"] == "EvaluationError"
+    assert doc["duration_ms"] == 125
+    assert doc["expire_at"] == now + timedelta(days=90)
+    assert "AIzaSySecretKey123456789012345" not in str(doc["error_message"])
+
+    # Best-effort : une panne Firestore ne doit jamais lever d'exception.
+    failing_store = FirestoreApiUsageStore(client=_FakeUsageClient(should_fail=True))
+    failing_store.record_call(log)
+
+    # Fabrique : mémoire par défaut en local, Firestore si projet GCP configuré.
+    monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR, raising=False)
+    monkeypatch.delenv(GOOGLE_CLOUD_PROJECT_ENV_VAR, raising=False)
+    monkeypatch.delenv(CLOUD_RUN_SERVICE_ENV_VAR, raising=False)
+    mem_store = create_api_usage_store()
+    assert isinstance(mem_store, InMemoryApiUsageStore)
+    mem_store.record_call(log)
+    assert len(mem_store.logs) == 1
+    assert "AIzaSySecretKey123456789012345" not in str(mem_store.logs[0].error_message)
+
+    fs_store = create_api_usage_store(project_id="my-gcp-project")
+    assert isinstance(fs_store, FirestoreApiUsageStore)
+    assert fs_store.project_id == "my-gcp-project"
+
+
+# ---------------------------------------------------------------------------
+# FirestoreAlertInboxStore & InMemoryAlertInboxStore
+# ---------------------------------------------------------------------------
+
+
+def test_firestore_alert_inbox_store_append_limit_and_ack() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestoreAlertInboxStore(client=client)
+    assert store.collection_name == DEFAULT_ALERT_INBOX_COLLECTION
+    assert store.max_alerts == DEFAULT_ALERT_INBOX_LIMIT
+    assert store.list_unread("sacha") == []
+    assert store.ack_alerts("sacha") == (0, 0)
+
+    sample_kind: AlertKind = get_args(AlertKind)[0]
+    t0 = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
+
+    # Ajoute 25 alertes pour vérifier le plafond à 20 entrées les plus récentes.
+    for idx in range(25):
+        store.append_alerts(
+            "sacha",
+            [
+                StockAlert(
+                    symbol="AAPL",
+                    kind=sample_kind,
+                    title=f"Alerte {idx}",
+                    detail=f"Détail {idx}",
+                )
+            ],
+            now=t0 + timedelta(minutes=idx),
+        )
+
+    unread = store.list_unread("sacha")
+    assert len(unread) == DEFAULT_ALERT_INBOX_LIMIT
+    assert unread[0].title == "Alerte 24"
+    assert unread[-1].title == "Alerte 5"
+
+    # Acquittement partiel par IDs.
+    target_ids = [unread[0].id, unread[2].id]
+    acked, remaining = store.ack_alerts("sacha", target_ids)
+    assert acked == 2
+    assert remaining == 18
+    after_partial = store.list_unread("sacha")
+    assert len(after_partial) == 18
+    assert all(item.id not in target_ids for item in after_partial)
+
+    # Acquittement global (alert_ids=None).
+    acked_all, remaining_all = store.ack_alerts("sacha")
+    assert acked_all == 18
+    assert remaining_all == 0
+    assert store.list_unread("sacha") == []
+
+
+def test_firestore_alert_inbox_store_rejects_corrupted_data_and_google_errors() -> None:
+    client = _FakeFirestoreClient(
+        {
+            DEFAULT_ALERT_INBOX_COLLECTION: {
+                "bad-type": "not-a-dict",
+                "bad-list": {"alerts": "not-a-list"},
+                "bad-item": {"alerts": [{"symbol": "AAPL"}]},
+            }
+        }
+    )
+    store = FirestoreAlertInboxStore(client=client)
+
+    with pytest.raises(FirestoreStoreError, match="dictionnaire attendu"):
+        store.list_unread("bad-type")
+    with pytest.raises(FirestoreStoreError, match="liste attendue"):
+        store.list_unread("bad-list")
+    with pytest.raises(FirestoreStoreError, match="Alerte invalide"):
+        store.list_unread("bad-item")
+    with pytest.raises(ValueError, match="profile_id"):
+        store.list_unread("../bad")
+
+    err = GoogleAPIError("permission denied")
+    with pytest.raises(FirestoreStoreError):
+        FirestoreAlertInboxStore(client=_FakeFirestoreClient(get_error=err)).list_unread("sacha")
+    sample_kind: AlertKind = get_args(AlertKind)[0]
+    with pytest.raises(FirestoreStoreError):
+        FirestoreAlertInboxStore(client=_FakeFirestoreClient(set_error=err)).append_alerts(
+            "sacha",
+            [StockAlert(symbol="AAPL", kind=sample_kind, title="T", detail="D")],
+        )
+
+
+def test_in_memory_alert_inbox_and_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_store_env(monkeypatch)
+    mem_store = create_alert_inbox_store()
+    assert isinstance(mem_store, InMemoryAlertInboxStore)
+
+    sample_kind: AlertKind = get_args(AlertKind)[0]
+    t0 = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    created = mem_store.append_alerts(
+        "alice",
+        [
+            StockAlert(symbol="MSFT", kind=sample_kind, title="T1", detail="D1"),
+            StockAlert(symbol="NVDA", kind=sample_kind, title="T2", detail="D2"),
+        ],
+        now=t0,
+    )
+    assert len(created) == 2
+    assert len(mem_store.list_unread("alice")) == 2
+    assert mem_store.ack_alerts("alice", [created[0].id]) == (1, 1)
+    assert mem_store.ack_alerts("alice") == (1, 0)
+
+    monkeypatch.setenv(FIRESTORE_PROJECT_ENV_VAR, "my-firestore-proj")
+    fs_store = create_alert_inbox_store(client=_FakeFirestoreClient())
+    assert isinstance(fs_store, FirestoreAlertInboxStore)
+    assert fs_store.project_id == "my-firestore-proj"
+
+
+def test_firestore_profile_persists_include_etfs_and_handles_legacy_docs() -> None:
+    legacy_doc: dict[str, Any] = {
+        "id": "legacy",
+        "name": "Legacy User",
+        "email": "legacy@example.com",
+        "strategy": "Croissance long terme",
+        "max_position_pct": 25.0,
+        "snapshot": {
+            "updated_at": datetime(2026, 12, 18, 10, 0, tzinfo=UTC).isoformat(),
+            "positions": [],
+            "cash": 0.0,
+        },
+    }
+    client = _FakeFirestoreClient({DEFAULT_PROFILES_COLLECTION: {"legacy": legacy_doc}})
+    store = FirestorePortfolioStore(client=client)
+
+    # Un profil existant sans include_etfs est lu avec include_etfs=True.
+    loaded_legacy = store.get_profile("legacy")
+    assert loaded_legacy is not None
+    assert loaded_legacy.include_etfs is True
+
+    # register_profile persiste include_etfs=False explicitement et True par défaut.
+    created_no_etf = store.register_profile(
+        name="Alice",
+        email="alice@example.com",
+        strategy="Actions individuelles",
+        include_etfs=False,
+    )
+    assert created_no_etf.include_etfs is False
+    assert client.collections[DEFAULT_PROFILES_COLLECTION][created_no_etf.id]["include_etfs"] is False
+
+    created_default = store.register_profile(
+        name="Bob",
+        email="bob@example.com",
+        strategy="Core-Satellite",
+    )
+    assert created_default.include_etfs is True
+    assert client.collections[DEFAULT_PROFILES_COLLECTION][created_default.id]["include_etfs"] is True
+
+    # Relecture après persistance et mutation atomique de include_etfs.
+    reloaded = store.get_profile(created_no_etf.id)
+    assert reloaded is not None
+    assert reloaded.include_etfs is False
+
+    toggled = store.mutate_profile(
+        created_no_etf.id,
+        lambda current: current.model_copy(update={"include_etfs": True}),
+    )
+    assert toggled.include_etfs is True
+    assert store.get_profile(created_no_etf.id) == toggled
+
+    config, _ = store.load_preferences()
+    by_id = {profile.id: profile for profile in config.profiles}
+    assert by_id["legacy"].include_etfs is True
+    assert by_id[created_no_etf.id].include_etfs is True
+    assert by_id[created_default.id].include_etfs is True

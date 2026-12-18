@@ -117,146 +117,217 @@ def test_evaluate_alerts_skips_variation_when_previous_is_none() -> None:
     assert alerts == []
 
 
-def test_evaluate_alerts_targeting_matrix_possessor_vs_watcher() -> None:
-    # Possesseur : NVDA (20% du portefeuille, sous max_position_pct=25%) + CASH
-    # Watcher : MSFT (shares=0)
-    holder_profile = _make_profile(
-        positions=[
-            PortfolioPosition(symbol="NVDA", shares=2),
-            PortfolioPosition(symbol="MSFT", shares=0),
-        ],
-        cash=800.0,
-        max_position_pct=25.0,
-    )
-    prev_nvda = _make_entry("NVDA", price=100.0, score=50, verdict="CONSERVER", low_52w=60.0, high_52w=140.0)
-    curr_nvda = _make_entry("NVDA", price=115.0, score=75, verdict="ACHAT", low_52w=60.0, high_52w=118.0)
-
-    prev_msft = _make_entry("MSFT", price=100.0, score=50, verdict="CONSERVER", low_52w=60.0, high_52w=140.0)
-    curr_msft = _make_entry("MSFT", price=115.0, score=75, verdict="ACHAT", low_52w=60.0, high_52w=118.0)
-
-    alerts = evaluate_profile_alerts(
-        holder_profile,
-        previous_entries={"NVDA": prev_nvda, "MSFT": prev_msft},
-        current_entries={"NVDA": curr_nvda, "MSFT": curr_msft},
-    )
-    nvda_kinds = {a.kind for a in alerts if a.symbol == "NVDA"}
-    msft_kinds = {a.kind for a in alerts if a.symbol == "MSFT"}
-
-    # Possesseur : VERDICT_UPGRADE (sous 25%), SCORE_SURGE, PRICE_SURGE, NEAR_52W_HIGH
-    assert nvda_kinds == {"VERDICT_UPGRADE", "SCORE_SURGE", "PRICE_SURGE", "NEAR_52W_HIGH"}
-    # Watcher : VERDICT_UPGRADE, SCORE_SURGE (pas PRICE_SURGE ni NEAR_52W_HIGH)
-    assert msft_kinds == {"VERDICT_UPGRADE", "SCORE_SURGE"}
-
-
-def test_evaluate_alerts_downgrade_drop_and_near_52w_low_matrix() -> None:
+def test_evaluate_alerts_rebalance_on_holder_overweight_or_sell() -> None:
+    # NVDA : 40% du portefeuille (> max_position_pct=25%) -> REBALANCE même sans previous
+    # AAPL : 20% du portefeuille (<= 25%) mais passage à VENDRE -> REBALANCE
+    # MSFT : watchlist (shares=0) qui passe à VENDRE -> aucune alerte (pas détenu)
     profile = _make_profile(
         positions=[
-            PortfolioPosition(symbol="NVDA", shares=2),
+            PortfolioPosition(symbol="NVDA", shares=4),
+            PortfolioPosition(symbol="AAPL", shares=2),
             PortfolioPosition(symbol="MSFT", shares=0),
         ],
-        cash=800.0,
+        cash=400.0,
         max_position_pct=25.0,
     )
-    prev_nvda = _make_entry("NVDA", price=100.0, score=55, verdict="CONSERVER", low_52w=85.0, high_52w=140.0)
-    curr_nvda = _make_entry("NVDA", price=86.0, score=35, verdict="VENDRE", low_52w=85.0, high_52w=140.0)
-
-    prev_msft = _make_entry("MSFT", price=100.0, score=55, verdict="CONSERVER", low_52w=85.0, high_52w=140.0)
-    curr_msft = _make_entry("MSFT", price=86.0, score=35, verdict="VENDRE", low_52w=85.0, high_52w=140.0)
+    curr_nvda = _make_entry("NVDA", price=100.0, score=75, verdict="ACHAT")
+    prev_aapl = _make_entry("AAPL", price=100.0, score=55, verdict="CONSERVER")
+    curr_aapl = _make_entry("AAPL", price=100.0, score=35, verdict="VENDRE")
+    prev_msft = _make_entry("MSFT", price=100.0, score=55, verdict="CONSERVER")
+    curr_msft = _make_entry("MSFT", price=100.0, score=35, verdict="VENDRE")
 
     alerts = evaluate_profile_alerts(
         profile,
-        previous_entries={"NVDA": prev_nvda, "MSFT": prev_msft},
-        current_entries={"NVDA": curr_nvda, "MSFT": curr_msft},
+        previous_entries={"NVDA": None, "AAPL": prev_aapl, "MSFT": prev_msft},
+        current_entries={"NVDA": curr_nvda, "AAPL": curr_aapl, "MSFT": curr_msft},
     )
-    nvda_kinds = {a.kind for a in alerts if a.symbol == "NVDA"}
-    msft_kinds = {a.kind for a in alerts if a.symbol == "MSFT"}
 
-    assert nvda_kinds == {"VERDICT_DOWNGRADE", "SCORE_DROP", "PRICE_DROP", "NEAR_52W_LOW"}
-    # Watcher : PRICE_DROP (point d'entrée) + NEAR_52W_LOW, mais jamais VENDRE ni SCORE_DROP
-    assert msft_kinds == {"PRICE_DROP", "NEAR_52W_LOW"}
+    assert [(a.symbol, a.kind) for a in alerts] == [
+        ("NVDA", "REBALANCE"),
+        ("AAPL", "REBALANCE"),
+    ]
+    assert "surpondérée" in alerts[0].title.lower()
+    assert "vendre" in alerts[1].title.lower()
 
 
-def test_evaluate_alerts_overweight_blocks_verdict_upgrade_for_holder() -> None:
+def test_evaluate_alerts_rebalance_combines_overweight_and_sell_into_single_alert() -> None:
     profile = _make_profile(
         positions=[PortfolioPosition(symbol="NVDA", shares=10)],
         cash=0.0,
         max_position_pct=25.0,
     )
     prev_nvda = _make_entry("NVDA", price=100.0, score=55, verdict="CONSERVER")
-    curr_nvda = _make_entry("NVDA", price=102.0, score=75, verdict="ACHAT")
+    curr_nvda = _make_entry("NVDA", price=100.0, score=35, verdict="VENDRE")
 
     alerts = evaluate_profile_alerts(
         profile,
         previous_entries={"NVDA": prev_nvda},
         current_entries={"NVDA": curr_nvda},
     )
-    kinds = {a.kind for a in alerts}
-    assert "OVERWEIGHT" in kinds
-    assert "VERDICT_UPGRADE" not in kinds
+    assert len(alerts) == 1
+    assert alerts[0].kind == "REBALANCE"
+    assert "VENDRE" in alerts[0].detail
 
 
-def test_evaluate_alerts_respects_disabled_flag_and_notify_overweight_false() -> None:
+def test_evaluate_alerts_watch_for_holder_degradation_and_watchlist_upgrade() -> None:
+    # NVDA (détenu) : ACHAT -> CONSERVER => WATCH
+    # AAPL (détenu) : CONSERVER (60) -> CONSERVER (48) (-12 pts >= 10) => WATCH
+    # MSFT (watchlist, shares=0) : CONSERVER -> ACHAT => WATCH
+    # GOOGL (watchlist, shares=0) : ACHAT (85) -> CONSERVER (60) => aucune alerte (pas détenu)
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=2),
+            PortfolioPosition(symbol="AAPL", shares=2),
+            PortfolioPosition(symbol="MSFT", shares=0),
+            PortfolioPosition(symbol="GOOGL", shares=0),
+        ],
+        cash=600.0,
+        max_position_pct=25.0,
+        alerts=AlertSettings(score_drop_threshold=10),
+    )
+    prev_nvda = _make_entry("NVDA", price=100.0, score=74, verdict="ACHAT")
+    curr_nvda = _make_entry("NVDA", price=100.0, score=68, verdict="CONSERVER")
+
+    prev_aapl = _make_entry("AAPL", price=100.0, score=60, verdict="CONSERVER")
+    curr_aapl = _make_entry("AAPL", price=100.0, score=48, verdict="CONSERVER")
+
+    prev_msft = _make_entry("MSFT", price=100.0, score=55, verdict="CONSERVER")
+    curr_msft = _make_entry("MSFT", price=100.0, score=75, verdict="ACHAT")
+
+    prev_googl = _make_entry("GOOGL", price=100.0, score=85, verdict="ACHAT")
+    curr_googl = _make_entry("GOOGL", price=100.0, score=60, verdict="CONSERVER")
+
+    alerts = evaluate_profile_alerts(
+        profile,
+        previous_entries={
+            "NVDA": prev_nvda,
+            "AAPL": prev_aapl,
+            "MSFT": prev_msft,
+            "GOOGL": prev_googl,
+        },
+        current_entries={
+            "NVDA": curr_nvda,
+            "AAPL": curr_aapl,
+            "MSFT": curr_msft,
+            "GOOGL": curr_googl,
+        },
+    )
+    assert [(a.symbol, a.kind) for a in alerts] == [
+        ("NVDA", "WATCH"),
+        ("AAPL", "WATCH"),
+        ("MSFT", "WATCH"),
+    ]
+    assert {a.kind for a in alerts} == {"WATCH"}
+
+
+def test_evaluate_alerts_ignores_legacy_noise_signals() -> None:
+    # Forte hausse/baisse de prix, proximité 52w, forte hausse de score isolée sur détenu :
+    # aucun de ces anciens signaux ne doit générer d'alerte.
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=2),
+            PortfolioPosition(symbol="MSFT", shares=0),
+        ],
+        cash=1000.0,
+        max_position_pct=25.0,
+    )
+    prev_nvda = _make_entry("NVDA", price=100.0, score=50, verdict="CONSERVER", low_52w=60.0, high_52w=140.0)
+    curr_nvda = _make_entry("NVDA", price=138.0, score=85, verdict="ACHAT", low_52w=60.0, high_52w=140.0)
+
+    prev_msft = _make_entry("MSFT", price=100.0, score=55, verdict="CONSERVER", low_52w=60.0, high_52w=140.0)
+    curr_msft = _make_entry("MSFT", price=61.0, score=55, verdict="CONSERVER", low_52w=60.0, high_52w=140.0)
+
+    alerts = evaluate_profile_alerts(
+        profile,
+        previous_entries={"NVDA": prev_nvda, "MSFT": prev_msft},
+        current_entries={"NVDA": curr_nvda, "MSFT": curr_msft},
+    )
+    assert alerts == []
+
+
+def test_evaluate_alerts_respects_enabled_and_category_flags() -> None:
+    curr_overweight = _make_entry("NVDA", price=100.0, score=80, verdict="ACHAT")
+    prev_msft = _make_entry("MSFT", price=100.0, score=55, verdict="CONSERVER")
+    curr_msft = _make_entry("MSFT", price=100.0, score=75, verdict="ACHAT")
+
     disabled_profile = _make_profile(
-        positions=[PortfolioPosition(symbol="NVDA", shares=10)],
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=10),
+            PortfolioPosition(symbol="MSFT", shares=0),
+        ],
         alerts=AlertSettings(enabled=False),
     )
-    curr = _make_entry("NVDA", price=100.0, score=80, verdict="ACHAT")
     assert (
         evaluate_profile_alerts(
             disabled_profile,
-            previous_entries={"NVDA": None},
-            current_entries={"NVDA": curr},
+            previous_entries={"NVDA": None, "MSFT": prev_msft},
+            current_entries={"NVDA": curr_overweight, "MSFT": curr_msft},
         )
         == []
     )
 
-    no_overweight_profile = _make_profile(
-        positions=[PortfolioPosition(symbol="NVDA", shares=10)],
-        alerts=AlertSettings(notify_overweight=False),
+    only_watch_profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=10),
+            PortfolioPosition(symbol="MSFT", shares=0),
+        ],
+        alerts=AlertSettings(notify_rebalance=False, notify_watch=True),
     )
-    assert (
-        evaluate_profile_alerts(
-            no_overweight_profile,
-            previous_entries={"NVDA": None},
-            current_entries={"NVDA": curr},
-        )
-        == []
+    watch_only_alerts = evaluate_profile_alerts(
+        only_watch_profile,
+        previous_entries={"NVDA": None, "MSFT": prev_msft},
+        current_entries={"NVDA": curr_overweight, "MSFT": curr_msft},
     )
+    assert [(a.symbol, a.kind) for a in watch_only_alerts] == [("MSFT", "WATCH")]
+
+    only_rebalance_profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="NVDA", shares=10),
+            PortfolioPosition(symbol="MSFT", shares=0),
+        ],
+        alerts=AlertSettings(notify_rebalance=True, notify_watch=False),
+    )
+    rebalance_only_alerts = evaluate_profile_alerts(
+        only_rebalance_profile,
+        previous_entries={"NVDA": None, "MSFT": prev_msft},
+        current_entries={"NVDA": curr_overweight, "MSFT": curr_msft},
+    )
+    assert [(a.symbol, a.kind) for a in rebalance_only_alerts] == [("NVDA", "REBALANCE")]
 
 
 def test_filter_alerts_by_cooldown_prevents_duplicates_until_expiry() -> None:
     t0 = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
     alert = StockAlert(
         symbol="NVDA",
-        kind="PRICE_DROP",
-        title="Forte baisse",
-        detail="-10%",
+        kind="WATCH",
+        title="Dégradation à CONSERVER",
+        detail="Verdict passé de ACHAT à CONSERVER.",
     )
 
     first_batch, state_after_first = filter_alerts_by_cooldown(
         [alert],
         state={},
-        cooldown_hours=72,
+        cooldown_hours=168,
         now=t0,
     )
     assert first_batch == [alert]
-    assert alert_cooldown_key("NVDA", "PRICE_DROP") in state_after_first
+    assert alert_cooldown_key("NVDA", "WATCH") in state_after_first
 
-    # 24h plus tard : encore dans le cooldown de 72h
+    # 72h plus tard : encore dans le cooldown de 168h
     second_batch, _ = filter_alerts_by_cooldown(
         [alert],
         state=state_after_first,
-        cooldown_hours=72,
-        now=t0 + timedelta(hours=24),
+        cooldown_hours=168,
+        now=t0 + timedelta(hours=72),
     )
     assert second_batch == []
 
-    # 72h plus tard : cooldown expiré
+    # 168h plus tard : cooldown expiré
     third_batch, _ = filter_alerts_by_cooldown(
         [alert],
         state=state_after_first,
-        cooldown_hours=72,
-        now=t0 + timedelta(hours=72),
+        cooldown_hours=168,
+        now=t0 + timedelta(hours=168),
     )
     assert third_batch == [alert]
 
@@ -268,9 +339,9 @@ def test_format_alerts_messages_groups_and_splits_over_4096() -> None:
     alerts = [
         StockAlert(
             symbol=f"SYM{i}",
-            kind="SCORE_SURGE",
-            title="Forte hausse de note (+15 pts)",
-            detail="Note passée de 60/100 à 75/100. " + ("x" * 120),
+            kind="REBALANCE",
+            title="Position surpondérée (32.0%)",
+            detail="Poids de 32.0% supérieur à la limite de 25.0%. " + ("x" * 120),
         )
         for i in range(40)
     ]
@@ -336,9 +407,9 @@ def test_gcs_alert_state_store_roundtrip_and_factory(
     assert store.load_state("p1") == {}
 
     ts = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
-    store.save_state("p1", {"NVDA:VERDICT_UPGRADE": ts})
+    store.save_state("p1", {"NVDA:WATCH": ts})
     assert "alerts/state/p1.json" in client.storage
-    assert store.load_state("p1") == {"NVDA:VERDICT_UPGRADE": ts}
+    assert store.load_state("p1") == {"NVDA:WATCH": ts}
 
     monkeypatch.delenv("PORTFOLIO_GCS_BUCKET", raising=False)
     monkeypatch.delenv("K_SERVICE", raising=False)

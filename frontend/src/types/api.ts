@@ -3,12 +3,33 @@ import type { Verdict } from '../components/VerdictBadge';
 
 export interface AlertSettings {
   enabled: boolean;
-  score_delta_threshold: number;
-  price_change_pct_threshold: number;
-  near_52w_margin_pct: number;
+  notify_rebalance: boolean;
+  notify_watch: boolean;
+  score_drop_threshold: number;
   cooldown_hours: number;
-  notify_overweight: boolean;
 }
+
+export type AlertKind = 'REBALANCE' | 'WATCH';
+
+export interface UnreadAlert {
+  id: string;
+  symbol: string;
+  kind: AlertKind;
+  title: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface AlertsResponse {
+  alerts: UnreadAlert[];
+}
+
+export interface AckAlertsResponse {
+  acked: number;
+  remaining: number;
+}
+
+export type QuoteType = 'EQUITY' | 'ETF';
 
 export interface ProfileOut {
   id: string;
@@ -17,6 +38,7 @@ export interface ProfileOut {
   strategy: string;
   max_position_pct: number;
   base_currency: string | null;
+  include_etfs: boolean;
   alerts: AlertSettings;
 }
 
@@ -36,6 +58,7 @@ export interface RegisterRequest {
   strategy: string;
   max_position_pct: number;
   base_currency: string | null;
+  include_etfs: boolean;
   invite_code: string | null;
 }
 
@@ -55,6 +78,7 @@ export interface PortfolioEvalSummary {
 export interface PortfolioPositionItem {
   symbol: string;
   name: string | null;
+  quote_type?: QuoteType | null;
   shares: number;
   avg_cost: number | null;
   price: number | null;
@@ -69,6 +93,7 @@ export interface PortfolioPositionItem {
 export interface WatchlistItem {
   symbol: string;
   name: string | null;
+  quote_type?: QuoteType | null;
   shares: number;
   price: number | null;
   currency: string | null;
@@ -115,6 +140,7 @@ export interface DeletePositionResponse {
 export interface StockData {
   symbol: string;
   name?: string | null;
+  quote_type?: QuoteType | null;
   price?: number | null;
   currency?: string | null;
   sector?: string | null;
@@ -196,4 +222,12 @@ export interface UpdateProfileRequest {
   strategy?: string;
   max_position_pct?: number;
   base_currency?: string | null;
+  include_etfs?: boolean;
+}
+
+export interface TickerIndexEntry {
+  s: string;
+  n: string;
+  e: string;
+  t: string;
 }

@@ -14,7 +14,7 @@ from typing import Any
 import yfinance as yf
 from pydantic import ValidationError
 
-from portfolio_tracker.contracts import StockData
+from portfolio_tracker.contracts import QuoteType, StockData
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ class YFinanceMarketDataProvider:
         self._stalled_threads: list[threading.Thread] = []
         self._stalled_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._last_cache_state = threading.local()
         self._sleep = sleep
         if ticker_factory is yf.Ticker:
             _ensure_yfinance_exceptions_visible()
@@ -123,9 +124,11 @@ class YFinanceMarketDataProvider:
             if normalized in cache:
                 cached_stock = self._read_fresh_entry(cache[normalized], now)
                 if cached_stock is not None:
+                    self._last_cache_state.hit = True
                     logger.debug("Cache hit pour %s.", normalized)
                     return cached_stock
 
+        self._last_cache_state.hit = False
         logger.info("Récupération yfinance pour %s (force_refresh=%s).", normalized, force_refresh)
         stock = self._fetch_from_yfinance(normalized)
         with self._cache_lock:
@@ -139,6 +142,10 @@ class YFinanceMarketDataProvider:
                 }
                 self._save_cache(latest_cache, now=now)
         return stock
+
+    def last_call_was_cache_hit(self) -> bool:
+        """Indique si le dernier appel sur le thread courant a été servi depuis le cache local."""
+        return bool(getattr(self._last_cache_state, "hit", False))
 
     def _parse_entry_fetched_at(self, entry: Any) -> datetime | None:
         if not isinstance(entry, dict):
@@ -313,6 +320,7 @@ class YFinanceMarketDataProvider:
                 operating_cash_flow=_to_float(info.get("operatingCashflow")),
                 return_on_equity=_to_float(info.get("returnOnEquity")),
                 earnings_growth=_to_float(info.get("earningsGrowth")),
+                quote_type=_extract_quote_type(info.get("quoteType")),
             )
         except ValidationError as exc:
             raise MarketDataError(
@@ -388,6 +396,18 @@ def _extract_optional_text(value: Any) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+def _extract_quote_type(value: Any) -> QuoteType | None:
+    """Normalise quoteType yfinance en 'EQUITY' ou 'ETF', sinon None."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().upper()
+    if normalized == "EQUITY":
+        return "EQUITY"
+    if normalized == "ETF":
+        return "ETF"
+    return None
 
 
 def _extract_name(info: dict[str, Any]) -> Any:

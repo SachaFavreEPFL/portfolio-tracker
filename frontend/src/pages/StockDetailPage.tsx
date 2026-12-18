@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -14,7 +14,11 @@ import {
 import { ApiError, api } from '../api/client';
 import { SubscoreBars } from '../components/SubscoreBars';
 import { VerdictBadge } from '../components/VerdictBadge';
-import type { PortfolioResponse, StockSearchResponse } from '../types/api';
+import type {
+  PortfolioResponse,
+  StockSearchResponse,
+  TickerIndexEntry,
+} from '../types/api';
 
 interface StockDetailPageProps {
   selectedSymbol: string;
@@ -23,6 +27,116 @@ interface StockDetailPageProps {
   portfolio: PortfolioResponse | null;
   onSelectSymbol: (symbol: string) => void;
   onPortfolioChanged: () => void;
+}
+
+const TICKER_INDEX_STORAGE_KEY = 'pt_ticker_index_v1';
+const MAX_SUGGESTIONS = 8;
+
+let tickerIndexMemoryCache: TickerIndexEntry[] | null = null;
+let tickerIndexFetchPromise: Promise<TickerIndexEntry[]> | null = null;
+
+async function loadTickerIndex(): Promise<TickerIndexEntry[]> {
+  if (tickerIndexMemoryCache) {
+    return tickerIndexMemoryCache;
+  }
+
+  try {
+    const raw = window.sessionStorage.getItem(TICKER_INDEX_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        tickerIndexMemoryCache = parsed as TickerIndexEntry[];
+        return tickerIndexMemoryCache;
+      }
+    }
+  } catch {
+    // sessionStorage indisponible ou JSON invalide
+  }
+
+  if (!tickerIndexFetchPromise) {
+    tickerIndexFetchPromise = api
+      .getTickerIndex()
+      .then((entries) => {
+        const valid = Array.isArray(entries) ? entries : [];
+        if (valid.length > 0) {
+          tickerIndexMemoryCache = valid;
+          try {
+            window.sessionStorage.setItem(
+              TICKER_INDEX_STORAGE_KEY,
+              JSON.stringify(valid),
+            );
+          } catch {
+            // Quota sessionStorage dépassé : cache mémoire suffisant
+          }
+        }
+        return valid;
+      })
+      .catch(() => [])
+      .finally(() => {
+        tickerIndexFetchPromise = null;
+      });
+  }
+
+  return tickerIndexFetchPromise;
+}
+
+function normalizeSearchText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function filterTickerSuggestions(
+  index: TickerIndexEntry[],
+  query: string,
+): TickerIndexEntry[] {
+  const raw = query.trim();
+  if (!raw || index.length === 0) return [];
+
+  const upperQuery = raw.toUpperCase();
+  const normQuery = normalizeSearchText(raw);
+  const tokens = normQuery.split(/\s+/).filter(Boolean);
+
+  const matches: Array<{ tier: number; entry: TickerIndexEntry }> = [];
+
+  for (const entry of index) {
+    const sym = entry.s.toUpperCase();
+    const normName = normalizeSearchText(entry.n);
+
+    let tier = -1;
+    if (sym === upperQuery) {
+      tier = 0;
+    } else if (sym.startsWith(upperQuery)) {
+      tier = 1;
+    } else if (normQuery && normName.startsWith(normQuery)) {
+      tier = 2;
+    } else if (sym.includes(upperQuery)) {
+      tier = 3;
+    } else if (normQuery && normName.includes(normQuery)) {
+      tier = 4;
+    } else if (
+      tokens.length > 1 &&
+      tokens.every((tok) => normName.includes(tok))
+    ) {
+      tier = 5;
+    }
+
+    if (tier >= 0) {
+      matches.push({ tier, entry });
+    }
+  }
+
+  matches.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.entry.s.length !== b.entry.s.length) {
+      return a.entry.s.length - b.entry.s.length;
+    }
+    return a.entry.s.localeCompare(b.entry.s);
+  });
+
+  return matches.slice(0, MAX_SUGGESTIONS).map((m) => m.entry);
 }
 
 function extractHostname(src: string): string | null {
@@ -55,6 +169,13 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const [tradeLoading, setTradeLoading] = useState(false);
   const [tradeMessage, setTradeMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const [tickerIndex, setTickerIndex] = useState<TickerIndexEntry[]>(
+    () => tickerIndexMemoryCache ?? [],
+  );
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+
+  const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const quickOpsRef = useRef<HTMLElement | null>(null);
   const quantityInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -119,6 +240,43 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   };
 
   useEffect(() => {
+    let cancelled = false;
+    void loadTickerIndex().then((entries) => {
+      if (!cancelled && entries.length > 0) {
+        setTickerIndex(entries);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      if (
+        searchContainerRef.current &&
+        !searchContainerRef.current.contains(event.target as Node)
+      ) {
+        setDropdownOpen(false);
+        setActiveIndex(-1);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const suggestions = useMemo(
+    () => filterTickerSuggestions(tickerIndex, symbolInput),
+    [tickerIndex, symbolInput],
+  );
+
+  useEffect(() => {
+    setActiveIndex(-1);
+  }, [suggestions]);
+
+  useEffect(() => {
+    setDropdownOpen(false);
+    setActiveIndex(-1);
     if (selectedSymbol) {
       setSymbolInput(selectedSymbol);
       void runSearch(selectedSymbol);
@@ -145,14 +303,52 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     }
   }, [intent, selectedSymbol, onIntentConsumed]);
 
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = symbolInput.trim().toUpperCase();
+  const triggerStockSearch = (sym: string) => {
+    const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
+    setDropdownOpen(false);
+    setActiveIndex(-1);
     if (cleaned !== selectedSymbol.trim().toUpperCase()) {
       onSelectSymbol(cleaned);
     } else {
       void runSearch(cleaned);
+    }
+  };
+
+  const handleSelectSuggestion = (entry: TickerIndexEntry) => {
+    setSymbolInput(entry.s);
+    triggerStockSearch(entry.s);
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (dropdownOpen && activeIndex >= 0 && activeIndex < suggestions.length) {
+      handleSelectSuggestion(suggestions[activeIndex]);
+      return;
+    }
+    triggerStockSearch(symbolInput);
+  };
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!dropdownOpen || suggestions.length === 0) {
+      if (e.key === 'ArrowDown' && suggestions.length > 0) {
+        setDropdownOpen(true);
+        setActiveIndex(0);
+        e.preventDefault();
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % suggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setDropdownOpen(false);
+      setActiveIndex(-1);
     }
   };
 
@@ -208,15 +404,93 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
       {/* Barre de recherche */}
       <form onSubmit={handleSearchSubmit} className="flex gap-2 min-w-0">
-        <div className="relative flex-1 min-w-0">
-          <Search className="w-4 h-4 text-slate-400 dark:text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <div ref={searchContainerRef} className="relative flex-1 min-w-0">
+          <Search className="w-4 h-4 text-slate-400 dark:text-[#94A3B8] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
+            role="combobox"
+            aria-expanded={dropdownOpen && suggestions.length > 0}
+            aria-controls="ticker-autocomplete-listbox"
+            aria-activedescendant={
+              activeIndex >= 0 && suggestions[activeIndex]
+                ? `ticker-option-${suggestions[activeIndex].s}`
+                : undefined
+            }
+            aria-autocomplete="list"
+            autoComplete="off"
             value={symbolInput}
-            onChange={(e) => setSymbolInput(e.target.value.toUpperCase())}
-            placeholder="Symbole boursier (ex. AAPL, MC.PA, MSFT)"
-            className="input-surface w-full pl-10 pr-4 py-2.5 text-sm font-medium uppercase"
+            onChange={(e) => {
+              setSymbolInput(e.target.value);
+              setDropdownOpen(true);
+            }}
+            onFocus={() => {
+              if (symbolInput.trim() && suggestions.length > 0) {
+                setDropdownOpen(true);
+              }
+            }}
+            onKeyDown={handleSearchKeyDown}
+            placeholder="Symbole ou nom (ex. AAPL, Amazon, CW8.PA)"
+            className="input-surface w-full pl-10 pr-4 py-2.5 text-sm font-medium"
           />
+
+          {dropdownOpen && suggestions.length > 0 && (
+            <ul
+              id="ticker-autocomplete-listbox"
+              role="listbox"
+              aria-label="Suggestions de titres"
+              className="absolute left-0 right-0 top-full mt-1.5 z-30 max-h-80 overflow-y-auto rounded-xl bg-white dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.1] shadow-lg divide-y divide-slate-100 dark:divide-white/[0.06]"
+            >
+              {suggestions.map((entry, idx) => {
+                const isActive = idx === activeIndex;
+                return (
+                  <li
+                    key={entry.s}
+                    id={`ticker-option-${entry.s}`}
+                    role="option"
+                    aria-selected={isActive}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSuggestion(entry)}
+                      onMouseEnter={() => setActiveIndex(idx)}
+                      className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
+                        isActive
+                          ? 'bg-[#6366F1]/10 dark:bg-[#6366F1]/20'
+                          : 'hover:bg-slate-50 dark:hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="font-bold text-sm text-slate-900 dark:text-[#F8FAFC] shrink-0 tabular-nums">
+                          {entry.s}
+                        </span>
+                        <span className="text-xs text-slate-600 dark:text-[#94A3B8] truncate">
+                          {entry.n}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {entry.t && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide ${
+                              entry.t.toUpperCase() === 'ETF'
+                                ? 'bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25'
+                                : 'bg-slate-100 dark:bg-white/[0.07] text-slate-600 dark:text-[#94A3B8]'
+                            }`}
+                          >
+                            {entry.t}
+                          </span>
+                        )}
+                        {entry.e && (
+                          <span className="text-[11px] font-medium text-slate-400 dark:text-[#94A3B8]/80">
+                            {entry.e}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
         <button
           type="submit"
@@ -231,7 +505,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       <section ref={quickOpsRef} className="card-surface p-5 space-y-4 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Opérations rapides · {symbolInput || '—'}
+            Opérations rapides · {symbolInput.trim().toUpperCase() || '—'}
           </h2>
           {currentPosition ? (
             <span className="text-xs font-medium text-[#10B981] tabular-nums">
@@ -342,6 +616,11 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                 <h2 className="text-xl font-bold tracking-tight">{searchData.symbol}</h2>
+                {searchData.stock.quote_type === 'ETF' && (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
+                    ETF
+                  </span>
+                )}
                 {searchData.stock.name && (
                   <span className="text-sm text-slate-500 dark:text-[#94A3B8] truncate max-w-full">
                     {searchData.stock.name}
