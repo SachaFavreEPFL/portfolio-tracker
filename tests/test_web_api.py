@@ -26,6 +26,7 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
     SuggestPositionContext,
 )
+from portfolio_tracker.firestore_store import FirestorePortfolioStore
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.gcs_store import GcsPreconditionError
 from portfolio_tracker.market_data import StockNotFoundError
@@ -980,3 +981,140 @@ def test_api_csrf_blocks_cross_origin_and_allows_same_or_forwarded_origin(
         headers={"Origin": "http://testserver"},
     )
     assert delete_same.status_code == 200
+
+
+class _FakeFirestoreSnapshot:
+    def __init__(self, doc_id: str, data: dict[str, Any] | None, *, exists: bool = True) -> None:
+        self.id = doc_id
+        self._data = dict(data) if data is not None else None
+        self.exists = exists
+
+    def to_dict(self) -> dict[str, Any] | None:
+        return dict(self._data) if self._data is not None else None
+
+
+class _FakeFirestoreTransaction:
+    def __init__(self, client: _FakeFirestoreClient) -> None:
+        self._client = client
+
+    def set(self, doc_ref: _FakeFirestoreDocRef, data: dict[str, Any]) -> None:
+        doc_ref.set(data)
+
+
+class _FakeFirestoreDocRef:
+    def __init__(self, collection: _FakeFirestoreCollectionRef, doc_id: str) -> None:
+        self._collection = collection
+        self.id = doc_id
+
+    def get(self, *, transaction: _FakeFirestoreTransaction | None = None) -> _FakeFirestoreSnapshot:
+        _ = transaction
+        if self.id not in self._collection.docs:
+            return _FakeFirestoreSnapshot(self.id, None, exists=False)
+        return _FakeFirestoreSnapshot(self.id, self._collection.docs[self.id], exists=True)
+
+    def set(self, data: dict[str, Any]) -> None:
+        self._collection.docs[self.id] = dict(data)
+
+
+class _FakeFirestoreCollectionRef:
+    def __init__(self, client: _FakeFirestoreClient, name: str) -> None:
+        self.docs: dict[str, dict[str, Any]] = client.collections.setdefault(name, {})
+
+    def document(self, doc_id: str) -> _FakeFirestoreDocRef:
+        return _FakeFirestoreDocRef(self, doc_id)
+
+    def stream(
+        self, *, transaction: _FakeFirestoreTransaction | None = None
+    ) -> list[_FakeFirestoreSnapshot]:
+        _ = transaction
+        return [_FakeFirestoreSnapshot(k, v, exists=True) for k, v in self.docs.items()]
+
+
+class _FakeFirestoreClient:
+    def __init__(self) -> None:
+        self.collections: dict[str, dict[str, dict[str, Any]]] = {}
+        self.transactions: list[_FakeFirestoreTransaction] = []
+
+    def collection(self, name: str) -> _FakeFirestoreCollectionRef:
+        return _FakeFirestoreCollectionRef(self, name)
+
+    def transaction(self) -> _FakeFirestoreTransaction:
+        tx = _FakeFirestoreTransaction(self)
+        self.transactions.append(tx)
+        return tx
+
+
+def test_api_register_and_mutations_use_firestore_transactions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie le chemin transactionnel FirestorePortfolioStore via /api/auth/register et /api/positions/*."""
+    fake_client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=fake_client)
+    monkeypatch.setenv("PWA_MAX_PROFILES", "1")
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "alice-token": {"email": "Alice@Example.com", "email_verified": True},
+            "bob-token": {"email": "bob@example.com", "email_verified": True},
+        },
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider(
+            {
+                "AAPL": StockData(
+                    symbol="AAPL",
+                    name="Apple Inc.",
+                    price=200.0,
+                    currency="USD",
+                    sector="Technologie",
+                )
+            }
+        ),
+    )
+    client = TestClient(app)
+
+    reg_resp = client.post(
+        "/api/auth/register",
+        json={
+            "id_token": "alice-token",
+            "name": "Alice",
+            "strategy": "Croissance long terme",
+            "max_position_pct": 25.0,
+        },
+    )
+    assert reg_resp.status_code == 201
+    assert reg_resp.json()["profile"]["email"] == "alice@example.com"
+
+    # Plafond PWA_MAX_PROFILES=1 -> 403
+    limit_resp = client.post(
+        "/api/auth/register",
+        json={
+            "id_token": "bob-token",
+            "name": "Bob",
+            "strategy": "Dividende",
+        },
+    )
+    assert limit_resp.status_code == 403
+
+    # Doublon d'e-mail -> 409 (vérifié avant ou pendant la transaction)
+    dup_resp = client.post(
+        "/api/auth/register",
+        json={
+            "id_token": "alice-token",
+            "name": "Alice 2",
+            "strategy": "Dividende",
+        },
+    )
+    assert dup_resp.status_code == 409
+
+    # Mutation transactionnelle via /api/positions/watch
+    watch_resp = client.post("/api/positions/watch", json={"symbol": "AAPL"})
+    assert watch_resp.status_code == 200
+    assert watch_resp.json()["position"]["symbol"] == "AAPL"
+    saved_profile = store.get_profile("alice")
+    assert saved_profile is not None
+    assert [pos.symbol for pos in saved_profile.snapshot.positions] == ["AAPL"]
+    assert len(fake_client.transactions) >= 2

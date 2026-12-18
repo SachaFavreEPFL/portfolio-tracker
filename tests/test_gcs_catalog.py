@@ -17,6 +17,7 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
     expected_verdict_for_score,
 )
+from portfolio_tracker.firestore_store import FirestoreCatalogStore
 from portfolio_tracker.gcs_catalog import (
     CATALOG_DIR_ENV_VAR,
     CATALOG_MAX_AGE_HOURS_ENV_VAR,
@@ -759,10 +760,17 @@ def test_create_catalog_store_refuses_local_fallback_on_cloud_run_without_bucket
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(GCS_BUCKET_ENV_VAR, raising=False)
+    monkeypatch.delenv("PORTFOLIO_FIRESTORE_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.setenv(CLOUD_RUN_SERVICE_ENV_VAR, "portfolio-tracker")
 
+    store = create_catalog_store()
+
+    assert isinstance(store, FirestoreCatalogStore)
+    assert not isinstance(store, JsonCatalogStore)
+
     with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
-        create_catalog_store()
+        create_catalog_store(require_gcs=True)
 
 
 def test_create_catalog_store_allows_cloud_run_when_bucket_is_configured(

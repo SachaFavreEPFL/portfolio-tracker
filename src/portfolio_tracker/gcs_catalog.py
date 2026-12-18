@@ -10,6 +10,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from portfolio_tracker.contracts import CatalogEntry, StockCatalogStore, normalize_symbol
+from portfolio_tracker.firestore_store import (
+    FirestoreCatalogStore,
+    resolve_firestore_project_id,
+)
 from portfolio_tracker.gcs_store import (
     CLOUD_RUN_SERVICE_ENV_VAR,
     GCS_BUCKET_ENV_VAR,
@@ -394,22 +398,55 @@ class GcsCatalogStore(StockCatalogStore):
 
 def create_catalog_store(
     *,
+    project_id: str | None = None,
+    database: str | None = None,
     bucket_name: str | None = None,
     prefix: str | None = None,
     directory: Path | None = None,
     client: Any | None = None,
     require_gcs: bool | None = None,
+    require_firestore: bool | None = None,
 ) -> StockCatalogStore:
-    """Sélectionne GcsCatalogStore si un bucket est configuré, sinon JsonCatalogStore.
+    """Sélectionne FirestoreCatalogStore par défaut sur Cloud Run ou si un projet GCP est configuré.
 
-    Sur Cloud Run (détecté via K_SERVICE, ou lorsque require_gcs=True), interdit le repli
-    silencieux vers le stockage JSON local éphémère si aucun directory explicite n'est fourni.
+    Conserve GcsCatalogStore si PORTFOLIO_GCS_BUCKET est défini sans projet Firestore,
+    et JsonCatalogStore en local/tests. Sur Cloud Run (K_SERVICE), interdit tout repli
+    silencieux vers JSON local lorsqu'aucun directory explicite n'est fourni.
     """
+    resolved_project = resolve_firestore_project_id(project_id)
     resolved_bucket = (
         bucket_name.strip()
         if bucket_name is not None and bucket_name.strip()
         else os.environ.get(GCS_BUCKET_ENV_VAR, "").strip()
     )
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+
+    if require_gcs is True:
+        if resolved_bucket:
+            resolved_prefix = (
+                prefix.strip()
+                if prefix is not None and prefix.strip()
+                else os.environ.get(GCS_CATALOG_PREFIX_ENV_VAR, "").strip()
+                or DEFAULT_GCS_CATALOG_PREFIX
+            )
+            return GcsCatalogStore(
+                bucket_name=resolved_bucket,
+                prefix=resolved_prefix,
+                client=client,
+            )
+        if directory is None:
+            raise GcsStoreError(
+                f"{GCS_BUCKET_ENV_VAR} est obligatoire lorsque require_gcs=True."
+            )
+        return JsonCatalogStore(directory=directory)
+
+    if resolved_project or require_firestore is True:
+        return FirestoreCatalogStore(
+            project_id=resolved_project,
+            database=database,
+            client=client,
+        )
+
     if resolved_bucket:
         resolved_prefix = (
             prefix.strip()
@@ -423,14 +460,11 @@ def create_catalog_store(
             client=client,
         )
 
-    must_use_gcs = (
-        require_gcs
-        if require_gcs is not None
-        else bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
-    )
-    if must_use_gcs and directory is None:
-        raise GcsStoreError(
-            f"{GCS_BUCKET_ENV_VAR} est obligatoire sur Cloud Run "
-            "(le repli vers le stockage catalogue local éphémère est interdit)."
+    if is_cloud_run and directory is None and require_gcs is not False:
+        return FirestoreCatalogStore(
+            project_id=None,
+            database=database,
+            client=client,
         )
+
     return JsonCatalogStore(directory=directory)

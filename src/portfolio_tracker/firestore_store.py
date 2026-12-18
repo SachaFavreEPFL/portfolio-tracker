@@ -1,0 +1,940 @@
+"""Stockage Google Cloud Firestore (mode Native) pour profils, catalogue et alertes."""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import threading
+import uuid
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic import ValidationError
+
+from portfolio_tracker.contracts import (
+    AlertSettings,
+    AlertStateStore,
+    CatalogEntry,
+    PortfolioPosition,
+    PortfolioProfile,
+    PortfolioSnapshot,
+    PortfolioStore,
+    PreferencesConfig,
+    StockCatalogStore,
+    normalize_symbol,
+)
+
+FIRESTORE_PROJECT_ENV_VAR = "PORTFOLIO_FIRESTORE_PROJECT"
+GOOGLE_CLOUD_PROJECT_ENV_VAR = "GOOGLE_CLOUD_PROJECT"
+FIRESTORE_DATABASE_ENV_VAR = "PORTFOLIO_FIRESTORE_DATABASE"
+CLOUD_RUN_SERVICE_ENV_VAR = "K_SERVICE"
+
+DEFAULT_PROFILES_COLLECTION = "profiles"
+DEFAULT_CATALOG_COLLECTION = "catalog"
+DEFAULT_ALERT_STATES_COLLECTION = "alert_states"
+
+_ZERO_SHARES_EPSILON = 1e-9
+_PROFILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
+
+try:
+    from google.api_core.exceptions import GoogleAPIError
+except ImportError:  # pragma: no cover - permet l'import sans google-api-core installé
+
+    class GoogleAPIError(Exception):  # type: ignore[no-redef]
+        """Repli minimal lorsque google-api-core n'est pas installé."""
+
+
+class FirestoreStoreError(Exception):
+    """Erreur de lecture, d'écriture, d'authentification ou de validation Firestore."""
+
+
+class FirestoreConflictError(FirestoreStoreError):
+    """Erreur levée en cas de conflit d'unicité ou de concurrence Firestore."""
+
+
+class FirestoreLimitError(FirestoreStoreError):
+    """Erreur levée lorsque le plafond de profils autorisés est atteint."""
+
+
+class FirestoreNotFoundError(FirestoreStoreError):
+    """Erreur levée lorsqu'un document ou une ressource attendue est introuvable."""
+
+
+def _to_utc(dt: datetime) -> datetime:
+    """Normalise un datetime en UTC (les datetimes naïfs sont interprétés comme UTC)."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _require_non_empty_name(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} doit être une chaîne de caractères non vide.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} ne peut pas être vide.")
+    return cleaned
+
+
+def _validate_profile_id(profile_id: Any) -> str:
+    cleaned = _require_non_empty_name(profile_id, field_name="profile_id")
+    if _PROFILE_ID_PATTERN.fullmatch(cleaned) is None or ".." in cleaned:
+        raise ValueError(f"profile_id invalide pour Firestore : {profile_id!r}.")
+    return cleaned
+
+
+def _validate_positive_quantity(quantity: Any) -> float:
+    if isinstance(quantity, bool) or not isinstance(quantity, (int, float)):
+        raise ValueError("La quantité doit être un nombre strictement positif.")
+    value = float(quantity)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("La quantité doit être un nombre fini strictement positif.")
+    return value
+
+
+def resolve_firestore_project_id(project_id: str | None = None) -> str | None:
+    """Résout le projet GCP Firestore depuis l'argument ou les variables d'environnement."""
+    if project_id is not None and project_id.strip():
+        return project_id.strip()
+    for env_var in (FIRESTORE_PROJECT_ENV_VAR, GOOGLE_CLOUD_PROJECT_ENV_VAR):
+        raw = os.environ.get(env_var, "").strip()
+        if raw:
+            return raw
+    return None
+
+
+def resolve_firestore_database(database: str | None = None) -> str | None:
+    """Résout le nom de base Firestore depuis l'argument ou l'environnement."""
+    if database is not None and database.strip():
+        return database.strip()
+    raw = os.environ.get(FIRESTORE_DATABASE_ENV_VAR, "").strip()
+    return raw or None
+
+
+def _build_default_firestore_client(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+) -> Any:
+    """Instancie paresseusement le client Google Cloud Firestore via ADC."""
+    try:
+        from google.cloud import firestore
+    except ImportError as exc:
+        raise FirestoreStoreError(
+            "Le package 'google-cloud-firestore' est requis pour utiliser Firestore."
+        ) from exc
+
+    kwargs: dict[str, Any] = {}
+    if project_id:
+        kwargs["project"] = project_id
+    if database:
+        kwargs["database"] = database
+
+    try:
+        return firestore.Client(**kwargs)
+    except Exception as exc:
+        raise FirestoreStoreError(
+            f"Impossible d'initialiser le client Google Cloud Firestore : {exc}"
+        ) from exc
+
+
+def _run_transaction(
+    client: Any,
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Exécute une fonction dans une transaction Firestore (compatible client réel et mock)."""
+    transaction = client.transaction()
+    # Sur un vrai client google-cloud-firestore, @firestore.transactional gère _begin/_commit et les retries.
+    if hasattr(transaction, "_begin") and hasattr(transaction, "_commit"):
+        try:
+            from google.cloud import firestore
+        except ImportError:  # pragma: no cover
+            return fn(transaction, *args, **kwargs)
+        transactional_fn = firestore.transactional(fn)
+        return transactional_fn(transaction, *args, **kwargs)
+    return fn(transaction, *args, **kwargs)
+
+
+def _stream_in_transaction(collection_ref: Any, transaction: Any) -> list[Any]:
+    """Lit les documents d'une collection dans une transaction Firestore."""
+    try:
+        return list(collection_ref.stream(transaction=transaction))
+    except TypeError:
+        return list(collection_ref.stream())
+
+
+def _get_doc_in_transaction(doc_ref: Any, transaction: Any) -> Any:
+    """Lit un document dans une transaction Firestore."""
+    try:
+        return doc_ref.get(transaction=transaction)
+    except TypeError:
+        return doc_ref.get()
+
+
+def _serialize_profile_doc(profile: PortfolioProfile) -> dict[str, Any]:
+    """Sérialise un PortfolioProfile en document Firestore conforme à la spec 17."""
+    data = profile.model_dump(mode="json")
+    if data.get("email") is not None:
+        data["email"] = str(data["email"]).strip().lower()
+    return data
+
+
+def _deserialize_profile_doc(data: Any, *, doc_id: str) -> PortfolioProfile:
+    """Valide un document Firestore en PortfolioProfile."""
+    if not isinstance(data, Mapping):
+        raise FirestoreStoreError(
+            f"Document profil invalide dans Firestore ('{doc_id}') : dictionnaire attendu."
+        )
+    payload = dict(data)
+    payload.setdefault("id", doc_id)
+    try:
+        return PortfolioProfile.model_validate(payload)
+    except ValidationError as exc:
+        raise FirestoreStoreError(
+            f"Profil invalide dans Firestore ('{doc_id}') : {exc}"
+        ) from exc
+
+
+def _default_profile_id_generator(
+    name: str,
+    email: str,
+    existing_ids: set[str],
+) -> str:
+    """Génère un identifiant de profil unique et sûr pour Firestore."""
+    base_source = name.strip() or email.split("@", 1)[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", base_source.lower()).strip("-")[:24] or "user"
+    if slug not in existing_ids:
+        return slug
+    for idx in range(2, 1000):
+        candidate = f"{slug}-{idx}"
+        if candidate not in existing_ids:
+            return candidate
+    return f"{slug}-{uuid.uuid4().hex[:8]}"
+
+
+class FirestorePortfolioStore(PortfolioStore):
+    """Stockage Firestore (collection `profiles`) implémentant `PortfolioStore` et transactions."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_PROFILES_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        self._project_id = resolve_firestore_project_id(project_id)
+        self._database = resolve_firestore_database(database)
+        self._collection_name = _require_non_empty_name(
+            collection_name,
+            field_name="collection_name",
+        )
+        self._client = client
+        self._client_lock = threading.Lock()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            # Verrouillage double-check pour éviter plusieurs firestore.Client() lors d'un cold start.
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_firestore_client(
+                        project_id=self._project_id,
+                        database=self._database,
+                    )
+        return self._client
+
+    def _collection(self) -> Any:
+        client = self._get_client()
+        try:
+            return client.collection(self._collection_name)
+        except FirestoreStoreError:
+            raise
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
+            ) from exc
+
+    def load_preferences(self) -> tuple[PreferencesConfig, str | int | None]:
+        """Charge tous les profils depuis Firestore (version_token toujours None)."""
+        collection_ref = self._collection()
+        try:
+            snapshots = list(collection_ref.stream())
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture des profils : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire les profils Firestore : {exc}"
+            ) from exc
+
+        profiles: list[PortfolioProfile] = []
+        for snapshot in snapshots:
+            if not getattr(snapshot, "exists", True):
+                continue
+            doc_id = str(getattr(snapshot, "id", ""))
+            profiles.append(_deserialize_profile_doc(snapshot.to_dict(), doc_id=doc_id))
+
+        profiles.sort(key=lambda item: item.id)
+        try:
+            config = PreferencesConfig(profiles=profiles)
+        except ValidationError as exc:
+            raise FirestoreStoreError(
+                f"Configuration multi-profils invalide dans Firestore : {exc}"
+            ) from exc
+        return config, None
+
+    def save_preferences(
+        self,
+        config: PreferencesConfig,
+        *,
+        version_token: str | int | None = None,
+    ) -> None:
+        """Écrase les profils dans Firestore et supprime les documents devenus obsolètes."""
+        # Firestore isole chaque profil par document ; version_token (GCS) est ignoré.
+        _ = version_token
+        collection_ref = self._collection()
+        try:
+            existing_ids = {
+                str(getattr(snap, "id", ""))
+                for snap in collection_ref.stream()
+                if getattr(snap, "exists", True)
+            }
+            target_ids = {profile.id for profile in config.profiles}
+            for profile in config.profiles:
+                doc_ref = collection_ref.document(profile.id)
+                doc_ref.set(_serialize_profile_doc(profile))
+            for stale_id in existing_ids - target_ids:
+                if stale_id:
+                    collection_ref.document(stale_id).delete()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la sauvegarde des profils : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'enregistrer les profils Firestore : {exc}"
+            ) from exc
+
+    def get_profile(self, profile_id: str) -> PortfolioProfile | None:
+        """Lit un profil par son identifiant de document, ou None s'il n'existe pas."""
+        validated_id = _validate_profile_id(profile_id)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            snapshot = doc_ref.get()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture du profil '{validated_id}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire le profil '{validated_id}' : {exc}"
+            ) from exc
+
+        if not getattr(snapshot, "exists", False):
+            return None
+        return _deserialize_profile_doc(snapshot.to_dict(), doc_id=validated_id)
+
+    def get_profile_by_email(self, email: str) -> PortfolioProfile | None:
+        """Recherche un profil par adresse e-mail normalisée en minuscules."""
+        normalized_email = _require_non_empty_name(email, field_name="email").lower()
+        config, _ = self.load_preferences()
+        return next((item for item in config.profiles if item.email == normalized_email), None)
+
+    def save_profile(self, profile: PortfolioProfile) -> None:
+        """Enregistre ou remplace un document profil dans Firestore."""
+        validated_id = _validate_profile_id(profile.id)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            doc_ref.set(_serialize_profile_doc(profile))
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de l'écriture du profil '{validated_id}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'enregistrer le profil '{validated_id}' : {exc}"
+            ) from exc
+
+    def delete_profile(self, profile_id: str) -> None:
+        """Supprime le document profil correspondant dans Firestore."""
+        validated_id = _validate_profile_id(profile_id)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            doc_ref.delete()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la suppression du profil '{validated_id}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de supprimer le profil '{validated_id}' : {exc}"
+            ) from exc
+
+    def register_profile(
+        self,
+        *,
+        name: str,
+        email: str,
+        strategy: str,
+        max_position_pct: float = 25.0,
+        base_currency: str | None = None,
+        max_profiles: int = 5,
+        id_generator: Callable[[set[str]], str] | None = None,
+    ) -> PortfolioProfile:
+        """Crée un profil de façon atomique via transaction (unicité email + plafond)."""
+        if max_profiles <= 0:
+            raise ValueError("max_profiles doit être un entier strictement positif.")
+        normalized_email = _require_non_empty_name(email, field_name="email").lower()
+        client = self._get_client()
+        collection_ref = self._collection()
+
+        def _tx_register(transaction: Any) -> PortfolioProfile:
+            snapshots = _stream_in_transaction(collection_ref, transaction)
+            existing_profiles: list[PortfolioProfile] = []
+            for snapshot in snapshots:
+                if not getattr(snapshot, "exists", True):
+                    continue
+                doc_id = str(getattr(snapshot, "id", ""))
+                existing_profiles.append(
+                    _deserialize_profile_doc(snapshot.to_dict(), doc_id=doc_id)
+                )
+
+            if any(item.email == normalized_email for item in existing_profiles):
+                raise FirestoreConflictError(
+                    "Un profil existe déjà pour cette adresse e-mail."
+                )
+            if len(existing_profiles) >= max_profiles:
+                raise FirestoreLimitError("Nombre maximal de profils atteint.")
+
+            existing_ids = {item.id for item in existing_profiles}
+            new_id = (
+                id_generator(existing_ids)
+                if id_generator is not None
+                else _default_profile_id_generator(name, normalized_email, existing_ids)
+            )
+            candidate = PortfolioProfile(
+                id=new_id,
+                name=name,
+                email=normalized_email,
+                telegram_chat_id=None,
+                strategy=strategy,
+                max_position_pct=max_position_pct,
+                base_currency=base_currency,
+                alerts=AlertSettings(),
+                snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
+            )
+            transaction.set(
+                collection_ref.document(candidate.id),
+                _serialize_profile_doc(candidate),
+            )
+            return candidate
+
+        try:
+            return _run_transaction(client, _tx_register)
+        except (FirestoreStoreError, ValueError, ValidationError):
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur transactionnelle Firestore lors de l'inscription : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de créer le profil dans Firestore : {exc}"
+            ) from exc
+
+    def mutate_profile(
+        self,
+        profile_id: str,
+        mutate: Callable[[PortfolioProfile], PortfolioProfile],
+    ) -> PortfolioProfile:
+        """Applique une mutation atomique sur un profil via transaction Firestore."""
+        validated_id = _validate_profile_id(profile_id)
+        client = self._get_client()
+        doc_ref = self._collection().document(validated_id)
+
+        def _tx_mutate(transaction: Any) -> PortfolioProfile:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            if not getattr(snapshot, "exists", False):
+                raise FirestoreNotFoundError(
+                    f"Profil introuvable pour cette session : '{validated_id}'."
+                )
+            current = _deserialize_profile_doc(snapshot.to_dict(), doc_id=validated_id)
+            updated = mutate(current)
+            if updated.id != validated_id:
+                raise FirestoreStoreError(
+                    "La mutation ne peut pas modifier l'identifiant du profil."
+                )
+            transaction.set(doc_ref, _serialize_profile_doc(updated))
+            return updated
+
+        try:
+            return _run_transaction(client, _tx_mutate)
+        except (FirestoreStoreError, ValueError, ValidationError):
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur transactionnelle Firestore sur '{validated_id}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            # Laisse remonter les HTTPException FastAPI levées dans les callbacks métier.
+            if type(exc).__name__ == "HTTPException":
+                raise
+            raise FirestoreStoreError(
+                f"Impossible de mettre à jour le profil '{validated_id}' : {exc}"
+            ) from exc
+
+    def buy(self, profile_id: str, symbol: str, quantity: float) -> PortfolioProfile:
+        """Achète une quantité d'un titre dans une transaction Firestore."""
+        normalized_symbol = normalize_symbol(symbol, field_name="symbol")
+        qty = _validate_positive_quantity(quantity)
+
+        def _apply(current: PortfolioProfile) -> PortfolioProfile:
+            new_positions: list[PortfolioPosition] = []
+            updated_existing = False
+            for pos in current.snapshot.positions:
+                if pos.symbol == normalized_symbol:
+                    new_positions.append(
+                        PortfolioPosition(
+                            symbol=pos.symbol,
+                            shares=pos.shares + qty,
+                            avg_cost=pos.avg_cost,
+                        )
+                    )
+                    updated_existing = True
+                else:
+                    new_positions.append(pos)
+            if not updated_existing:
+                new_positions.append(PortfolioPosition(symbol=normalized_symbol, shares=qty))
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=new_positions,
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        return self.mutate_profile(profile_id, _apply)
+
+    def sell(self, profile_id: str, symbol: str, quantity: float) -> PortfolioProfile:
+        """Vend une quantité d'un titre détenu dans une transaction Firestore."""
+        normalized_symbol = normalize_symbol(symbol, field_name="symbol")
+        qty = _validate_positive_quantity(quantity)
+
+        def _apply(current: PortfolioProfile) -> PortfolioProfile:
+            existing = next(
+                (pos for pos in current.snapshot.positions if pos.symbol == normalized_symbol),
+                None,
+            )
+            if existing is None:
+                raise ValueError(
+                    f"Impossible de vendre {normalized_symbol} : position absente du portefeuille."
+                )
+            if existing.shares < _ZERO_SHARES_EPSILON:
+                raise ValueError(
+                    f"Impossible de vendre {normalized_symbol} : aucune action détenue (en watchlist)."
+                )
+            if qty > existing.shares:
+                raise ValueError(
+                    f"Quantité insuffisante pour {normalized_symbol} (détenu : {existing.shares:g})."
+                )
+
+            remaining = existing.shares - qty
+            sold_out = remaining < _ZERO_SHARES_EPSILON
+            new_positions: list[PortfolioPosition] = []
+            for pos in current.snapshot.positions:
+                if pos.symbol == normalized_symbol:
+                    new_positions.append(
+                        PortfolioPosition(symbol=pos.symbol, shares=0.0, avg_cost=None)
+                        if sold_out
+                        else PortfolioPosition(
+                            symbol=pos.symbol,
+                            shares=remaining,
+                            avg_cost=pos.avg_cost,
+                        )
+                    )
+                else:
+                    new_positions.append(pos)
+
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=new_positions,
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        return self.mutate_profile(profile_id, _apply)
+
+    def watch(self, profile_id: str, symbol: str) -> PortfolioProfile:
+        """Ajoute un titre à la watchlist dans une transaction Firestore."""
+        normalized_symbol = normalize_symbol(symbol, field_name="symbol")
+
+        def _apply(current: PortfolioProfile) -> PortfolioProfile:
+            if any(pos.symbol == normalized_symbol for pos in current.snapshot.positions):
+                raise FirestoreConflictError(
+                    f"{normalized_symbol} est déjà présent dans votre portefeuille ou watchlist."
+                )
+            added = PortfolioPosition(symbol=normalized_symbol, shares=0.0)
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=[*current.snapshot.positions, added],
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        return self.mutate_profile(profile_id, _apply)
+
+    def remove(self, profile_id: str, symbol: str) -> PortfolioProfile:
+        """Retire un titre de la watchlist dans une transaction Firestore."""
+        normalized_symbol = normalize_symbol(symbol, field_name="symbol")
+
+        def _apply(current: PortfolioProfile) -> PortfolioProfile:
+            existing = next(
+                (pos for pos in current.snapshot.positions if pos.symbol == normalized_symbol),
+                None,
+            )
+            if existing is None:
+                raise FirestoreNotFoundError(
+                    f"{normalized_symbol} absent du portefeuille et de la watchlist."
+                )
+            if existing.shares >= _ZERO_SHARES_EPSILON:
+                raise ValueError(
+                    f"Impossible de retirer {normalized_symbol} : "
+                    f"vous détenez encore {existing.shares:g} actions."
+                )
+            snapshot = PortfolioSnapshot(
+                updated_at=datetime.now(UTC),
+                positions=[
+                    pos for pos in current.snapshot.positions if pos.symbol != normalized_symbol
+                ],
+                cash=current.snapshot.cash,
+            )
+            return current.model_copy(update={"snapshot": snapshot})
+
+        return self.mutate_profile(profile_id, _apply)
+
+
+def _deserialize_catalog_entry(data: Any, *, symbol: str) -> CatalogEntry:
+    if not isinstance(data, Mapping):
+        raise FirestoreStoreError(
+            f"Document catalogue invalide dans Firestore ('{symbol}') : dictionnaire attendu."
+        )
+    payload = dict(data)
+    payload.setdefault("symbol", symbol)
+    try:
+        return CatalogEntry.model_validate(payload)
+    except ValidationError as exc:
+        raise FirestoreStoreError(
+            f"Entrée de catalogue invalide dans Firestore ('{symbol}') : {exc}"
+        ) from exc
+
+
+class FirestoreCatalogStore(StockCatalogStore):
+    """Stockage Firestore (collection `catalog`) implémentant `StockCatalogStore`."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_CATALOG_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        self._project_id = resolve_firestore_project_id(project_id)
+        self._database = resolve_firestore_database(database)
+        self._collection_name = _require_non_empty_name(
+            collection_name,
+            field_name="collection_name",
+        )
+        self._client = client
+        self._client_lock = threading.Lock()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_firestore_client(
+                        project_id=self._project_id,
+                        database=self._database,
+                    )
+        return self._client
+
+    def _collection(self) -> Any:
+        client = self._get_client()
+        try:
+            return client.collection(self._collection_name)
+        except FirestoreStoreError:
+            raise
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
+            ) from exc
+
+    def get_entry(self, symbol: str) -> CatalogEntry | None:
+        """Retourne l'entrée du catalogue pour un symbole normalisé, ou None."""
+        normalized = normalize_symbol(symbol, field_name="symbol")
+        doc_ref = self._collection().document(normalized)
+        try:
+            snapshot = doc_ref.get()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture du catalogue '{normalized}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire l'entrée catalogue '{normalized}' : {exc}"
+            ) from exc
+
+        if not getattr(snapshot, "exists", False):
+            return None
+        return _deserialize_catalog_entry(snapshot.to_dict(), symbol=normalized)
+
+    def save_entry(self, entry: CatalogEntry) -> None:
+        """Enregistre une entrée du catalogue (symbole normalisé comme ID de document)."""
+        normalized = normalize_symbol(entry.symbol, field_name="symbol")
+        updated_utc = _to_utc(entry.updated_at)
+        payload = {
+            "symbol": normalized,
+            "stock": entry.stock.model_dump(mode="json"),
+            "evaluation": entry.evaluation.model_dump(mode="json"),
+            "updated_at": updated_utc,
+            # Aligne market_updated_at sur updated_at lors d'une sauvegarde complète (spec 17).
+            "market_updated_at": updated_utc,
+        }
+        doc_ref = self._collection().document(normalized)
+        try:
+            doc_ref.set(payload)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de l'écriture du catalogue '{normalized}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'enregistrer l'entrée catalogue '{normalized}' : {exc}"
+            ) from exc
+
+    def delete_entry(self, symbol: str) -> None:
+        """Supprime une entrée du catalogue par son symbole."""
+        normalized = normalize_symbol(symbol, field_name="symbol")
+        doc_ref = self._collection().document(normalized)
+        try:
+            doc_ref.delete()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la suppression du catalogue '{normalized}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de supprimer l'entrée catalogue '{normalized}' : {exc}"
+            ) from exc
+
+    def list_symbols(self) -> set[str]:
+        """Retourne l'ensemble des symboles valides présents dans le catalogue."""
+        collection_ref = self._collection()
+        try:
+            snapshots = list(collection_ref.stream())
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors du listage du catalogue : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lister le catalogue Firestore : {exc}"
+            ) from exc
+
+        symbols: set[str] = set()
+        for snapshot in snapshots:
+            if not getattr(snapshot, "exists", True):
+                continue
+            raw_symbol = str(getattr(snapshot, "id", ""))
+            try:
+                symbols.add(normalize_symbol(raw_symbol, field_name="symbol"))
+            except ValueError:
+                continue
+        return symbols
+
+    def list_entries(self) -> list[CatalogEntry]:
+        """Retourne toutes les entrées du catalogue triées par symbole."""
+        collection_ref = self._collection()
+        try:
+            snapshots = list(collection_ref.stream())
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors du listage des entrées catalogue : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lister les entrées du catalogue Firestore : {exc}"
+            ) from exc
+
+        entries: list[CatalogEntry] = []
+        for snapshot in snapshots:
+            if not getattr(snapshot, "exists", True):
+                continue
+            raw_symbol = str(getattr(snapshot, "id", ""))
+            entries.append(_deserialize_catalog_entry(snapshot.to_dict(), symbol=raw_symbol))
+        entries.sort(key=lambda item: item.symbol)
+        return entries
+
+
+def _parse_firestore_timestamp(raw_ts: Any, *, key: str, profile_id: str) -> datetime:
+    if isinstance(raw_ts, datetime):
+        return _to_utc(raw_ts)
+    if isinstance(raw_ts, str):
+        try:
+            return _to_utc(datetime.fromisoformat(raw_ts))
+        except ValueError as exc:
+            raise FirestoreStoreError(
+                f"Horodatage invalide dans alert_states/{profile_id} pour '{key}' : {raw_ts!r}."
+            ) from exc
+    raise FirestoreStoreError(
+        f"Horodatage invalide dans alert_states/{profile_id} pour '{key}'."
+    )
+
+
+class FirestoreAlertStateStore(AlertStateStore):
+    """Stockage Firestore (collection `alert_states`) de l'historique d'alertes par profil."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_ALERT_STATES_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        self._project_id = resolve_firestore_project_id(project_id)
+        self._database = resolve_firestore_database(database)
+        self._collection_name = _require_non_empty_name(
+            collection_name,
+            field_name="collection_name",
+        )
+        self._client = client
+        self._client_lock = threading.Lock()
+
+    @property
+    def project_id(self) -> str | None:
+        return self._project_id
+
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._client = _build_default_firestore_client(
+                        project_id=self._project_id,
+                        database=self._database,
+                    )
+        return self._client
+
+    def _collection(self) -> Any:
+        client = self._get_client()
+        try:
+            return client.collection(self._collection_name)
+        except FirestoreStoreError:
+            raise
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
+            ) from exc
+
+    def load_state(self, profile_id: str) -> dict[str, datetime]:
+        """Charge les derniers horodatages d'alertes (UTC) pour un profil."""
+        validated_id = _validate_profile_id(profile_id)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            snapshot = doc_ref.get()
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture de alert_states/{validated_id} : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire alert_states/{validated_id} : {exc}"
+            ) from exc
+
+        if not getattr(snapshot, "exists", False):
+            return {}
+
+        data = snapshot.to_dict()
+        if data is None:
+            return {}
+        if not isinstance(data, Mapping):
+            raise FirestoreStoreError(
+                f"État d'alertes invalide dans alert_states/{validated_id} : dictionnaire attendu."
+            )
+
+        parsed: dict[str, datetime] = {}
+        for raw_key, raw_ts in data.items():
+            if not isinstance(raw_key, str):
+                raise FirestoreStoreError(
+                    f"Clé invalide dans alert_states/{validated_id} : {raw_key!r}."
+                )
+            parsed[raw_key] = _parse_firestore_timestamp(
+                raw_ts,
+                key=raw_key,
+                profile_id=validated_id,
+            )
+        return parsed
+
+    def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None:
+        """Sauvegarde les horodatages d'alertes (UTC) d'un profil dans Firestore."""
+        validated_id = _validate_profile_id(profile_id)
+        payload = {key: _to_utc(ts) for key, ts in sorted(state.items())}
+        doc_ref = self._collection().document(validated_id)
+        try:
+            doc_ref.set(payload)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de l'écriture de alert_states/{validated_id} : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'enregistrer alert_states/{validated_id} : {exc}"
+            ) from exc

@@ -14,6 +14,7 @@ from portfolio_tracker.contracts import (
     PortfolioSnapshot,
     PreferencesConfig,
 )
+from portfolio_tracker.firestore_store import FirestorePortfolioStore
 from portfolio_tracker.gcs_store import (
     CLOUD_RUN_SERVICE_ENV_VAR,
     DEFAULT_GCS_OBJECT_NAME,
@@ -428,10 +429,17 @@ def test_create_portfolio_store_refuses_local_fallback_on_cloud_run_without_buck
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(GCS_BUCKET_ENV_VAR, raising=False)
+    monkeypatch.delenv("PORTFOLIO_FIRESTORE_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.setenv(CLOUD_RUN_SERVICE_ENV_VAR, "portfolio-tracker")
 
+    store = create_portfolio_store()
+
+    assert isinstance(store, FirestorePortfolioStore)
+    assert not isinstance(store, JsonPortfolioStore)
+
     with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
-        create_portfolio_store()
+        create_portfolio_store(require_gcs=True)
 
 
 def test_create_portfolio_store_allows_cloud_run_when_bucket_is_configured(

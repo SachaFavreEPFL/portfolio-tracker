@@ -68,6 +68,13 @@ from portfolio_tracker.contracts import (
     normalize_symbol,
 )
 from portfolio_tracker.evaluator import EvaluationError, GeminiStockEvaluator
+from portfolio_tracker.firestore_store import (
+    FirestoreConflictError,
+    FirestoreLimitError,
+    FirestoreNotFoundError,
+    FirestorePortfolioStore,
+    FirestoreStoreError,
+)
 from portfolio_tracker.gcs_catalog import (
     _to_utc,
     create_catalog_store,
@@ -2189,6 +2196,37 @@ def create_app(
         action_label: str,
     ) -> PortfolioProfile:
         store_instance = _get_store()
+        if isinstance(store_instance, FirestorePortfolioStore):
+            try:
+                return store_instance.mutate_profile(
+                    profile_id,
+                    lambda current: mutate(current, PreferencesConfig(profiles=[current])),
+                )
+            except HTTPException:
+                raise
+            except FirestoreNotFoundError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Profil introuvable pour cette session.",
+                ) from exc
+            except (FirestoreConflictError, ValidationError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                ) from exc
+            except FirestoreStoreError as exc:
+                logger.error("Erreur Firestore (%s) : %s", action_label, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Impossible d'enregistrer les modifications.",
+                ) from exc
+            except Exception as exc:
+                logger.error("Erreur lors de la sauvegarde (%s) : %s", action_label, exc)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Impossible d'enregistrer les modifications.",
+                ) from exc
+
         for attempt in range(MAX_OPTIMISTIC_SAVE_RETRIES + 1):
             try:
                 config, version_token = store_instance.load_preferences()
@@ -2389,66 +2427,107 @@ def create_app(
 
         store_instance = _get_store()
         created_profile: PortfolioProfile | None = None
-        for attempt in range(MAX_OPTIMISTIC_SAVE_RETRIES + 1):
+        if isinstance(store_instance, FirestorePortfolioStore):
             try:
-                config, version_token = store_instance.load_preferences()
-            except Exception as exc:
-                logger.error("Erreur chargement preferences.json (register) : %s", exc)
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Stockage des préférences indisponible.",
-                ) from exc
-
-            if any(item.email == token_email for item in config.profiles):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Un profil existe déjà pour cette adresse e-mail.",
-                )
-            if len(config.profiles) >= max_profiles:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Nombre maximal de profils atteint.",
-                )
-
-            existing_ids = {item.id for item in config.profiles}
-            new_id = _generate_unique_profile_id(payload.name, token_email, existing_ids)
-            try:
-                candidate = PortfolioProfile(
-                    id=new_id,
+                created_profile = store_instance.register_profile(
                     name=payload.name,
                     email=token_email,
-                    telegram_chat_id=None,
                     strategy=payload.strategy,
                     max_position_pct=payload.max_position_pct,
                     base_currency=payload.base_currency,
-                    alerts=AlertSettings(),
-                    snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
+                    max_profiles=max_profiles,
+                    id_generator=lambda existing_ids: _generate_unique_profile_id(
+                        payload.name, token_email, existing_ids
+                    ),
                 )
-                updated_config = PreferencesConfig(profiles=[*config.profiles, candidate])
+            except FirestoreConflictError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Un profil existe déjà pour cette adresse e-mail.",
+                ) from exc
+            except FirestoreLimitError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Nombre maximal de profils atteint.",
+                ) from exc
             except ValidationError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=str(exc),
                 ) from exc
-
-            try:
-                store_instance.save_preferences(updated_config, version_token=version_token)
-                created_profile = candidate
-                break
-            except GcsPreconditionError as exc:
-                if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
-                    logger.error("Conflit GCS persistant lors de l'inscription : %s", exc)
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Conflit concurrentiel lors de la création du compte. Réessayez.",
-                    ) from exc
-                continue
+            except FirestoreStoreError as exc:
+                logger.error("Erreur Firestore (register) : %s", exc)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Stockage des préférences indisponible.",
+                ) from exc
             except Exception as exc:
                 logger.error("Erreur lors de la sauvegarde (register) : %s", exc)
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Impossible de créer le profil.",
                 ) from exc
+        else:
+            for attempt in range(MAX_OPTIMISTIC_SAVE_RETRIES + 1):
+                try:
+                    config, version_token = store_instance.load_preferences()
+                except Exception as exc:
+                    logger.error("Erreur chargement preferences.json (register) : %s", exc)
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Stockage des préférences indisponible.",
+                    ) from exc
+
+                if any(item.email == token_email for item in config.profiles):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Un profil existe déjà pour cette adresse e-mail.",
+                    )
+                if len(config.profiles) >= max_profiles:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Nombre maximal de profils atteint.",
+                    )
+
+                existing_ids = {item.id for item in config.profiles}
+                new_id = _generate_unique_profile_id(payload.name, token_email, existing_ids)
+                try:
+                    candidate = PortfolioProfile(
+                        id=new_id,
+                        name=payload.name,
+                        email=token_email,
+                        telegram_chat_id=None,
+                        strategy=payload.strategy,
+                        max_position_pct=payload.max_position_pct,
+                        base_currency=payload.base_currency,
+                        alerts=AlertSettings(),
+                        snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
+                    )
+                    updated_config = PreferencesConfig(profiles=[*config.profiles, candidate])
+                except ValidationError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(exc),
+                    ) from exc
+
+                try:
+                    store_instance.save_preferences(updated_config, version_token=version_token)
+                    created_profile = candidate
+                    break
+                except GcsPreconditionError as exc:
+                    if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
+                        logger.error("Conflit GCS persistant lors de l'inscription : %s", exc)
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Conflit concurrentiel lors de la création du compte. Réessayez.",
+                        ) from exc
+                    continue
+                except Exception as exc:
+                    logger.error("Erreur lors de la sauvegarde (register) : %s", exc)
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail="Impossible de créer le profil.",
+                    ) from exc
 
         assert created_profile is not None
         _set_session_cookie(response, request, created_profile.id)

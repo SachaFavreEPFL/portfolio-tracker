@@ -5,7 +5,7 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 - Gestion de **plusieurs personnes** (`preferences.json`) avec stratégies d'investissement et portefeuilles distincts.
 - Prise en compte du **snapshot de portefeuille** (actions + quantités) et de sa **répartition réelle** dans les évaluations Gemini.
 - Interaction bidirectionnelle via **Bot Telegram** (consultation, mise à jour d'achats/ventes, réception des bilans).
-- Exécution autonome mensuelle sur **Google Cloud Run** + **Cloud Scheduler**, avec persistance sur **Google Cloud Storage (GCS)**.
+- Exécution autonome mensuelle sur **Google Cloud Run** + **Cloud Scheduler**, avec persistance sur **Google Cloud Firestore** (migré depuis GCS).
 
 ## 2. Ordre d'implémentation (étapes)
 
@@ -28,7 +28,7 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 | **15. Messages d'erreur explicites et sûrs** | Granularité des erreurs Gemini/réseau (`503` surcharge, timeout FR, réseau, réponse invalide) dans `format_safe_symbol_error` sans fuite de secret | [`14-error-messages.md`](14-error-messages.md) |
 | **16. Auth Google Sign-In, inscription & API REST** | Authentification par e-mail Google Sign-In, création de compte contrôlée, cookie `HttpOnly` et endpoints `/api/*` sur le même service Cloud Run | [`15-pwa-auth-and-api.md`](15-pwa-auth-and-api.md) |
 | **17. Interface PWA & Cloud Run mono-service** | Frontend React/Vite/TypeScript installable (PWA), Service Worker et `Dockerfile` multi-stage servi par FastAPI | [`16-pwa-frontend.md`](16-pwa-frontend.md) |
-| **18. Migration BDD Firestore (Priorité 1)** | *(À venir)* Remplacement de GCS (`preferences.json` + catalogue) par Google Cloud Firestore (Free Tier, isolation par document) | [`17-firestore-database.md`](17-firestore-database.md) |
+| **18. Migration BDD Firestore (Priorité 1)** | Remplacement de GCS (`preferences.json` + catalogue + états d'alerte) par Google Cloud Firestore (Free Tier, isolation par document) | [`17-firestore-database.md`](17-firestore-database.md) |
 | **19. Persistance navigation & Achat direct (Priorité 2)** | *(À venir)* Conservation de `suggest`/`advise` entre onglets, bouton d'achat direct vers `Actions & Eval` et correctifs d'état | [`18-pwa-navigation-and-state.md`](18-pwa-navigation-and-state.md) |
 | **20. Recherche `yfinance` & UI mobile (Priorité 3)** | *(À venir)* Bouton *Rechercher* (`yfinance` seul) distinct de *Analyser* (Gemini), correction du décalage barre inférieure mobile et sources repliées par défaut | [`19-stock-search-and-mobile-ui.md`](19-stock-search-and-mobile-ui.md) |
 | **21. Suppression du bot Telegram (Priorité 4)** | *(À venir)* Retrait complet de `telegram_bot.py`, du webhook et des champs Telegram dans le backend et la PWA | [`20-remove-telegram.md`](20-remove-telegram.md) |
@@ -41,6 +41,6 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 - **Contrats séparés** : tous les modèles Pydantic (`frozen=True`) et `Protocol` restent dans `src/portfolio_tracker/contracts.py`.
 - **Calcul déterministe en Python, analyse qualitative par Gemini** : les valorisations et pourcentages de répartition sont calculés en Python avant d'être injectés dans le prompt.
 - **Découplage stockage & transport** :
-  - `PortfolioStore` permet de passer de JSON local (tests / dev) à GCS (prod) sans modifier le code métier.
+  - `PortfolioStore` permet de passer de JSON local (tests / dev) à Firestore (prod) sans modifier le code métier.
   - Les handlers Telegram sont découplés du transport (*polling* en local, *webhook* sur Cloud Run).
 - **Vérification continue** : chaque étape doit passer `python3 harness/check.py` (`ruff`, `mypy`, `pytest` isolés sans réseau).

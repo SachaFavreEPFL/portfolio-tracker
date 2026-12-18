@@ -7,6 +7,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from portfolio_tracker.contracts import PortfolioStore, PreferencesConfig
+from portfolio_tracker.firestore_store import (
+    FirestorePortfolioStore,
+    resolve_firestore_project_id,
+)
 from portfolio_tracker.json_store import JsonPortfolioStore
 
 GCS_BUCKET_ENV_VAR = "PORTFOLIO_GCS_BUCKET"
@@ -260,22 +264,55 @@ class GcsPortfolioStore(PortfolioStore):
 
 def create_portfolio_store(
     *,
+    project_id: str | None = None,
+    database: str | None = None,
     bucket_name: str | None = None,
     object_name: str | None = None,
     json_path: Path | None = None,
     client: Any | None = None,
     require_gcs: bool | None = None,
+    require_firestore: bool | None = None,
 ) -> PortfolioStore:
-    """Sélectionne automatiquement GcsPortfolioStore si un bucket est configuré, sinon JsonPortfolioStore.
+    """Sélectionne FirestorePortfolioStore par défaut sur Cloud Run ou si un projet GCP est configuré.
 
-    Sur Cloud Run (détecté via K_SERVICE, ou lorsque require_gcs=True), interdit le repli
-    silencieux vers le stockage JSON local éphémère si aucun json_path explicite n'est fourni.
+    Conserve le support de GcsPortfolioStore (pour migration/rétrocompatibilité) si
+    PORTFOLIO_GCS_BUCKET est défini sans projet Firestore, et JsonPortfolioStore en local/tests.
+    Sur Cloud Run (détecté via K_SERVICE), interdit tout repli silencieux vers JSON local
+    lorsqu'aucun json_path explicite n'est fourni.
     """
+    resolved_project = resolve_firestore_project_id(project_id)
     resolved_bucket = (
         bucket_name.strip()
         if bucket_name is not None and bucket_name.strip()
         else os.environ.get(GCS_BUCKET_ENV_VAR, "").strip()
     )
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+
+    if require_gcs is True:
+        if resolved_bucket:
+            resolved_object = (
+                object_name.strip()
+                if object_name is not None and object_name.strip()
+                else os.environ.get(GCS_OBJECT_ENV_VAR, "").strip() or DEFAULT_GCS_OBJECT_NAME
+            )
+            return GcsPortfolioStore(
+                bucket_name=resolved_bucket,
+                object_name=resolved_object,
+                client=client,
+            )
+        if json_path is None:
+            raise GcsStoreError(
+                f"{GCS_BUCKET_ENV_VAR} est obligatoire lorsque require_gcs=True."
+            )
+        return JsonPortfolioStore(path=json_path)
+
+    if resolved_project or require_firestore is True:
+        return FirestorePortfolioStore(
+            project_id=resolved_project,
+            database=database,
+            client=client,
+        )
+
     if resolved_bucket:
         resolved_object = (
             object_name.strip()
@@ -288,14 +325,11 @@ def create_portfolio_store(
             client=client,
         )
 
-    must_use_gcs = (
-        require_gcs
-        if require_gcs is not None
-        else bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
-    )
-    if must_use_gcs and json_path is None:
-        raise GcsStoreError(
-            f"{GCS_BUCKET_ENV_VAR} est obligatoire sur Cloud Run "
-            "(le repli vers le stockage JSON local éphémère est interdit)."
+    if is_cloud_run and json_path is None and require_gcs is not False:
+        return FirestorePortfolioStore(
+            project_id=None,
+            database=database,
+            client=client,
         )
+
     return JsonPortfolioStore(path=json_path)

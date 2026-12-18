@@ -1,0 +1,775 @@
+"""Tests unitaires isolés pour le stockage Firestore (profils, catalogue, alertes et fabriques)."""
+
+from __future__ import annotations
+
+import copy
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from portfolio_tracker.alerts import (
+    GcsAlertStateStore,
+    JsonAlertStateStore,
+    create_alert_state_store,
+)
+from portfolio_tracker.contracts import (
+    AlertSettings,
+    CatalogEntry,
+    PortfolioPosition,
+    PortfolioProfile,
+    PortfolioSnapshot,
+    PreferencesConfig,
+    StockData,
+    StockEvaluation,
+    expected_verdict_for_score,
+)
+from portfolio_tracker.firestore_store import (
+    CLOUD_RUN_SERVICE_ENV_VAR,
+    DEFAULT_ALERT_STATES_COLLECTION,
+    DEFAULT_CATALOG_COLLECTION,
+    DEFAULT_PROFILES_COLLECTION,
+    FIRESTORE_DATABASE_ENV_VAR,
+    FIRESTORE_PROJECT_ENV_VAR,
+    GOOGLE_CLOUD_PROJECT_ENV_VAR,
+    FirestoreAlertStateStore,
+    FirestoreCatalogStore,
+    FirestoreConflictError,
+    FirestoreLimitError,
+    FirestoreNotFoundError,
+    FirestorePortfolioStore,
+    FirestoreStoreError,
+    GoogleAPIError,
+    resolve_firestore_database,
+    resolve_firestore_project_id,
+)
+from portfolio_tracker.gcs_catalog import GcsCatalogStore, JsonCatalogStore, create_catalog_store
+from portfolio_tracker.gcs_store import (
+    GCS_BUCKET_ENV_VAR,
+    GcsPortfolioStore,
+    GcsStoreError,
+    create_portfolio_store,
+)
+from portfolio_tracker.json_store import JsonPortfolioStore
+
+
+class _FakeSnapshot:
+    """Doublure d'un DocumentSnapshot Firestore."""
+
+    def __init__(self, doc_id: str, data: Any, *, exists: bool = True) -> None:
+        self.id = doc_id
+        self._data = copy.deepcopy(data)
+        self.exists = exists
+
+    def to_dict(self) -> Any:
+        return copy.deepcopy(self._data)
+
+
+class _FakeTransaction:
+    """Doublure d'une transaction Firestore enregistrant les appels transactionnels."""
+
+    def __init__(self, client: _FakeFirestoreClient) -> None:
+        self._client = client
+        self.set_calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.delete_calls: list[tuple[str, str]] = []
+        self.get_calls: list[tuple[str, str]] = []
+        self.stream_calls: list[str] = []
+
+    def set(self, doc_ref: _FakeDocumentReference, data: dict[str, Any]) -> None:
+        self.set_calls.append((doc_ref.collection_name, doc_ref.id, copy.deepcopy(data)))
+        doc_ref.set(data)
+
+    def delete(self, doc_ref: _FakeDocumentReference) -> None:
+        self.delete_calls.append((doc_ref.collection_name, doc_ref.id))
+        doc_ref.delete()
+
+
+class _FakeDocumentReference:
+    """Doublure d'un DocumentReference Firestore."""
+
+    def __init__(self, collection: _FakeCollectionReference, doc_id: str) -> None:
+        self._collection = collection
+        self.collection_name = collection.name
+        self.id = doc_id
+
+    def get(self, *, transaction: _FakeTransaction | None = None) -> _FakeSnapshot:
+        if transaction is not None:
+            transaction.get_calls.append((self.collection_name, self.id))
+        if self._collection.client.get_error is not None:
+            raise self._collection.client.get_error
+        if self.id not in self._collection.docs:
+            return _FakeSnapshot(self.id, None, exists=False)
+        return _FakeSnapshot(self.id, self._collection.docs[self.id], exists=True)
+
+    def set(self, data: dict[str, Any]) -> None:
+        if self._collection.client.set_error is not None:
+            raise self._collection.client.set_error
+        self._collection.docs[self.id] = copy.deepcopy(data)
+
+    def delete(self) -> None:
+        if self._collection.client.delete_error is not None:
+            raise self._collection.client.delete_error
+        self._collection.docs.pop(self.id, None)
+
+
+class _FakeCollectionReference:
+    """Doublure d'une CollectionReference Firestore."""
+
+    def __init__(self, client: _FakeFirestoreClient, name: str) -> None:
+        self.client = client
+        self.name = name
+        self.docs: dict[str, Any] = client.collections.setdefault(name, {})
+
+    def document(self, doc_id: str) -> _FakeDocumentReference:
+        return _FakeDocumentReference(self, doc_id)
+
+    def stream(self, *, transaction: _FakeTransaction | None = None) -> list[_FakeSnapshot]:
+        if transaction is not None:
+            transaction.stream_calls.append(self.name)
+        if self.client.stream_error is not None:
+            raise self.client.stream_error
+        return [_FakeSnapshot(doc_id, data, exists=True) for doc_id, data in self.docs.items()]
+
+
+class _FakeFirestoreClient:
+    """Client Firestore entièrement en mémoire pour tests unitaires isolés."""
+
+    def __init__(
+        self,
+        collections: dict[str, dict[str, Any]] | None = None,
+        *,
+        stream_error: Exception | None = None,
+        get_error: Exception | None = None,
+        set_error: Exception | None = None,
+        delete_error: Exception | None = None,
+        collection_error: Exception | None = None,
+        transaction_error: Exception | None = None,
+    ) -> None:
+        self.collections: dict[str, dict[str, Any]] = {
+            name: copy.deepcopy(docs) for name, docs in (collections or {}).items()
+        }
+        self.stream_error = stream_error
+        self.get_error = get_error
+        self.set_error = set_error
+        self.delete_error = delete_error
+        self.collection_error = collection_error
+        self.transaction_error = transaction_error
+        self.transactions: list[_FakeTransaction] = []
+
+    def collection(self, name: str) -> _FakeCollectionReference:
+        if self.collection_error is not None:
+            raise self.collection_error
+        return _FakeCollectionReference(self, name)
+
+    def transaction(self) -> _FakeTransaction:
+        if self.transaction_error is not None:
+            raise self.transaction_error
+        tx = _FakeTransaction(self)
+        self.transactions.append(tx)
+        return tx
+
+
+def _sample_profile(
+    profile_id: str = "sacha",
+    *,
+    name: str = "Sacha",
+    email: str | None = "sacha@example.com",
+    positions: list[PortfolioPosition] | None = None,
+    cash: float = 1500.0,
+) -> PortfolioProfile:
+    return PortfolioProfile(
+        id=profile_id,
+        name=name,
+        email=email,
+        telegram_chat_id=None,
+        strategy="Croissance long terme",
+        max_position_pct=25.0,
+        alerts=AlertSettings(),
+        snapshot=PortfolioSnapshot(
+            updated_at=datetime(2026, 12, 18, 9, 0, tzinfo=UTC),
+            positions=positions or [PortfolioPosition(symbol="AAPL", shares=10.0, avg_cost=180.0)],
+            cash=cash,
+        ),
+    )
+
+
+def _sample_catalog_entry(
+    symbol: str = "AAPL",
+    *,
+    price: float = 210.0,
+    score: int = 84,
+    updated_at: datetime | None = None,
+) -> CatalogEntry:
+    normalized = symbol.strip().upper()
+    return CatalogEntry(
+        symbol=normalized,
+        stock=StockData(
+            symbol=normalized,
+            name=f"{normalized} Corp.",
+            currency="USD",
+            price=price,
+            trailing_pe=29.5,
+            profit_margins=0.26,
+        ),
+        evaluation=StockEvaluation(
+            symbol=normalized,
+            verdict=expected_verdict_for_score(score),
+            score=score,
+            comment="Fondamentaux solides.",
+            summary="Croissance rentable durable.",
+            strengths=["Trésorerie nette positive"],
+            risks=["Valorisation exigeante"],
+            model="gemini-2.5-flash",
+            sources=["https://example.com/report"],
+        ),
+        updated_at=updated_at or datetime(2026, 12, 18, 8, 30, tzinfo=UTC),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers de configuration Firestore
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_firestore_project_id_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(FIRESTORE_PROJECT_ENV_VAR, "env-firestore-proj")
+    monkeypatch.setenv(GOOGLE_CLOUD_PROJECT_ENV_VAR, "env-gcloud-proj")
+
+    assert resolve_firestore_project_id("  explicit-proj  ") == "explicit-proj"
+    assert resolve_firestore_project_id("   ") == "env-firestore-proj"
+    assert resolve_firestore_project_id() == "env-firestore-proj"
+
+    monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR)
+    assert resolve_firestore_project_id() == "env-gcloud-proj"
+
+    monkeypatch.delenv(GOOGLE_CLOUD_PROJECT_ENV_VAR)
+    assert resolve_firestore_project_id() is None
+
+
+def test_resolve_firestore_database_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(FIRESTORE_DATABASE_ENV_VAR, "custom-db")
+
+    assert resolve_firestore_database("  arg-db  ") == "arg-db"
+    assert resolve_firestore_database("   ") == "custom-db"
+    assert resolve_firestore_database() == "custom-db"
+
+    monkeypatch.delenv(FIRESTORE_DATABASE_ENV_VAR)
+    assert resolve_firestore_database() is None
+
+
+# ---------------------------------------------------------------------------
+# FirestorePortfolioStore : CRUD et validation
+# ---------------------------------------------------------------------------
+
+
+def test_portfolio_store_load_preferences_empty_and_sorted() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    empty_config, token = store.load_preferences()
+    assert empty_config == PreferencesConfig(profiles=[])
+    assert token is None
+
+    p_b = _sample_profile("bob", name="Bob", email="bob@example.com")
+    p_a = _sample_profile("alice", name="Alice", email="alice@example.com")
+    store.save_profile(p_b)
+    store.save_profile(p_a)
+
+    loaded, _ = store.load_preferences()
+    assert [p.id for p in loaded.profiles] == ["alice", "bob"]
+
+
+def test_portfolio_store_save_preferences_replaces_and_deletes_stale_docs() -> None:
+    client = _FakeFirestoreClient(
+        {
+            DEFAULT_PROFILES_COLLECTION: {
+                "old-user": _sample_profile("old-user", email="old@example.com").model_dump(
+                    mode="json"
+                ),
+            }
+        }
+    )
+    store = FirestorePortfolioStore(client=client)
+
+    new_profile = _sample_profile("sacha", email="  SACHA@Example.COM ")
+    store.save_preferences(PreferencesConfig(profiles=[new_profile]))
+
+    docs = client.collections[DEFAULT_PROFILES_COLLECTION]
+    assert set(docs.keys()) == {"sacha"}
+    assert docs["sacha"]["email"] == "sacha@example.com"
+
+
+def test_portfolio_store_crud_profile_and_email_lookup() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    assert store.get_profile("sacha") is None
+    assert store.get_profile_by_email("sacha@example.com") is None
+
+    profile = _sample_profile("sacha", email="Sacha@Example.COM")
+    store.save_profile(profile)
+
+    fetched = store.get_profile("sacha")
+    assert fetched is not None
+    assert fetched.id == "sacha"
+    assert fetched.email == "sacha@example.com"
+
+    by_email = store.get_profile_by_email("  SACHA@example.com ")
+    assert by_email is not None
+    assert by_email.id == "sacha"
+
+    store.delete_profile("sacha")
+    assert store.get_profile("sacha") is None
+
+
+def test_portfolio_store_rejects_invalid_ids_and_corrupted_docs() -> None:
+    client = _FakeFirestoreClient(
+        {
+            DEFAULT_PROFILES_COLLECTION: {
+                "bad-type": "not-a-dict",
+                "bad-schema": {"id": "bad-schema", "name": ""},
+            }
+        }
+    )
+    store = FirestorePortfolioStore(client=client)
+
+    with pytest.raises(ValueError, match="profile_id"):
+        store.get_profile("../escape")
+    with pytest.raises(ValueError, match="email"):
+        store.get_profile_by_email("   ")
+    with pytest.raises(FirestoreStoreError, match="dictionnaire attendu"):
+        store.get_profile("bad-type")
+    with pytest.raises(FirestoreStoreError, match="Profil invalide"):
+        store.get_profile("bad-schema")
+
+
+def test_portfolio_store_wraps_google_api_errors() -> None:
+    err = GoogleAPIError("503 Unavailable")
+    assert_msg = "Erreur Firestore"
+
+    store_stream = FirestorePortfolioStore(client=_FakeFirestoreClient(stream_error=err))
+    with pytest.raises(FirestoreStoreError, match=assert_msg):
+        store_stream.load_preferences()
+
+    store_get = FirestorePortfolioStore(client=_FakeFirestoreClient(get_error=err))
+    with pytest.raises(FirestoreStoreError, match=assert_msg):
+        store_get.get_profile("sacha")
+
+    store_set = FirestorePortfolioStore(client=_FakeFirestoreClient(set_error=err))
+    with pytest.raises(FirestoreStoreError, match=assert_msg):
+        store_set.save_profile(_sample_profile("sacha"))
+
+    store_delete = FirestorePortfolioStore(client=_FakeFirestoreClient(delete_error=err))
+    with pytest.raises(FirestoreStoreError, match=assert_msg):
+        store_delete.delete_profile("sacha")
+
+
+# ---------------------------------------------------------------------------
+# FirestorePortfolioStore : register_profile (transaction, unicité, plafond)
+# ---------------------------------------------------------------------------
+
+
+def test_register_profile_normalizes_email_and_uses_transaction() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    created = store.register_profile(
+        name="Sacha Dev",
+        email="  SACHA.Dev@Example.COM ",
+        strategy="Qualité long terme",
+        max_position_pct=20.0,
+        base_currency="EUR",
+        max_profiles=5,
+    )
+
+    assert created.id == "sacha-dev"
+    assert created.email == "sacha.dev@example.com"
+    assert created.base_currency == "EUR"
+    assert len(client.transactions) == 1
+    tx = client.transactions[0]
+    assert tx.stream_calls == [DEFAULT_PROFILES_COLLECTION]
+    assert len(tx.set_calls) == 1
+    assert tx.set_calls[0][0] == DEFAULT_PROFILES_COLLECTION
+    assert tx.set_calls[0][1] == "sacha-dev"
+    assert tx.set_calls[0][2]["email"] == "sacha.dev@example.com"
+
+
+def test_register_profile_enforces_case_insensitive_email_uniqueness() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    store.register_profile(
+        name="Sacha",
+        email="Sacha@Example.com",
+        strategy="Croissance",
+    )
+
+    with pytest.raises(FirestoreConflictError, match="adresse e-mail"):
+        store.register_profile(
+            name="Autre Nom",
+            email="  sacha@example.com ",
+            strategy="Dividende",
+        )
+
+
+def test_register_profile_enforces_max_profiles_limit() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    store.register_profile(name="U1", email="u1@example.com", strategy="S1", max_profiles=2)
+    store.register_profile(name="U2", email="u2@example.com", strategy="S2", max_profiles=2)
+
+    with pytest.raises(FirestoreLimitError, match="Nombre maximal"):
+        store.register_profile(name="U3", email="u3@example.com", strategy="S3", max_profiles=2)
+
+    with pytest.raises(ValueError, match="max_profiles"):
+        store.register_profile(name="U4", email="u4@example.com", strategy="S4", max_profiles=0)
+
+
+def test_register_profile_handles_id_collision_and_transaction_errors() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    p1 = store.register_profile(name="Sacha", email="s1@example.com", strategy="S1")
+    p2 = store.register_profile(name="Sacha", email="s2@example.com", strategy="S2")
+    assert p1.id == "sacha"
+    assert p2.id == "sacha-2"
+
+    err_client = _FakeFirestoreClient(stream_error=GoogleAPIError("aborted"))
+    err_store = FirestorePortfolioStore(client=err_client)
+    with pytest.raises(FirestoreStoreError, match="Erreur transactionnelle"):
+        err_store.register_profile(name="Sacha", email="s3@example.com", strategy="S3")
+
+
+# ---------------------------------------------------------------------------
+# FirestorePortfolioStore : transactions sur mutations (buy, sell, watch, remove)
+# ---------------------------------------------------------------------------
+
+
+def test_mutate_profile_runs_in_transaction_and_validates_target() -> None:
+    profile = _sample_profile("sacha")
+    client = _FakeFirestoreClient(
+        {DEFAULT_PROFILES_COLLECTION: {"sacha": profile.model_dump(mode="json")}}
+    )
+    store = FirestorePortfolioStore(client=client)
+
+    updated = store.mutate_profile(
+        "sacha",
+        lambda current: current.model_copy(update={"strategy": "Nouvelle stratégie"}),
+    )
+    assert updated.strategy == "Nouvelle stratégie"
+    assert len(client.transactions) == 1
+    assert client.transactions[0].get_calls == [(DEFAULT_PROFILES_COLLECTION, "sacha")]
+    assert len(client.transactions[0].set_calls) == 1
+
+    with pytest.raises(FirestoreNotFoundError):
+        store.mutate_profile("inconnu", lambda current: current)
+
+    with pytest.raises(FirestoreStoreError, match="modifier l'identifiant"):
+        store.mutate_profile("sacha", lambda current: current.model_copy(update={"id": "other"}))
+
+
+def test_buy_sell_watch_remove_transactions() -> None:
+    profile = _sample_profile(
+        "sacha",
+        positions=[PortfolioPosition(symbol="AAPL", shares=10.0, avg_cost=150.0)],
+    )
+    client = _FakeFirestoreClient(
+        {DEFAULT_PROFILES_COLLECTION: {"sacha": profile.model_dump(mode="json")}}
+    )
+    store = FirestorePortfolioStore(client=client)
+
+    # Buy existing position -> increments shares, preserves avg_cost
+    after_buy_existing = store.buy("sacha", " aapl ", 5.0)
+    aapl = next(p for p in after_buy_existing.snapshot.positions if p.symbol == "AAPL")
+    assert aapl.shares == pytest.approx(15.0)
+    assert aapl.avg_cost == pytest.approx(150.0)
+
+    # Buy new position
+    after_buy_new = store.buy("sacha", "msft", 3.0)
+    msft = next(p for p in after_buy_new.snapshot.positions if p.symbol == "MSFT")
+    assert msft.shares == pytest.approx(3.0)
+
+    # Partial sell -> preserves avg_cost
+    after_partial_sell = store.sell("sacha", "AAPL", 5.0)
+    aapl_after = next(p for p in after_partial_sell.snapshot.positions if p.symbol == "AAPL")
+    assert aapl_after.shares == pytest.approx(10.0)
+    assert aapl_after.avg_cost == pytest.approx(150.0)
+
+    # Full sell -> drops to 0.0 (watchlist) and clears avg_cost
+    after_full_sell = store.sell("sacha", "AAPL", 10.0)
+    aapl_zero = next(p for p in after_full_sell.snapshot.positions if p.symbol == "AAPL")
+    assert aapl_zero.shares == 0.0
+    assert aapl_zero.avg_cost is None
+
+    # Watch new symbol
+    after_watch = store.watch("sacha", "nvda")
+    nvda = next(p for p in after_watch.snapshot.positions if p.symbol == "NVDA")
+    assert nvda.shares == 0.0
+
+    # Watch duplicate raises FirestoreConflictError
+    with pytest.raises(FirestoreConflictError):
+        store.watch("sacha", "NVDA")
+
+    # Remove watchlist symbol succeeds
+    after_remove = store.remove("sacha", "NVDA")
+    assert all(p.symbol != "NVDA" for p in after_remove.snapshot.positions)
+
+    # Remove held symbol fails
+    with pytest.raises(ValueError, match="détenez encore"):
+        store.remove("sacha", "MSFT")
+
+    # Remove absent symbol raises FirestoreNotFoundError
+    with pytest.raises(FirestoreNotFoundError):
+        store.remove("sacha", "TSLA")
+
+    # Chaque appel à mutate_profile ouvre une transaction ; 6 mutations réussies ont écrit.
+    assert len(client.transactions) == 9
+    assert sum(len(tx.set_calls) for tx in client.transactions) == 6
+
+
+def test_buy_and_sell_validation_errors() -> None:
+    profile = _sample_profile(
+        "sacha",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="WATCH", shares=0.0),
+        ],
+    )
+    client = _FakeFirestoreClient(
+        {DEFAULT_PROFILES_COLLECTION: {"sacha": profile.model_dump(mode="json")}}
+    )
+    store = FirestorePortfolioStore(client=client)
+
+    with pytest.raises(ValueError, match="strictement positif"):
+        store.buy("sacha", "AAPL", 0)
+    with pytest.raises(ValueError, match="strictement positif"):
+        store.buy("sacha", "AAPL", True)
+    with pytest.raises(ValueError, match="absente"):
+        store.sell("sacha", "UNKNOWN", 1.0)
+    with pytest.raises(ValueError, match="watchlist"):
+        store.sell("sacha", "WATCH", 1.0)
+    with pytest.raises(ValueError, match="Quantité insuffisante"):
+        store.sell("sacha", "AAPL", 5.0)
+
+
+# ---------------------------------------------------------------------------
+# FirestoreCatalogStore
+# ---------------------------------------------------------------------------
+
+
+def test_catalog_store_crud_and_list() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestoreCatalogStore(client=client)
+
+    assert store.get_entry("AAPL") is None
+    assert store.list_symbols() == set()
+    assert store.list_entries() == []
+
+    e_msft = _sample_catalog_entry("MSFT", price=420.0, score=78)
+    e_aapl = _sample_catalog_entry("AAPL", price=210.0, score=84)
+    store.save_entry(e_msft)
+    store.save_entry(e_aapl)
+
+    saved_doc = client.collections[DEFAULT_CATALOG_COLLECTION]["AAPL"]
+    assert saved_doc["symbol"] == "AAPL"
+    assert isinstance(saved_doc["updated_at"], datetime)
+    assert isinstance(saved_doc["market_updated_at"], datetime)
+
+    fetched = store.get_entry(" aapl ")
+    assert fetched == e_aapl
+
+    assert store.list_symbols() == {"AAPL", "MSFT"}
+    assert [entry.symbol for entry in store.list_entries()] == ["AAPL", "MSFT"]
+
+    store.delete_entry("msft")
+    assert store.get_entry("MSFT") is None
+    assert store.list_symbols() == {"AAPL"}
+
+
+def test_catalog_store_handles_invalid_docs_and_google_errors() -> None:
+    client = _FakeFirestoreClient(
+        {
+            DEFAULT_CATALOG_COLLECTION: {
+                "BAD": "not-a-dict",
+                "INVALID-DOC-ID!": {},
+            }
+        }
+    )
+    store = FirestoreCatalogStore(client=client)
+
+    with pytest.raises(FirestoreStoreError, match="dictionnaire attendu"):
+        store.get_entry("BAD")
+    with pytest.raises(FirestoreStoreError, match="dictionnaire attendu"):
+        store.list_entries()
+
+    # list_symbols ignore les IDs non conformes
+    assert store.list_symbols() == {"BAD"}
+
+    err = GoogleAPIError("timeout")
+    assert isinstance(
+        FirestoreCatalogStore(client=_FakeFirestoreClient(get_error=err)),
+        FirestoreCatalogStore,
+    )
+    with pytest.raises(FirestoreStoreError):
+        FirestoreCatalogStore(client=_FakeFirestoreClient(get_error=err)).get_entry("AAPL")
+    with pytest.raises(FirestoreStoreError):
+        FirestoreCatalogStore(client=_FakeFirestoreClient(set_error=err)).save_entry(
+            _sample_catalog_entry()
+        )
+    with pytest.raises(FirestoreStoreError):
+        FirestoreCatalogStore(client=_FakeFirestoreClient(delete_error=err)).delete_entry("AAPL")
+    with pytest.raises(FirestoreStoreError):
+        FirestoreCatalogStore(client=_FakeFirestoreClient(stream_error=err)).list_entries()
+
+
+# ---------------------------------------------------------------------------
+# FirestoreAlertStateStore
+# ---------------------------------------------------------------------------
+
+
+def test_alert_state_store_load_and_save() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestoreAlertStateStore(client=client)
+
+    assert store.load_state("sacha") == {}
+
+    ts_utc = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    ts_offset = datetime(2026, 12, 18, 11, 0, tzinfo=timezone(timedelta(hours=2)))
+    store.save_state("sacha", {"b:key": ts_offset, "a:key": ts_utc})
+
+    raw_doc = client.collections[DEFAULT_ALERT_STATES_COLLECTION]["sacha"]
+    assert list(raw_doc.keys()) == ["a:key", "b:key"]
+    assert raw_doc["b:key"] == ts_offset.astimezone(UTC)
+
+    # Supporte aussi les chaînes ISO si présentes dans Firestore
+    client.collections[DEFAULT_ALERT_STATES_COLLECTION]["iso-user"] = {
+        "AAPL:LOW": "2026-12-18T10:00:00+00:00"
+    }
+    loaded_iso = store.load_state("iso-user")
+    assert loaded_iso == {"AAPL:LOW": datetime(2026, 12, 18, 10, 0, tzinfo=UTC)}
+
+
+def test_alert_state_store_rejects_corrupted_data_and_google_errors() -> None:
+    client = _FakeFirestoreClient(
+        {
+            DEFAULT_ALERT_STATES_COLLECTION: {
+                "bad-type": "not-a-dict",
+                "bad-ts": {"AAPL:LOW": "not-a-date"},
+            }
+        }
+    )
+    store = FirestoreAlertStateStore(client=client)
+
+    with pytest.raises(FirestoreStoreError, match="dictionnaire attendu"):
+        store.load_state("bad-type")
+    with pytest.raises(FirestoreStoreError, match="Horodatage invalide"):
+        store.load_state("bad-ts")
+    with pytest.raises(ValueError, match="profile_id"):
+        store.load_state("../bad")
+
+    err = GoogleAPIError("permission denied")
+    with pytest.raises(FirestoreStoreError):
+        FirestoreAlertStateStore(client=_FakeFirestoreClient(get_error=err)).load_state("sacha")
+    with pytest.raises(FirestoreStoreError):
+        FirestoreAlertStateStore(client=_FakeFirestoreClient(set_error=err)).save_state(
+            "sacha", {}
+        )
+
+
+# ---------------------------------------------------------------------------
+# Fabriques : create_portfolio_store, create_catalog_store, create_alert_state_store
+# ---------------------------------------------------------------------------
+
+
+def _clear_store_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        CLOUD_RUN_SERVICE_ENV_VAR,
+        FIRESTORE_PROJECT_ENV_VAR,
+        GOOGLE_CLOUD_PROJECT_ENV_VAR,
+        FIRESTORE_DATABASE_ENV_VAR,
+        GCS_BUCKET_ENV_VAR,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_factories_select_firestore_with_project_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_store_env(monkeypatch)
+    fake_client = _FakeFirestoreClient()
+
+    monkeypatch.setenv(FIRESTORE_PROJECT_ENV_VAR, "my-firestore-proj")
+    p_store = create_portfolio_store(client=fake_client)
+    c_store = create_catalog_store(client=fake_client)
+    a_store = create_alert_state_store(client=fake_client)
+
+    assert isinstance(p_store, FirestorePortfolioStore)
+    assert p_store.project_id == "my-firestore-proj"
+    assert isinstance(c_store, FirestoreCatalogStore)
+    assert c_store.project_id == "my-firestore-proj"
+    assert isinstance(a_store, FirestoreAlertStateStore)
+    assert a_store.project_id == "my-firestore-proj"
+
+    monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR)
+    monkeypatch.setenv(GOOGLE_CLOUD_PROJECT_ENV_VAR, "my-gcloud-proj")
+    p_store_2 = create_portfolio_store(client=fake_client)
+    assert isinstance(p_store_2, FirestorePortfolioStore)
+    assert p_store_2.project_id == "my-gcloud-proj"
+
+
+def test_factories_select_firestore_on_cloud_run_without_json_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_store_env(monkeypatch)
+    monkeypatch.setenv(CLOUD_RUN_SERVICE_ENV_VAR, "portfolio-tracker")
+
+    p_store = create_portfolio_store()
+    c_store = create_catalog_store()
+    a_store = create_alert_state_store()
+
+    assert isinstance(p_store, FirestorePortfolioStore)
+    assert not isinstance(p_store, JsonPortfolioStore)
+    assert isinstance(c_store, FirestoreCatalogStore)
+    assert not isinstance(c_store, JsonCatalogStore)
+    assert isinstance(a_store, FirestoreAlertStateStore)
+    assert not isinstance(a_store, JsonAlertStateStore)
+
+    # Un chemin local explicite reste utilisable pour les tests/CLI
+    assert isinstance(
+        create_portfolio_store(json_path=tmp_path / "prefs.json"), JsonPortfolioStore
+    )
+    assert isinstance(create_catalog_store(directory=tmp_path / "cat"), JsonCatalogStore)
+    assert isinstance(create_alert_state_store(directory=tmp_path / "alerts"), JsonAlertStateStore)
+
+
+def test_factories_respect_gcs_and_require_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _clear_store_env(monkeypatch)
+    monkeypatch.setenv(CLOUD_RUN_SERVICE_ENV_VAR, "portfolio-tracker")
+    monkeypatch.setenv(FIRESTORE_PROJECT_ENV_VAR, "my-proj")
+
+    # require_gcs=True sans bucket ni chemin local échoue explicitement même sur Cloud Run
+    with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
+        create_portfolio_store(require_gcs=True)
+    with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
+        create_catalog_store(require_gcs=True)
+    with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
+        create_alert_state_store(require_gcs=True)
+
+    # Sans projet Firestore mais avec bucket, bascule sur GCS
+    monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR)
+    monkeypatch.setenv(GCS_BUCKET_ENV_VAR, "legacy-bucket")
+    assert isinstance(create_portfolio_store(), GcsPortfolioStore)
+    assert isinstance(create_catalog_store(), GcsCatalogStore)
+    assert isinstance(create_alert_state_store(), GcsAlertStateStore)
+
+    # Local sans variable GCP -> JSON
+    _clear_store_env(monkeypatch)
+    assert isinstance(create_portfolio_store(json_path=tmp_path / "p.json"), JsonPortfolioStore)
+    assert isinstance(create_catalog_store(directory=tmp_path / "c"), JsonCatalogStore)
+    assert isinstance(create_alert_state_store(directory=tmp_path / "a"), JsonAlertStateStore)
