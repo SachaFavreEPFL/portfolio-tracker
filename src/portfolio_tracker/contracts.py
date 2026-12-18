@@ -238,6 +238,7 @@ class PortfolioPosition(BaseModel):
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
 
+
     @field_validator("shares", "avg_cost", mode="before")
     @classmethod
     def _reject_bool_values(cls, value: Any) -> Any:
@@ -333,6 +334,7 @@ class StockAlert(BaseModel):
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
 
+
     @field_validator("title", "detail", mode="before")
     @classmethod
     def _validate_non_empty_texts(cls, value: Any) -> str:
@@ -354,8 +356,7 @@ class PortfolioProfile(BaseModel):
 
     id: str
     name: str
-    email: str | None = None
-    telegram_chat_id: str | None = None
+    email: str
     strategy: str
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
@@ -443,37 +444,15 @@ class PortfolioProfile(BaseModel):
     def _validate_non_empty_texts(cls, value: Any) -> str:
         return _require_non_empty_str(value)
 
-    @field_validator("telegram_chat_id", mode="before")
-    @classmethod
-    def _normalize_telegram_chat_id(cls, value: Any) -> str | None:
-        if value is None:
-            return None
-        if not isinstance(value, str):
-            raise ValueError("telegram_chat_id doit être une chaîne de caractères ou None.")
-        cleaned = value.strip()
-        return cleaned or None
-
     @field_validator("email", mode="before")
     @classmethod
-    def _normalize_email(cls, value: Any) -> str | None:
-        if value is None:
-            return None
+    def _normalize_email(cls, value: Any) -> str:
         if not isinstance(value, str):
-            raise ValueError("email doit être une chaîne de caractères ou None.")
+            raise ValueError("email doit être une chaîne de caractères non vide.")
         cleaned = value.strip().lower()
-        if not cleaned:
-            return None
-        if EMAIL_PATTERN.fullmatch(cleaned) is None:
+        if not cleaned or EMAIL_PATTERN.fullmatch(cleaned) is None:
             raise ValueError(f"Adresse e-mail invalide : '{cleaned}'.")
         return cleaned
-
-    @model_validator(mode="after")
-    def _validate_channel_identifier(self) -> Self:
-        if self.email is None and self.telegram_chat_id is None:
-            raise ValueError(
-                "Au moins un identifiant de canal (email ou telegram_chat_id) doit être renseigné."
-            )
-        return self
 
     @field_validator("base_currency", mode="before")
     @classmethod
@@ -508,22 +487,14 @@ class PreferencesConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_unique_profiles(self) -> Self:
         seen_ids: set[str] = set()
-        seen_chat_ids: set[str] = set()
         seen_emails: set[str] = set()
         for profile in self.profiles:
             if profile.id in seen_ids:
                 raise ValueError(f"Identifiant de profil en doublon : '{profile.id}'.")
             seen_ids.add(profile.id)
-            if profile.telegram_chat_id is not None:
-                if profile.telegram_chat_id in seen_chat_ids:
-                    raise ValueError(
-                        f"telegram_chat_id en doublon : '{profile.telegram_chat_id}'."
-                    )
-                seen_chat_ids.add(profile.telegram_chat_id)
-            if profile.email is not None:
-                if profile.email in seen_emails:
-                    raise ValueError(f"email en doublon : '{profile.email}'.")
-                seen_emails.add(profile.email)
+            if profile.email in seen_emails:
+                raise ValueError(f"email en doublon : '{profile.email}'.")
+            seen_emails.add(profile.email)
         return self
 
 
@@ -534,13 +505,42 @@ class CatalogEntry(BaseModel):
 
     symbol: str
     stock: StockData
-    evaluation: StockEvaluation
+    evaluation: StockEvaluation | None = None
     updated_at: datetime
+    market_updated_at: datetime | None = None
+    evaluation_updated_at: datetime | None = None
 
     @field_validator("symbol", mode="before")
     @classmethod
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
+
+
+def merge_catalog_market_data(
+    existing: CatalogEntry | None,
+    stock: StockData,
+    *,
+    updated_at: datetime,
+) -> CatalogEntry:
+    """Construit une entrée catalogue avec les données marché à jour en préservant l'évaluation existante."""
+    normalized = normalize_symbol(stock.symbol, field_name="symbol")
+    normalized_stock = (
+        stock if stock.symbol == normalized else stock.model_copy(update={"symbol": normalized})
+    )
+    existing_eval = existing.evaluation if existing is not None else None
+    eval_updated_at: datetime | None = (
+        (existing.evaluation_updated_at or existing.updated_at)
+        if (existing is not None and existing_eval is not None)
+        else None
+    )
+    return CatalogEntry(
+        symbol=normalized,
+        stock=normalized_stock,
+        evaluation=existing_eval,
+        updated_at=updated_at,
+        market_updated_at=updated_at,
+        evaluation_updated_at=eval_updated_at,
+    )
 
 
 class MarketDataProvider(Protocol):
@@ -599,6 +599,7 @@ class SuggestPositionContext(BaseModel):
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
 
+
     @field_validator("weight_pct", "score", mode="before")
     @classmethod
     def _reject_bool_values(cls, value: Any) -> Any:
@@ -619,6 +620,7 @@ class DiversificationIdea(BaseModel):
     @classmethod
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
+
 
     @field_validator("name", "sector", mode="before")
     @classmethod
@@ -698,6 +700,7 @@ class PortfolioAdviceItem(BaseModel):
     @classmethod
     def _normalize_symbol(cls, value: Any) -> str:
         return normalize_symbol(value, field_name="symbol")
+
 
     @field_validator("name", "sector", mode="before")
     @classmethod

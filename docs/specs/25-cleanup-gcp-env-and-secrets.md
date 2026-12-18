@@ -55,6 +55,38 @@ gcloud secrets delete TELEGRAM_WEBHOOK_SECRET --project=gen-lang-client-04232555
 
 ---
 
-## 4. Critères de validation
+## 4. Reset de la BDD Firestore (repartir à zéro et tester l'onboarding)
+Pour supprimer les documents et champs hérités de la migration GCS (ex. `telegram_chat_id`, anciens profils/portefeuilles, anciens états d'alertes) et tester la création de compte (`POST /api/auth/register`) sur une base vierge :
+
+> [!CAUTION]
+> Action irréversible : réaliser un export préalable si nécessaire (`gcloud firestore export gs://<backup-bucket>`).
+
+Les collections utilisées par l'application (`src/portfolio_tracker/firestore_store.py`) sont :
+- `profiles` (`DEFAULT_PROFILES_COLLECTION`) : profils utilisateurs, identifiants PWA et portefeuilles ;
+- `alert_states` (`DEFAULT_ALERT_STATES_COLLECTION`) : historique/états des alertes passives par profil ;
+- `catalog` (`DEFAULT_CATALOG_COLLECTION`) : cache partagé des fiches marché (`yfinance`) et évaluations IA (Gemini).
+
+### Option A — Reset utilisateurs uniquement (recommandé)
+Supprime `profiles` et `alert_states` tout en conservant `catalog` pour ne pas perdre le cache des analyses Gemini déjà générées :
+```zsh
+gcloud firestore bulk-delete \
+  --project=gen-lang-client-0423255552 \
+  --collection-ids=profiles,alert_states
+```
+
+### Option B — Reset complet (toutes collections)
+Supprime également `catalog` pour repartir d'une base Firestore 100 % vide :
+```zsh
+gcloud firestore bulk-delete \
+  --project=gen-lang-client-0423255552 \
+  --collection-ids=profiles,alert_states,catalog
+```
+
+*(Alternative via la console GCP : Firestore Studio → supprimer les collections concernées.)*
+
+---
+
+## 5. Critères de validation
 - `gcloud run services describe portfolio-tracker --region europe-west9` ne liste plus aucune variable/secret `GCS` ou `TELEGRAM`.
+- Après reset Firestore, la création d'un nouveau compte depuis la PWA (avec `PWA_INVITE_CODE`) crée un document `profiles` propre (avec `email`, sans `telegram_chat_id`).
 - `GET /health`, l'authentification PWA (`/api/*`) et le job `/jobs/refresh-catalog` fonctionnent sans erreur dans Cloud Logging.

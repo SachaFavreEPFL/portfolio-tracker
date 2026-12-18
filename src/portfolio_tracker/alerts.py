@@ -129,49 +129,50 @@ def _evaluate_variation_alerts(
     prev_eval = previous.evaluation
     curr_eval = current.evaluation
 
-    # Passage à ACHAT : watcher ou possesseur sous sa limite d'exposition.
-    is_under_max_weight = weight_pct is None or weight_pct <= profile.max_position_pct
-    if prev_eval.verdict != "ACHAT" and curr_eval.verdict == "ACHAT":
-        if not is_holder or is_under_max_weight:
+    if prev_eval is not None and curr_eval is not None:
+        # Passage à ACHAT : watcher ou possesseur sous sa limite d'exposition.
+        is_under_max_weight = weight_pct is None or weight_pct <= profile.max_position_pct
+        if prev_eval.verdict != "ACHAT" and curr_eval.verdict == "ACHAT":
+            if not is_holder or is_under_max_weight:
+                alerts.append(
+                    StockAlert(
+                        symbol=symbol,
+                        kind="VERDICT_UPGRADE",
+                        title="Passage à ACHAT",
+                        detail=f"Verdict passé de {prev_eval.verdict} à ACHAT ({curr_eval.score}/100).",
+                    )
+                )
+
+        # Passage à VENDRE : possesseur uniquement.
+        if is_holder and prev_eval.verdict != "VENDRE" and curr_eval.verdict == "VENDRE":
             alerts.append(
                 StockAlert(
                     symbol=symbol,
-                    kind="VERDICT_UPGRADE",
-                    title="Passage à ACHAT",
-                    detail=f"Verdict passé de {prev_eval.verdict} à ACHAT ({curr_eval.score}/100).",
+                    kind="VERDICT_DOWNGRADE",
+                    title="Passage à VENDRE",
+                    detail=f"Verdict passé de {prev_eval.verdict} à VENDRE ({curr_eval.score}/100).",
                 )
             )
 
-    # Passage à VENDRE : possesseur uniquement.
-    if is_holder and prev_eval.verdict != "VENDRE" and curr_eval.verdict == "VENDRE":
-        alerts.append(
-            StockAlert(
-                symbol=symbol,
-                kind="VERDICT_DOWNGRADE",
-                title="Passage à VENDRE",
-                detail=f"Verdict passé de {prev_eval.verdict} à VENDRE ({curr_eval.score}/100).",
+        score_delta = curr_eval.score - prev_eval.score
+        if score_delta >= settings.score_delta_threshold:
+            alerts.append(
+                StockAlert(
+                    symbol=symbol,
+                    kind="SCORE_SURGE",
+                    title=f"Forte hausse de note (+{score_delta} pts)",
+                    detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
+                )
             )
-        )
-
-    score_delta = curr_eval.score - prev_eval.score
-    if score_delta >= settings.score_delta_threshold:
-        alerts.append(
-            StockAlert(
-                symbol=symbol,
-                kind="SCORE_SURGE",
-                title=f"Forte hausse de note (+{score_delta} pts)",
-                detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
+        elif is_holder and -score_delta >= settings.score_delta_threshold:
+            alerts.append(
+                StockAlert(
+                    symbol=symbol,
+                    kind="SCORE_DROP",
+                    title=f"Forte baisse de note ({score_delta} pts)",
+                    detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
+                )
             )
-        )
-    elif is_holder and -score_delta >= settings.score_delta_threshold:
-        alerts.append(
-            StockAlert(
-                symbol=symbol,
-                kind="SCORE_DROP",
-                title=f"Forte baisse de note ({score_delta} pts)",
-                detail=f"Note passée de {prev_eval.score}/100 à {curr_eval.score}/100.",
-            )
-        )
 
     prev_price = previous.stock.price
     curr_price = current.stock.price

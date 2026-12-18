@@ -144,14 +144,6 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
               </span>
               <p className="text-slate-700 dark:text-[#F8FAFC] mt-0.5">{profile.strategy}</p>
             </div>
-            {profile.telegram_chat_id && (
-              <div className="col-span-2">
-                <span className="text-xs text-slate-500 dark:text-[#94A3B8] block">
-                  Telegram lié
-                </span>
-                <span className="font-mono text-xs">{profile.telegram_chat_id}</span>
-              </div>
-            )}
           </div>
         </div>
       </div>

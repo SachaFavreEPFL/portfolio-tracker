@@ -74,7 +74,7 @@ def _make_profile(
     return PortfolioProfile(
         id="p1",
         name="Sacha",
-        telegram_chat_id="123456",
+        email="sacha@example.com",
         strategy="Croissance long terme",
         max_position_pct=max_position_pct,
         alerts=alerts or AlertSettings(),
@@ -90,7 +90,7 @@ def test_profile_alerts_retrocompatible_without_or_with_none_alerts() -> None:
     raw_without = {
         "id": "p1",
         "name": "Sacha",
-        "telegram_chat_id": "123",
+        "email": "sacha@example.com",
         "strategy": "Croissance",
     }
     profile_without = PortfolioProfile.model_validate(raw_without)

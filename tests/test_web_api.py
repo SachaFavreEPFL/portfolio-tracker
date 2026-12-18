@@ -29,7 +29,7 @@ from portfolio_tracker.contracts import (
 from portfolio_tracker.firestore_store import FirestorePortfolioStore, FirestoreStoreError
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.gcs_store import GcsPreconditionError
-from portfolio_tracker.market_data import StockNotFoundError
+from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.web import (
     CONTENT_SECURITY_POLICY,
     _SlidingWindowRateLimiter,
@@ -229,7 +229,6 @@ def _make_profile(
     profile_id: str = "alice",
     name: str = "Alice",
     email: str = "alice@example.com",
-    telegram_chat_id: str | None = "1001",
     positions: list[PortfolioPosition] | None = None,
     cash: float = 500.0,
 ) -> PortfolioProfile:
@@ -237,7 +236,6 @@ def _make_profile(
         id=profile_id,
         name=name,
         email=email,
-        telegram_chat_id=telegram_chat_id,
         strategy="Croissance équilibrée",
         max_position_pct=25.0,
         base_currency="EUR",
@@ -377,7 +375,7 @@ def test_auth_register_validation_limits_and_optimistic_retry(
     ok_body = ok_resp.json()
     assert ok_body["status"] == "authenticated"
     assert ok_body["profile"]["email"] == "bob@example.com"
-    assert ok_body["profile"]["telegram_chat_id"] is None
+    assert "telegram_chat_id" not in ok_body["profile"]
     assert store.save_calls >= 2
     assert len(store.config.profiles) == 2
 
@@ -402,7 +400,6 @@ def test_business_api_endpoints_and_strict_session_isolation(
         profile_id="alice",
         name="Alice",
         email="alice@example.com",
-        telegram_chat_id="1001",
         positions=[
             PortfolioPosition(symbol="AAPL", shares=10.0, avg_cost=150.0),
             PortfolioPosition(symbol="MSFT", shares=0.0),
@@ -413,7 +410,6 @@ def test_business_api_endpoints_and_strict_session_isolation(
         profile_id="bob",
         name="Bob",
         email="bob@example.com",
-        telegram_chat_id="2002",
         positions=[PortfolioPosition(symbol="NVDA", shares=5.0, avg_cost=100.0)],
         cash=1000.0,
     )
@@ -421,7 +417,6 @@ def test_business_api_endpoints_and_strict_session_isolation(
         profile_id="carol",
         name="Carol",
         email="carol@example.com",
-        telegram_chat_id=None,
     )
     store = _FakePortfolioStore(PreferencesConfig(profiles=[alice, bob, carol]))
     catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
@@ -795,11 +790,11 @@ def test_api_responses_include_security_headers(
         assert "https://accounts.google.com" in directives["style-src"]
 
 
-def test_api_profile_update_cannot_modify_telegram_chat_id(
+def test_api_profile_update_ignores_unknown_legacy_fields(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    alice = _make_profile(telegram_chat_id="1001")
+    alice = _make_profile()
     store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
     _mock_google_id_token(
         monkeypatch,
@@ -820,16 +815,7 @@ def test_api_profile_update_cannot_modify_telegram_chat_id(
     )
     assert resp.status_code == 200
     assert resp.json()["name"] == "Alice Updated"
-    assert resp.json()["telegram_chat_id"] == "1001"
-    assert store.config.profiles[0].telegram_chat_id == "1001"
-
-    resp_only_tg = client.patch(
-        "/api/profile",
-        json={"telegram_chat_id": "8888"},
-    )
-    assert resp_only_tg.status_code == 200
-    assert resp_only_tg.json()["telegram_chat_id"] == "1001"
-    assert store.config.profiles[0].telegram_chat_id == "1001"
+    assert "telegram_chat_id" not in resp.json()
 
 
 def test_auth_config_returns_google_client_id_or_none(
@@ -1428,3 +1414,404 @@ def test_firestore_targeted_reads_skip_load_preferences(
     # 4. Profil supprimé (None) -> 401
     monkeypatch.setattr(store, "get_profile", lambda _pid: None)
     assert client.get("/api/me").status_code == 401
+
+
+def test_api_search_stock_updates_market_data_and_preserves_existing_evaluation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    existing_eval_dt = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    existing_eval = StockEvaluation(
+        symbol="AAPL",
+        verdict="ACHAT",
+        score=85,
+        comment="Thèse intacte.",
+        summary="Croissance solide.",
+        strengths=["Marges élevées"],
+        risks=["Valorisation"],
+        model="gemini-test",
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD"),
+            evaluation=existing_eval,
+            updated_at=existing_eval_dt,
+            market_updated_at=existing_eval_dt,
+            evaluation_updated_at=existing_eval_dt,
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=215.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft Corp.", price=430.0, currency="USD"),
+        }
+    )
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # 1. Symbole jamais analysé -> stock mis à jour, evaluation=None
+    resp_msft = client.post("/api/stocks/msft/search")
+    assert resp_msft.status_code == 200
+    body_msft = resp_msft.json()
+    assert body_msft["symbol"] == "MSFT"
+    assert body_msft["stock"]["price"] == 430.0
+    assert body_msft["market_updated_at"] is not None
+    assert body_msft["evaluation"] is None
+    assert body_msft["evaluation_updated_at"] is None
+
+    saved_msft = catalog_store.get_entry("MSFT")
+    assert saved_msft is not None
+    assert saved_msft.stock.price == 430.0
+    assert saved_msft.evaluation is None
+    assert saved_msft.market_updated_at is not None
+
+    # 2. Symbole déjà analysé -> stock et market_updated_at mis à jour, évaluation préservée
+    resp_aapl = client.post("/api/stocks/ aapl /search")
+    assert resp_aapl.status_code == 200
+    body_aapl = resp_aapl.json()
+    assert body_aapl["symbol"] == "AAPL"
+    assert body_aapl["stock"]["price"] == 215.0
+    assert body_aapl["evaluation"]["score"] == 85
+    assert body_aapl["evaluation"]["verdict"] == "ACHAT"
+    assert datetime.fromisoformat(body_aapl["evaluation_updated_at"]) == existing_eval_dt
+    assert datetime.fromisoformat(body_aapl["market_updated_at"]) > existing_eval_dt
+
+    saved_aapl = catalog_store.get_entry("AAPL")
+    assert saved_aapl is not None
+    assert saved_aapl.stock.price == 215.0
+    assert saved_aapl.evaluation == existing_eval
+    assert saved_aapl.evaluation_updated_at == existing_eval_dt
+
+
+def test_api_search_stock_never_calls_gemini_nor_triggers_or_consumes_ai_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=210.0, currency="USD"),
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=130.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft Corp.", price=430.0, currency="USD"),
+        }
+    )
+    evaluator = _FakeEvaluator()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        google_oauth_client_id="test-client-id",
+        ai_cooldown_seconds=60.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Appels répétés à /search : jamais de 429 ni d'appel Gemini
+    for _ in range(3):
+        resp = client.post("/api/stocks/AAPL/search")
+        assert resp.status_code == 200
+    assert evaluator.calls == []
+
+    # Le cooldown IA n'a pas été consommé : un appel /api/eval/NVDA juste après réussit
+    eval_resp = client.post("/api/eval/NVDA")
+    assert eval_resp.status_code == 200
+    assert evaluator.calls == ["NVDA"]
+
+    # Même pendant un cooldown IA actif (429 sur /api/eval), /search reste disponible
+    blocked_eval = client.post("/api/eval/MSFT")
+    assert blocked_eval.status_code == 429
+    search_during_cooldown = client.post("/api/stocks/AAPL/search")
+    assert search_during_cooldown.status_code == 200
+
+
+def test_api_search_stock_handles_errors_401_400_404_502(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _ErrorMarketDataProvider(_FakeMarketDataProvider):
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            if symbol == "DOWN":
+                raise MarketDataError("Yahoo Finance 503")
+            return super().get(symbol, force_refresh=force_refresh)
+
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    market_data = _ErrorMarketDataProvider(stocks={})
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    # 401 si non authentifié
+    assert client.post("/api/stocks/AAPL/search").status_code == 401
+
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # 400 si symbole invalide
+    assert client.post("/api/stocks/bad symbol!/search").status_code == 400
+
+    # 404 si introuvable
+    assert client.post("/api/stocks/MISSING/search").status_code == 404
+
+    # 502 si erreur fournisseur
+    assert client.post("/api/stocks/DOWN/search").status_code == 502
+
+
+def test_api_search_stock_rate_limiting_returns_429_with_retry_after_and_isolates_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie le rate limiting par profil (429 + Retry-After) sur POST /api/stocks/{symbol}/search."""
+    alice = _make_profile(profile_id="alice", name="Alice", email="alice@example.com")
+    bob = _make_profile(profile_id="bob", name="Bob", email="bob@example.com")
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice, bob]))
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=215.0, currency="USD")}
+    )
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "alice-token": {"email": "alice@example.com", "email_verified": True},
+            "bob-token": {"email": "bob@example.com", "email_verified": True},
+        },
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        google_oauth_client_id="test-client-id",
+        search_rate_limit_max=2,
+        search_rate_limit_window_seconds=60.0,
+    )
+    alice_client = TestClient(app, headers={"Origin": "http://testserver"})
+    bob_client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    assert alice_client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    assert bob_client.post("/api/auth/google", json={"id_token": "bob-token"}).status_code == 200
+
+    # 2 premières recherches autorisées pour Alice
+    for _ in range(2):
+        ok = alice_client.post("/api/stocks/AAPL/search")
+        assert ok.status_code == 200
+
+    # 3e recherche pour Alice bloquée en 429 avec Retry-After
+    limited = alice_client.post("/api/stocks/AAPL/search")
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers
+    assert int(limited.headers["Retry-After"]) >= 1
+
+    # Bob dispose de son propre quota indépendant
+    bob_resp = bob_client.post("/api/stocks/AAPL/search")
+    assert bob_resp.status_code == 200
+
+
+def test_api_search_stock_rate_limiting_respects_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie la configuration du rate limit de recherche via les variables d'environnement."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=215.0, currency="USD")}
+    )
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    monkeypatch.setenv("PORTFOLIO_SEARCH_RATE_LIMIT_MAX", "1")
+    monkeypatch.setenv("PORTFOLIO_SEARCH_RATE_LIMIT_WINDOW_SECONDS", "30")
+
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    assert client.post("/api/stocks/AAPL/search").status_code == 200
+    limited = client.post("/api/stocks/AAPL/search")
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers
+    assert 1 <= int(limited.headers["Retry-After"]) <= 30
+
+
+def test_api_search_stock_preserves_concurrent_evaluation_via_atomic_update(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie qu'une évaluation écrite pendant la recherche marché est préservée et retournée."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+
+    initial_dt = datetime(2026, 12, 10, 9, 0, tzinfo=UTC)
+    concurrent_eval_dt = datetime(2026, 12, 18, 11, 59, tzinfo=UTC)
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD"),
+            evaluation=None,
+            updated_at=initial_dt,
+            market_updated_at=initial_dt,
+            evaluation_updated_at=None,
+        )
+    )
+
+    concurrent_eval = StockEvaluation(
+        symbol="AAPL",
+        verdict="ACHAT",
+        score=88,
+        comment="Évaluation concurrente préservée.",
+        summary="Croissance solide.",
+        strengths=["Marges élevées"],
+        risks=["Valorisation"],
+        model="gemini-test",
+    )
+
+    class _ConcurrentMarketDataProvider:
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            # Simule une analyse IA concurrente écrite pendant la récupération yfinance.
+            catalog_store.save_entry(
+                CatalogEntry(
+                    symbol="AAPL",
+                    stock=StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD"),
+                    evaluation=concurrent_eval,
+                    updated_at=concurrent_eval_dt,
+                    market_updated_at=initial_dt,
+                    evaluation_updated_at=concurrent_eval_dt,
+                )
+            )
+            return StockData(symbol=symbol, name="Apple Inc.", price=215.0, currency="USD")
+
+    update_calls = 0
+    save_calls = 0
+    orig_update = catalog_store.update_market_data
+    orig_save = catalog_store.save_entry
+
+    def _spy_update(stock: StockData, *, updated_at: datetime | None = None) -> CatalogEntry:
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update(stock, updated_at=updated_at)
+
+    def _spy_save(entry: CatalogEntry) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        orig_save(entry)
+
+    monkeypatch.setattr(catalog_store, "update_market_data", _spy_update)
+    monkeypatch.setattr(catalog_store, "save_entry", _spy_save)
+
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_ConcurrentMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.post("/api/stocks/AAPL/search")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["symbol"] == "AAPL"
+    assert body["stock"]["price"] == 215.0
+    assert body["evaluation"]["score"] == 88
+    assert body["evaluation"]["verdict"] == "ACHAT"
+    assert datetime.fromisoformat(body["evaluation_updated_at"]) == concurrent_eval_dt
+
+    assert update_calls == 1
+    assert save_calls == 2  # 1 écriture concurrente + 1 via update_market_data sous verrou
+
+    persisted = catalog_store.get_entry("AAPL")
+    assert persisted is not None
+    assert persisted.stock.price == 215.0
+    assert persisted.evaluation == concurrent_eval
+    assert persisted.evaluation_updated_at == concurrent_eval_dt
+
+
+def test_api_search_stock_creates_new_catalog_entry_via_atomic_update(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie la création d'une nouvelle entrée catalogue via update_market_data si le symbole est absent."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    market_data = _FakeMarketDataProvider(
+        {"NVDA": StockData(symbol="NVDA", name="NVIDIA Corp.", price=135.0, currency="USD")}
+    )
+
+    update_calls = 0
+    orig_update = catalog_store.update_market_data
+
+    def _spy_update(stock: StockData, *, updated_at: datetime | None = None) -> CatalogEntry:
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update(stock, updated_at=updated_at)
+
+    monkeypatch.setattr(catalog_store, "update_market_data", _spy_update)
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    assert catalog_store.get_entry("NVDA") is None
+    resp = client.post("/api/stocks/nvda/search")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["symbol"] == "NVDA"
+    assert body["stock"]["price"] == 135.0
+    assert body["evaluation"] is None
+    assert body["evaluation_updated_at"] is None
+    assert body["market_updated_at"] is not None
+    assert update_calls == 1
+
+    persisted = catalog_store.get_entry("NVDA")
+    assert persisted is not None
+    assert persisted.stock.price == 135.0
+    assert persisted.evaluation is None
+    assert persisted.evaluation_updated_at is None
+

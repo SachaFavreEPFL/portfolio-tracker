@@ -23,6 +23,8 @@ from portfolio_tracker.contracts import (
     PortfolioStore,
     PreferencesConfig,
     StockCatalogStore,
+    StockData,
+    merge_catalog_market_data,
     normalize_symbol,
 )
 
@@ -308,6 +310,7 @@ class FirestorePortfolioStore(PortfolioStore):
         # Firestore isole chaque profil par document ; version_token (GCS) est ignoré.
         _ = version_token
         collection_ref = self._collection()
+        client = self._get_client()
         try:
             existing_ids = {
                 str(getattr(snap, "id", ""))
@@ -315,11 +318,22 @@ class FirestorePortfolioStore(PortfolioStore):
                 if getattr(snap, "exists", True)
             }
             target_ids = {profile.id for profile in config.profiles}
-            for profile in config.profiles:
-                doc_ref = collection_ref.document(profile.id)
-                doc_ref.set(_serialize_profile_doc(profile))
-            for stale_id in existing_ids - target_ids:
-                if stale_id:
+            stale_ids = sorted(sid for sid in (existing_ids - target_ids) if sid)
+            batch_factory = getattr(client, "batch", None)
+            if callable(batch_factory):
+                # WriteBatch garantit l'atomicité entre créations/mises à jour et suppressions.
+                batch = batch_factory()
+                for profile in config.profiles:
+                    doc_ref = collection_ref.document(profile.id)
+                    batch.set(doc_ref, _serialize_profile_doc(profile))
+                for stale_id in stale_ids:
+                    batch.delete(collection_ref.document(stale_id))
+                batch.commit()
+            else:
+                for profile in config.profiles:
+                    doc_ref = collection_ref.document(profile.id)
+                    doc_ref.set(_serialize_profile_doc(profile))
+                for stale_id in stale_ids:
                     collection_ref.document(stale_id).delete()
         except FirestoreStoreError:
             raise
@@ -467,7 +481,6 @@ class FirestorePortfolioStore(PortfolioStore):
                 id=new_id,
                 name=name,
                 email=normalized_email,
-                telegram_chat_id=None,
                 strategy=strategy,
                 max_position_pct=max_position_pct,
                 base_currency=base_currency,
@@ -663,6 +676,31 @@ class FirestorePortfolioStore(PortfolioStore):
         return self.mutate_profile(profile_id, _apply)
 
 
+def _serialize_catalog_entry(entry: CatalogEntry, *, symbol: str) -> dict[str, Any]:
+    """Sérialise une entrée catalogue en payload Firestore."""
+    updated_utc = _to_utc(entry.updated_at)
+    return {
+        "symbol": symbol,
+        "stock": entry.stock.model_dump(mode="json"),
+        "evaluation": (
+            entry.evaluation.model_dump(mode="json")
+            if entry.evaluation is not None
+            else None
+        ),
+        "updated_at": updated_utc,
+        "market_updated_at": (
+            _to_utc(entry.market_updated_at)
+            if entry.market_updated_at is not None
+            else updated_utc
+        ),
+        "evaluation_updated_at": (
+            _to_utc(entry.evaluation_updated_at)
+            if entry.evaluation_updated_at is not None
+            else (updated_utc if entry.evaluation is not None else None)
+        ),
+    }
+
+
 def _deserialize_catalog_entry(data: Any, *, symbol: str) -> CatalogEntry:
     if not isinstance(data, Mapping):
         raise FirestoreStoreError(
@@ -751,15 +789,7 @@ class FirestoreCatalogStore(StockCatalogStore):
     def save_entry(self, entry: CatalogEntry) -> None:
         """Enregistre une entrée du catalogue (symbole normalisé comme ID de document)."""
         normalized = normalize_symbol(entry.symbol, field_name="symbol")
-        updated_utc = _to_utc(entry.updated_at)
-        payload = {
-            "symbol": normalized,
-            "stock": entry.stock.model_dump(mode="json"),
-            "evaluation": entry.evaluation.model_dump(mode="json"),
-            "updated_at": updated_utc,
-            # Aligne market_updated_at sur updated_at lors d'une sauvegarde complète (spec 17).
-            "market_updated_at": updated_utc,
-        }
+        payload = _serialize_catalog_entry(entry, symbol=normalized)
         doc_ref = self._collection().document(normalized)
         try:
             doc_ref.set(payload)
@@ -772,6 +802,47 @@ class FirestoreCatalogStore(StockCatalogStore):
         except Exception as exc:
             raise FirestoreStoreError(
                 f"Impossible d'enregistrer l'entrée catalogue '{normalized}' : {exc}"
+            ) from exc
+
+    def update_market_data(
+        self,
+        stock: StockData,
+        *,
+        updated_at: datetime | None = None,
+    ) -> CatalogEntry:
+        """Met à jour les données marché d'un titre dans une transaction Firestore.
+
+        Préserve `evaluation` et `evaluation_updated_at` existants en base pour éviter
+        qu'une recherche marché concurrente n'écrase une évaluation IA récente.
+        """
+        normalized = normalize_symbol(stock.symbol, field_name="symbol")
+        now_utc = _to_utc(updated_at) if updated_at is not None else datetime.now(UTC)
+        client = self._get_client()
+        doc_ref = self._collection().document(normalized)
+
+        def _tx_update(transaction: Any) -> CatalogEntry:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            existing = (
+                _deserialize_catalog_entry(snapshot.to_dict(), symbol=normalized)
+                if getattr(snapshot, "exists", False)
+                else None
+            )
+            entry = merge_catalog_market_data(existing, stock, updated_at=now_utc)
+            transaction.set(doc_ref, _serialize_catalog_entry(entry, symbol=normalized))
+            return entry
+
+        try:
+            result: CatalogEntry = _run_transaction(client, _tx_update)
+            return result
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur transactionnelle Firestore lors de la mise à jour marché '{normalized}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de mettre à jour les données marché '{normalized}' : {exc}"
             ) from exc
 
     def delete_entry(self, symbol: str) -> None:

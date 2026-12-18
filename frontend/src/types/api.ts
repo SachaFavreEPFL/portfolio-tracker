@@ -14,7 +14,6 @@ export interface ProfileOut {
   id: string;
   name: string;
   email: string | null;
-  telegram_chat_id: string | null;
   strategy: string;
   max_position_pct: number;
   base_currency: string | null;
@@ -144,6 +143,14 @@ export interface EvalResponse {
   updated_at: string;
   stock: StockData;
   evaluation: StockEvaluation;
+}
+
+export interface StockSearchResponse {
+  symbol: string;
+  stock: StockData;
+  market_updated_at: string;
+  evaluation: StockEvaluation | null;
+  evaluation_updated_at: string | null;
 }
 
 export interface DiversificationIdea {

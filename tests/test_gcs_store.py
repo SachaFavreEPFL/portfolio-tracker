@@ -116,7 +116,7 @@ def _sample_config() -> PreferencesConfig:
             PortfolioProfile(
                 id="sacha",
                 name="Sacha",
-                telegram_chat_id="123456789",
+                email="sacha@example.com",
                 strategy="Croissance équilibrée long terme",
                 max_position_pct=25.0,
                 snapshot=PortfolioSnapshot(
@@ -192,7 +192,7 @@ def test_load_preferences_raises_on_invalid_json() -> None:
 @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
 def test_load_preferences_rejects_non_finite_json_constants(constant: str) -> None:
     raw = (
-        '{"profiles": [{"id": "sacha", "name": "Sacha", "telegram_chat_id": "1", '
+        '{"profiles": [{"id": "sacha", "name": "Sacha", "email": "sacha@example.com", '
         '"strategy": "Long terme", "max_position_pct": '
         f"{constant}"
         "}]}"

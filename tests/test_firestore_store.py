@@ -85,6 +85,43 @@ class _FakeTransaction:
         doc_ref.delete()
 
 
+class _FakeWriteBatch:
+    """Doublure d'un WriteBatch Firestore enregistrant et commitant les écritures atomiquement."""
+
+    def __init__(self, client: _FakeFirestoreClient) -> None:
+        self._client = client
+        self._ops: list[tuple[str, _FakeDocumentReference, dict[str, Any] | None]] = []
+        self.set_calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.delete_calls: list[tuple[str, str]] = []
+        self.commit_calls: int = 0
+
+    def set(self, doc_ref: _FakeDocumentReference, data: dict[str, Any]) -> None:
+        copied = copy.deepcopy(data)
+        self.set_calls.append((doc_ref.collection_name, doc_ref.id, copied))
+        self._ops.append(("set", doc_ref, copied))
+
+    def delete(self, doc_ref: _FakeDocumentReference) -> None:
+        self.delete_calls.append((doc_ref.collection_name, doc_ref.id))
+        self._ops.append(("delete", doc_ref, None))
+
+    def commit(self) -> list[Any]:
+        self.commit_calls += 1
+        if self._client.commit_error is not None:
+            raise self._client.commit_error
+        # Vérifie toutes les erreurs avant d'appliquer pour simuler l'atomicité du batch.
+        for op, _, _ in self._ops:
+            if op == "set" and self._client.set_error is not None:
+                raise self._client.set_error
+            if op == "delete" and self._client.delete_error is not None:
+                raise self._client.delete_error
+        for op, doc_ref, data in self._ops:
+            if op == "set" and data is not None:
+                doc_ref.set(data)
+            elif op == "delete":
+                doc_ref.delete()
+        return []
+
+
 class _FakeDocumentReference:
     """Doublure d'un DocumentReference Firestore."""
 
@@ -145,6 +182,8 @@ class _FakeFirestoreClient:
         delete_error: Exception | None = None,
         collection_error: Exception | None = None,
         transaction_error: Exception | None = None,
+        batch_error: Exception | None = None,
+        commit_error: Exception | None = None,
     ) -> None:
         self.collections: dict[str, dict[str, Any]] = {
             name: copy.deepcopy(docs) for name, docs in (collections or {}).items()
@@ -155,7 +194,10 @@ class _FakeFirestoreClient:
         self.delete_error = delete_error
         self.collection_error = collection_error
         self.transaction_error = transaction_error
+        self.batch_error = batch_error
+        self.commit_error = commit_error
         self.transactions: list[_FakeTransaction] = []
+        self.batches: list[_FakeWriteBatch] = []
 
     def collection(self, name: str) -> _FakeCollectionReference:
         if self.collection_error is not None:
@@ -169,12 +211,19 @@ class _FakeFirestoreClient:
         self.transactions.append(tx)
         return tx
 
+    def batch(self) -> _FakeWriteBatch:
+        if self.batch_error is not None:
+            raise self.batch_error
+        wb = _FakeWriteBatch(self)
+        self.batches.append(wb)
+        return wb
+
 
 def _sample_profile(
     profile_id: str = "sacha",
     *,
     name: str = "Sacha",
-    email: str | None = "sacha@example.com",
+    email: str = "sacha@example.com",
     positions: list[PortfolioPosition] | None = None,
     cash: float = 1500.0,
 ) -> PortfolioProfile:
@@ -182,7 +231,6 @@ def _sample_profile(
         id=profile_id,
         name=name,
         email=email,
-        telegram_chat_id=None,
         strategy="Croissance long terme",
         max_position_pct=25.0,
         alerts=AlertSettings(),
@@ -202,6 +250,7 @@ def _sample_catalog_entry(
     updated_at: datetime | None = None,
 ) -> CatalogEntry:
     normalized = symbol.strip().upper()
+    ts = updated_at or datetime(2026, 12, 18, 8, 30, tzinfo=UTC)
     return CatalogEntry(
         symbol=normalized,
         stock=StockData(
@@ -223,7 +272,9 @@ def _sample_catalog_entry(
             model="gemini-2.5-flash",
             sources=["https://example.com/report"],
         ),
-        updated_at=updated_at or datetime(2026, 12, 18, 8, 30, tzinfo=UTC),
+        updated_at=ts,
+        market_updated_at=ts,
+        evaluation_updated_at=ts,
     )
 
 
@@ -296,6 +347,112 @@ def test_portfolio_store_save_preferences_replaces_and_deletes_stale_docs() -> N
     store.save_preferences(PreferencesConfig(profiles=[new_profile]))
 
     docs = client.collections[DEFAULT_PROFILES_COLLECTION]
+    assert set(docs.keys()) == {"sacha"}
+    assert docs["sacha"]["email"] == "sacha@example.com"
+
+
+def test_portfolio_store_save_preferences_uses_single_atomic_batch() -> None:
+    existing_keep = _sample_profile("keep-user", name="Keep Old", email="keep@example.com")
+    existing_stale = _sample_profile("stale-user", name="Stale", email="stale@example.com")
+    client = _FakeFirestoreClient(
+        {
+            DEFAULT_PROFILES_COLLECTION: {
+                "keep-user": existing_keep.model_dump(mode="json"),
+                "stale-user": existing_stale.model_dump(mode="json"),
+            }
+        }
+    )
+    store = FirestorePortfolioStore(client=client)
+
+    updated_keep = _sample_profile("keep-user", name="Keep Updated", email="keep@example.com")
+    created_new = _sample_profile("new-user", name="New User", email="new@example.com")
+    store.save_preferences(PreferencesConfig(profiles=[updated_keep, created_new]))
+
+    assert len(client.batches) == 1
+    batch = client.batches[0]
+    assert batch.commit_calls == 1
+    assert [(col, doc_id) for col, doc_id, _ in batch.set_calls] == [
+        (DEFAULT_PROFILES_COLLECTION, "keep-user"),
+        (DEFAULT_PROFILES_COLLECTION, "new-user"),
+    ]
+    assert batch.delete_calls == [(DEFAULT_PROFILES_COLLECTION, "stale-user")]
+
+    docs = client.collections[DEFAULT_PROFILES_COLLECTION]
+    assert set(docs.keys()) == {"keep-user", "new-user"}
+    assert docs["keep-user"]["name"] == "Keep Updated"
+    assert docs["new-user"]["name"] == "New User"
+
+
+def test_portfolio_store_save_preferences_no_partial_writes_on_batch_or_commit_error() -> None:
+    initial_keep = _sample_profile("keep-user", name="Original", email="keep@example.com").model_dump(
+        mode="json"
+    )
+    initial_stale = _sample_profile("stale-user", name="Stale", email="stale@example.com").model_dump(
+        mode="json"
+    )
+
+    client_commit_fail = _FakeFirestoreClient(
+        {
+            DEFAULT_PROFILES_COLLECTION: {
+                "keep-user": initial_keep,
+                "stale-user": initial_stale,
+            }
+        },
+        commit_error=GoogleAPIError("503 Commit failed"),
+    )
+    store_commit_fail = FirestorePortfolioStore(client=client_commit_fail)
+
+    updated_keep = _sample_profile("keep-user", name="Modified", email="keep@example.com")
+    created_new = _sample_profile("new-user", name="New", email="new@example.com")
+
+    with pytest.raises(FirestoreStoreError, match="Erreur Firestore"):
+        store_commit_fail.save_preferences(PreferencesConfig(profiles=[updated_keep, created_new]))
+
+    assert len(client_commit_fail.batches) == 1
+    assert client_commit_fail.batches[0].commit_calls == 1
+    docs_after_commit_fail = client_commit_fail.collections[DEFAULT_PROFILES_COLLECTION]
+    assert set(docs_after_commit_fail.keys()) == {"keep-user", "stale-user"}
+    assert docs_after_commit_fail["keep-user"]["name"] == "Original"
+
+    client_batch_fail = _FakeFirestoreClient(
+        {
+            DEFAULT_PROFILES_COLLECTION: {
+                "keep-user": initial_keep,
+                "stale-user": initial_stale,
+            }
+        },
+        batch_error=RuntimeError("batch init failed"),
+    )
+    store_batch_fail = FirestorePortfolioStore(client=client_batch_fail)
+
+    with pytest.raises(FirestoreStoreError, match="Impossible d'enregistrer"):
+        store_batch_fail.save_preferences(PreferencesConfig(profiles=[updated_keep, created_new]))
+
+    docs_after_batch_fail = client_batch_fail.collections[DEFAULT_PROFILES_COLLECTION]
+    assert set(docs_after_batch_fail.keys()) == {"keep-user", "stale-user"}
+    assert docs_after_batch_fail["keep-user"]["name"] == "Original"
+
+
+def test_portfolio_store_save_preferences_fallback_without_batch_method() -> None:
+    backing = _FakeFirestoreClient(
+        {
+            DEFAULT_PROFILES_COLLECTION: {
+                "old-user": _sample_profile("old-user", email="old@example.com").model_dump(
+                    mode="json"
+                ),
+            }
+        }
+    )
+
+    class _MinimalClientWithoutBatch:
+        def collection(self, name: str) -> _FakeCollectionReference:
+            return backing.collection(name)
+
+    store = FirestorePortfolioStore(client=_MinimalClientWithoutBatch())
+    new_profile = _sample_profile("sacha", email="sacha@example.com")
+    store.save_preferences(PreferencesConfig(profiles=[new_profile]))
+
+    docs = backing.collections[DEFAULT_PROFILES_COLLECTION]
     assert set(docs.keys()) == {"sacha"}
     assert docs["sacha"]["email"] == "sacha@example.com"
 
@@ -622,6 +779,90 @@ def test_catalog_store_handles_invalid_docs_and_google_errors() -> None:
         FirestoreCatalogStore(client=_FakeFirestoreClient(delete_error=err)).delete_entry("AAPL")
     with pytest.raises(FirestoreStoreError):
         FirestoreCatalogStore(client=_FakeFirestoreClient(stream_error=err)).list_entries()
+
+
+def test_catalog_store_update_market_data_creates_entry_when_missing() -> None:
+    """Vérifie la création transactionnelle d'une entrée catalogue absente."""
+    client = _FakeFirestoreClient()
+    store = FirestoreCatalogStore(client=client)
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+
+    entry = store.update_market_data(
+        StockData(symbol=" aapl ", name="Apple Inc.", price=215.0, currency="USD"),
+        updated_at=now,
+    )
+
+    assert len(client.transactions) == 1
+    assert client.transactions[0].get_calls == [(DEFAULT_CATALOG_COLLECTION, "AAPL")]
+    assert len(client.transactions[0].set_calls) == 1
+
+    assert entry.symbol == "AAPL"
+    assert entry.stock.price == 215.0
+    assert entry.evaluation is None
+    assert entry.evaluation_updated_at is None
+    assert entry.market_updated_at == now
+    assert entry.updated_at == now
+    assert store.get_entry("AAPL") == entry
+
+
+def test_catalog_store_update_market_data_preserves_concurrent_evaluation() -> None:
+    """Vérifie qu'une évaluation écrite juste avant la lecture transactionnelle est préservée."""
+    initial_dt = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    concurrent_eval_dt = datetime(2026, 12, 18, 11, 59, tzinfo=UTC)
+    market_dt = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+
+    concurrent_entry = _sample_catalog_entry("AAPL", price=200.0, score=88, updated_at=concurrent_eval_dt)
+    initial_doc = {
+        "symbol": "AAPL",
+        "stock": StockData(symbol="AAPL", name="AAPL Corp.", price=195.0, currency="USD").model_dump(
+            mode="json"
+        ),
+        "evaluation": None,
+        "updated_at": initial_dt,
+        "market_updated_at": initial_dt,
+        "evaluation_updated_at": None,
+    }
+
+    class _ConcurrentEvalFirestoreClient(_FakeFirestoreClient):
+        def __init__(self, collections: dict[str, dict[str, Any]]) -> None:
+            super().__init__(collections)
+            self.injected = False
+
+        def transaction(self) -> _FakeTransaction:
+            if not self.injected:
+                self.injected = True
+                # Simule une écriture concurrente d'évaluation entre la requête initiale et la transaction.
+                FirestoreCatalogStore(client=self).save_entry(concurrent_entry)
+            return super().transaction()
+
+    client = _ConcurrentEvalFirestoreClient({DEFAULT_CATALOG_COLLECTION: {"AAPL": initial_doc}})
+    store = FirestoreCatalogStore(client=client)
+
+    updated = store.update_market_data(
+        StockData(symbol="AAPL", name="AAPL Corp.", price=215.0, currency="USD"),
+        updated_at=market_dt,
+    )
+
+    assert len(client.transactions) == 1
+    assert updated.stock.price == 215.0
+    assert updated.market_updated_at == market_dt
+    assert updated.updated_at == market_dt
+    assert updated.evaluation == concurrent_entry.evaluation
+    assert updated.evaluation_updated_at == concurrent_eval_dt
+
+    persisted = store.get_entry("AAPL")
+    assert persisted == updated
+
+
+def test_catalog_store_update_market_data_handles_google_errors() -> None:
+    """Vérifie la remontée d'une FirestoreStoreError en cas d'échec transactionnel."""
+    err = GoogleAPIError("aborted")
+    store = FirestoreCatalogStore(client=_FakeFirestoreClient(transaction_error=err))
+
+    with pytest.raises(FirestoreStoreError, match="Erreur transactionnelle"):
+        store.update_market_data(
+            StockData(symbol="AAPL", name="Apple Inc.", price=215.0, currency="USD")
+        )
 
 
 # ---------------------------------------------------------------------------

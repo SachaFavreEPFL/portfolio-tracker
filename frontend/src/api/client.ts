@@ -11,6 +11,7 @@ import type {
   PositionMutationResponse,
   ProfileOut,
   RegisterRequest,
+  StockSearchResponse,
   TradeRequest,
   UpdateProfileRequest,
   WatchRequest,
@@ -102,6 +103,11 @@ export const api = {
   removeSymbol: (symbol: string): Promise<DeletePositionResponse> =>
     request(`/api/positions/${encodeURIComponent(symbol)}`, {
       method: 'DELETE',
+    }),
+
+  searchStock: (symbol: string): Promise<StockSearchResponse> =>
+    request(`/api/stocks/${encodeURIComponent(symbol)}/search`, {
+      method: 'POST',
     }),
 
   evaluateSymbol: (symbol: string): Promise<EvalResponse> =>

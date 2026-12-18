@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Compass, Lightbulb, LogOut, Save, Settings } from 'lucide-react';
+import { Bell, Compass, Lightbulb, LogOut, Save, Settings, ShoppingCart } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import type {
   AlertSettings,
@@ -10,8 +10,14 @@ import type {
 
 interface AdvisorySettingsPageProps {
   profile: ProfileOut;
+  suggestions: DiversificationSuggestions | null;
+  onSuggestionsChange: (suggestions: DiversificationSuggestions | null) => void;
+  advice: PortfolioAdvice | null;
+  onAdviceChange: (advice: PortfolioAdvice | null) => void;
+  budgetInput: string;
+  onBudgetInputChange: (value: string) => void;
   onProfileUpdated: (profile: ProfileOut) => void;
-  onSelectSymbol: (symbol: string) => void;
+  onSelectSymbol: (symbol: string, options?: { intent?: 'buy' }) => void;
   onLoggedOut: () => void;
 }
 
@@ -26,18 +32,21 @@ const ACTION_BADGE: Record<string, string> = {
 
 export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   profile,
+  suggestions,
+  onSuggestionsChange,
+  advice,
+  onAdviceChange,
+  budgetInput,
+  onBudgetInputChange,
   onProfileUpdated,
   onSelectSymbol,
   onLoggedOut,
 }) => {
   // Suggest
-  const [suggestions, setSuggestions] = useState<DiversificationSuggestions | null>(null);
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [suggestError, setSuggestError] = useState<string | null>(null);
 
   // Advise
-  const [budgetInput, setBudgetInput] = useState('');
-  const [advice, setAdvice] = useState<PortfolioAdvice | null>(null);
   const [adviseLoading, setAdviseLoading] = useState(false);
   const [adviseError, setAdviseError] = useState<string | null>(null);
 
@@ -67,7 +76,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     setSuggestError(null);
     try {
       const res = await api.suggestDiversification();
-      setSuggestions(res);
+      onSuggestionsChange(res);
     } catch (err) {
       setSuggestError(
         err instanceof ApiError
@@ -89,7 +98,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       const res = await api.advisePortfolio(
         parsed != null && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
       );
-      setAdvice(res);
+      onAdviceChange(res);
     } catch (err) {
       setAdviseError(
         err instanceof ApiError
@@ -142,8 +151,13 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   };
 
   const handleLogout = async () => {
-    await api.logout();
-    onLoggedOut();
+    try {
+      await api.logout();
+    } catch {
+      // Ignorer l'échec réseau (ex. hors-ligne) pour permettre la déconnexion locale
+    } finally {
+      onLoggedOut();
+    }
   };
 
   return (
@@ -193,25 +207,47 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         {suggestions && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             {suggestions.ideas.map((idea) => (
-              <button
+              <div
                 key={idea.symbol}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => onSelectSymbol(idea.symbol)}
-                className="text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-1.5"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectSymbol(idea.symbol);
+                  }
+                }}
+                className="flex flex-col justify-between text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-3 cursor-pointer"
               >
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-sm">{idea.symbol}</span>
-                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6366F1]/15 text-[#6366F1]">
-                    {idea.sector}
-                  </span>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm">{idea.symbol}</span>
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6366F1]/15 text-[#6366F1] truncate">
+                      {idea.sector}
+                    </span>
+                  </div>
+                  <div className="text-xs font-medium text-slate-600 dark:text-[#94A3B8]">
+                    {idea.name}
+                  </div>
+                  <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
+                    {idea.rationale}
+                  </p>
                 </div>
-                <div className="text-xs font-medium text-slate-600 dark:text-[#94A3B8]">
-                  {idea.name}
+                <div className="pt-1 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectSymbol(idea.symbol, { intent: 'buy' });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
+                  >
+                    <ShoppingCart className="w-3.5 h-3.5" />
+                    Acheter
+                  </button>
                 </div>
-                <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
-                  {idea.rationale}
-                </p>
-              </button>
+              </div>
             ))}
           </div>
         )}
@@ -232,7 +268,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             min="1"
             step="any"
             value={budgetInput}
-            onChange={(e) => setBudgetInput(e.target.value)}
+            onChange={(e) => onBudgetInputChange(e.target.value)}
             placeholder={`Budget optionnel (${profile.base_currency ?? 'EUR'})`}
             className="input-surface px-3.5 py-2 text-sm tabular-nums w-60"
           />
@@ -254,14 +290,21 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             </div>
             <div className="space-y-2.5">
               {advice.recommendations.map((rec) => (
-                <button
+                <div
                   key={rec.symbol}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onSelectSymbol(rec.symbol)}
-                  className="w-full text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-1"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectSymbol(rec.symbol);
+                    }
+                  }}
+                  className="w-full text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-2 cursor-pointer"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           ACTION_BADGE[rec.action] ?? 'bg-slate-200 dark:bg-white/10'
@@ -274,16 +317,29 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                         {rec.name} · {rec.sector}
                       </span>
                     </div>
-                    {rec.allocation_pct != null && (
-                      <span className="text-xs font-semibold tabular-nums text-[#6366F1]">
-                        {rec.allocation_pct.toFixed(1)} % du budget
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2.5">
+                      {rec.allocation_pct != null && (
+                        <span className="text-xs font-semibold tabular-nums text-[#6366F1]">
+                          {rec.allocation_pct.toFixed(1)} % du budget
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectSymbol(rec.symbol, { intent: 'buy' });
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
+                      >
+                        <ShoppingCart className="w-3.5 h-3.5" />
+                        Acheter
+                      </button>
+                    </div>
                   </div>
                   <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
                     {rec.rationale}
                   </p>
-                </button>
+                </div>
               ))}
             </div>
           </div>
@@ -466,16 +522,6 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               </select>
             </div>
           </div>
-
-          {profile.telegram_chat_id && (
-            <div className="rounded-xl border border-slate-200 dark:border-slate-700/60 bg-slate-50 dark:bg-slate-800/40 px-3 py-2 text-xs text-slate-600 dark:text-[#94A3B8]">
-              <span className="font-medium text-slate-700 dark:text-slate-200">
-                Telegram lié
-              </span>{' '}
-              — Chat ID :{' '}
-              <span className="font-mono">{profile.telegram_chat_id}</span>
-            </div>
-          )}
 
           {profileMsg && <p className="text-xs text-[#10B981]">{profileMsg}</p>}
 

@@ -10,7 +10,6 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 
 from portfolio_tracker.alerts import JsonAlertStateStore
@@ -19,7 +18,6 @@ from portfolio_tracker.contracts import (
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
-    PortfolioValuation,
     PreferencesConfig,
     StockData,
     StockEvaluation,
@@ -27,7 +25,6 @@ from portfolio_tracker.contracts import (
 from portfolio_tracker.evaluator import EvaluationError
 from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
-from portfolio_tracker.telegram_bot import TelegramError
 from portfolio_tracker.web import (
     _GOOGLE_OIDC_REQUEST,
     AI_COOLDOWN_SECONDS_ENV_VAR,
@@ -50,9 +47,6 @@ from portfolio_tracker.web import (
     OIDC_CERTS_MAX_CACHE_ENTRIES,
     PROFILE_PROCESSING_ERROR_MESSAGE,
     SYMBOL_EVALUATION_ERROR_MESSAGE,
-    TELEGRAM_SECRET_HEADER,
-    WEBHOOK_BACKGROUND_EVAL_ENV_VAR,
-    WEBHOOK_INTERNAL_ERROR_MESSAGE,
     _CachedGoogleAuthRequest,
     _verify_google_oidc_token,
     _WebStreamHandler,
@@ -174,45 +168,11 @@ class _SimpleStockEvaluator:
         )
 
 
-class _FakeTelegramClient:
-    def __init__(self, *, fail_send: bool = False) -> None:
-        self._fail_send = fail_send
-        self.sent_messages: list[tuple[str, str]] = []
-        self.sent_actions: list[tuple[str, str]] = []
-        self.sent_reports: list[
-            tuple[str, PortfolioProfile | None, PortfolioValuation, list[StockEvaluation]]
-        ] = []
-
-    def send_chat_action(self, chat_id: str, action: str = "typing") -> bool:
-        if self._fail_send:
-            raise TelegramError("Échec sendChatAction simulé")
-        self.sent_actions.append((chat_id, action))
-        return True
-
-    def send_message(self, chat_id: str, text: str) -> list[dict[str, Any]]:
-        if self._fail_send:
-            raise TelegramError("Échec réseau Telegram simulé")
-        self.sent_messages.append((chat_id, text))
-        return [{"ok": True, "chat_id": chat_id}]
-
-    def send_portfolio_report(
-        self,
-        chat_id: str,
-        profile: PortfolioProfile | None,
-        valuation: PortfolioValuation,
-        evaluations: Sequence[StockEvaluation],
-    ) -> list[dict[str, Any]]:
-        if self._fail_send:
-            raise TelegramError("Échec envoi bilan Telegram simulé")
-        self.sent_reports.append((chat_id, profile, valuation, list(evaluations)))
-        return [{"ok": True, "chat_id": chat_id}]
-
-
 def _sample_profile(
     *,
     profile_id: str = "alice",
     name: str = "Alice",
-    chat_id: str = "1001",
+    email: str | None = None,
     strategy: str = "Croissance long terme",
     max_position_pct: float = 25.0,
     positions: list[PortfolioPosition] | None = None,
@@ -221,7 +181,7 @@ def _sample_profile(
     return PortfolioProfile(
         id=profile_id,
         name=name,
-        telegram_chat_id=chat_id,
+        email=email or f"{profile_id}@example.com",
         strategy=strategy,
         max_position_pct=max_position_pct,
         snapshot=PortfolioSnapshot(
@@ -239,17 +199,6 @@ def _sample_profile(
     )
 
 
-def _telegram_update(chat_id: str, text: str, *, update_id: int = 42) -> dict[str, Any]:
-    return {
-        "update_id": update_id,
-        "message": {
-            "message_id": 10,
-            "chat": {"id": int(chat_id)},
-            "text": text,
-        },
-    }
-
-
 def test_health_endpoint_returns_ok() -> None:
     app = create_app()
     client = TestClient(app)
@@ -263,8 +212,6 @@ def test_health_endpoint_returns_ok() -> None:
 def test_create_app_does_not_require_secrets_at_import_or_instantiation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv(MONTHLY_JOB_SECRET_ENV_VAR, raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
@@ -274,210 +221,10 @@ def test_create_app_does_not_require_secrets_at_import_or_instantiation(
     assert client.get("/health").status_code == 200
 
 
-def test_webhook_rejects_missing_header_with_403() -> None:
-    secret = "super-secret-token"
-    app = create_app(webhook_secret=secret)
-    client = TestClient(app)
-
-    response = client.post("/telegram/webhook", json=_telegram_update("1001", "display"))
-
-    assert response.status_code == 403
-    assert secret not in response.text
-
-
-def test_webhook_rejects_invalid_secret_with_403() -> None:
-    secret = "super-secret-token"
-    app = create_app(webhook_secret=secret)
-    client = TestClient(app)
-
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: "wrong-secret"},
-        json=_telegram_update("1001", "display"),
-    )
-
-    assert response.status_code == 403
-    assert secret not in response.text
-
-
-def test_webhook_rejects_when_secret_not_configured(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("TELEGRAM_WEBHOOK_SECRET", raising=False)
-    app = create_app()
-    client = TestClient(app)
-
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: "any-token"},
-        json=_telegram_update("1001", "display"),
-    )
-
-    assert response.status_code == 403
-
-
-def test_webhook_handles_display_buy_sell_commands() -> None:
-    profile = _sample_profile()
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    telegram = _FakeTelegramClient()
-    secret = "webhook-secret-123"
-    app = create_app(
-        store=store,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
-
-    # display
-    resp_display = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "display", update_id=101),
-    )
-    assert resp_display.status_code == 200
-    assert resp_display.json() == {"ok": True}
-    assert len(telegram.sent_messages) == 1
-    assert telegram.sent_messages[0][0] == "1001"
-    assert "AAPL" in telegram.sent_messages[0][1]
-
-    # buy
-    resp_buy = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "buy NVDA 2", update_id=102),
-    )
-    assert resp_buy.status_code == 200
-    assert resp_buy.json() == {"ok": True}
-    assert len(telegram.sent_messages) == 2
-    assert telegram.sent_messages[1][0] == "1001"
-    assert "NVDA" in telegram.sent_messages[1][1]
-    assert len(store.save_calls) == 1
-
-    # sell
-    resp_sell = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "sell NVDA 1", update_id=103),
-    )
-    assert resp_sell.status_code == 200
-    assert resp_sell.json() == {"ok": True}
-    assert len(telegram.sent_messages) == 3
-    assert telegram.sent_messages[2][0] == "1001"
-    assert "Vente enregistrée" in telegram.sent_messages[2][1]
-    assert len(store.save_calls) == 2
-
-
-def test_webhook_handles_eval_command_and_sends_reply() -> None:
-    class _FakeEvalHandler:
-        def __init__(self) -> None:
-            self.received_updates: list[dict[str, Any]] = []
-
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            self.received_updates.append(update)
-            return "🧠 NVDA — ACHAT (85/100)\nCroissance IA soutenue."
-
-    handler = _FakeEvalHandler()
-    telegram = _FakeTelegramClient()
-    secret = "webhook-secret-eval"
-    app = create_app(
-        command_handler=handler,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-
-    update = _telegram_update("1001", "eval NVDA")
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json=update,
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert handler.received_updates == [update]
-    assert telegram.sent_messages == [
-        ("1001", "🧠 NVDA — ACHAT (85/100)\nCroissance IA soutenue.")
-    ]
-
-
-def test_webhook_eval_sends_immediate_ack_typing_and_background_report() -> None:
-    profile = _sample_profile()
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    market_data = _FakeMarketDataProvider(
-        stocks={
-            "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=200.0),
-            "MSFT": StockData(symbol="MSFT", name="Microsoft Corp.", price=400.0),
-            "NVDA": StockData(symbol="NVDA", name="NVIDIA Corp.", price=120.0),
-        }
-    )
-    evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
-    secret = "webhook-secret-ack"
-
-    app = create_app(
-        store=store,
-        market_data=market_data,
-        evaluator=evaluator,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json=_telegram_update("1001", "eval NVDA"),
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert telegram.sent_actions == [("1001", "typing")]
-    assert len(telegram.sent_messages) == 2
-    assert telegram.sent_messages[0] == ("1001", "⏳ Évaluation en cours pour NVDA...")
-    assert telegram.sent_messages[1][0] == "1001"
-    assert "NVDA" in telegram.sent_messages[1][1]
-    assert "🟢" in telegram.sent_messages[1][1]
-
-
-def test_webhook_ignores_non_text_update_and_handles_send_error() -> None:
-    profile = _sample_profile()
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    telegram = _FakeTelegramClient(fail_send=True)
-    secret = "webhook-secret-err"
-    app = create_app(
-        store=store,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
-
-    # Update sans texte -> aucune erreur, aucun envoi.
-    resp_empty = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json={"update_id": 99, "edited_message": {"text": "ignored"}},
-    )
-    assert resp_empty.status_code == 200
-    assert resp_empty.json() == {"ok": True}
-
-    # Échec send_message -> capturé sans faire échouer le webhook (200 OK).
-    resp_send_err = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "display"),
-    )
-    assert resp_send_err.status_code == 200
-    assert resp_send_err.json() == {"ok": True}
-
-
 def test_monthly_run_processes_multiple_profiles_with_context() -> None:
     profile_alice = _sample_profile(
         profile_id="alice",
         name="Alice",
-        chat_id="1001",
         strategy="Croissance tech",
         max_position_pct=40.0,
         positions=[
@@ -490,7 +237,6 @@ def test_monthly_run_processes_multiple_profiles_with_context() -> None:
     profile_bob = _sample_profile(
         profile_id="bob",
         name="Bob",
-        chat_id="2002",
         strategy="Dividendes défensifs",
         max_position_pct=20.0,
         positions=[PortfolioPosition(symbol="JNJ", shares=2.0)],
@@ -506,14 +252,12 @@ def test_monthly_run_processes_multiple_profiles_with_context() -> None:
         }
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
 
     secret = "monthly-job-secret-123"
     app = create_app(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -539,21 +283,6 @@ def test_monthly_run_processes_multiple_profiles_with_context() -> None:
     assert [sym for sym, _ in evaluator.calls] == ["AAPL", "MSFT", "NVDA", "JNJ"]
     assert all(ctx is None for _, ctx in evaluator.calls)
 
-    # Vérifie l'envoi Telegram et la valorisation propre à chaque profil (poids et dépassement).
-    assert len(telegram.sent_reports) == 2
-    assert telegram.sent_reports[0][0] == "1001"
-    alice_valuation = telegram.sent_reports[0][2]
-    assert alice_valuation.total_value == pytest.approx(1600.0)
-    aapl_line = next(line for line in alice_valuation.lines if line.symbol == "AAPL")
-    assert aapl_line.weight_pct == pytest.approx(50.0)
-    assert aapl_line.exceeds_max_weight is True
-    nvda_line = next(line for line in alice_valuation.lines if line.symbol == "NVDA")
-    assert nvda_line.weight_pct == pytest.approx(0.0)
-    assert [e.symbol for e in telegram.sent_reports[0][3]] == ["AAPL", "MSFT", "NVDA"]
-    assert telegram.sent_reports[1][0] == "2002"
-    assert telegram.sent_reports[1][2].total_value == pytest.approx(400.0)
-    assert [e.symbol for e in telegram.sent_reports[1][3]] == ["JNJ"]
-
 
 def test_monthly_run_supports_evaluator_without_portfolio_context() -> None:
     profile = _sample_profile(
@@ -564,14 +293,12 @@ def test_monthly_run_supports_evaluator_without_portfolio_context() -> None:
         {"AAPL": StockData(symbol="AAPL", name="Apple", price=150.0)}
     )
     evaluator = _SimpleStockEvaluator()
-    telegram = _FakeTelegramClient()
 
     secret = "monthly-job-secret-simple"
     app = create_app(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -584,7 +311,6 @@ def test_monthly_run_supports_evaluator_without_portfolio_context() -> None:
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
     assert evaluator.symbols == ["AAPL"]
-    assert len(telegram.sent_reports) == 1
 
 
 def test_monthly_run_handles_partial_symbol_and_profile_errors() -> None:
@@ -592,14 +318,12 @@ def test_monthly_run_handles_partial_symbol_and_profile_errors() -> None:
     profile_broken = _sample_profile(
         profile_id="broken",
         name="Broken",
-        chat_id="3001",
         positions=[PortfolioPosition(symbol="BAD", shares=1.0)],
     )
-    # Profil 2 : valorisation OK, échec Gemini sur NVDA uniquement -> bilan envoyé pour AAPL.
+    # Profil 2 : valorisation OK, échec Gemini sur NVDA uniquement -> bilan partiel pour AAPL.
     profile_partial = _sample_profile(
         profile_id="partial",
         name="Partial",
-        chat_id="3002",
         positions=[
             PortfolioPosition(symbol="AAPL", shares=2.0),
             PortfolioPosition(symbol="NVDA", shares=0.0),
@@ -614,14 +338,12 @@ def test_monthly_run_handles_partial_symbol_and_profile_errors() -> None:
         }
     )
     evaluator = _FakeContextEvaluator(failing_symbols={"NVDA"})
-    telegram = _FakeTelegramClient()
 
     secret = "monthly-job-secret-partial"
     app = create_app(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -649,10 +371,6 @@ def test_monthly_run_handles_partial_symbol_and_profile_errors() -> None:
     assert partial_result["evaluated_symbols"] == ["AAPL"]
     assert "NVDA" in partial_result["symbol_errors"]
 
-    assert len(telegram.sent_reports) == 1
-    assert telegram.sent_reports[0][0] == "3002"
-    assert [e.symbol for e in telegram.sent_reports[0][3]] == ["AAPL"]
-
 
 def test_monthly_run_returns_500_when_store_fails() -> None:
     secret = "monthly-job-secret-store-err"
@@ -660,7 +378,6 @@ def test_monthly_run_returns_500_when_store_fails() -> None:
         store=_FailingStore(),
         market_data=_FakeMarketDataProvider({}),
         evaluator=_FakeContextEvaluator(),
-        telegram_client=_FakeTelegramClient(),
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -677,12 +394,10 @@ def test_monthly_run_rejects_missing_header_with_403() -> None:
     secret = "super-monthly-job-secret"
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     app = create_app(
         store=store,
         market_data=_FakeMarketDataProvider({}),
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -693,19 +408,16 @@ def test_monthly_run_rejects_missing_header_with_403() -> None:
     assert secret not in response.text
     assert store.load_calls == 0
     assert evaluator.calls == []
-    assert telegram.sent_reports == []
 
 
 def test_monthly_run_rejects_invalid_secret_with_403() -> None:
     secret = "super-monthly-job-secret"
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     app = create_app(
         store=store,
         market_data=_FakeMarketDataProvider({}),
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -719,7 +431,6 @@ def test_monthly_run_rejects_invalid_secret_with_403() -> None:
     assert secret not in response.text
     assert store.load_calls == 0
     assert evaluator.calls == []
-    assert telegram.sent_reports == []
 
 
 def test_monthly_run_rejects_when_secret_not_configured(
@@ -731,12 +442,10 @@ def test_monthly_run_rejects_when_secret_not_configured(
         {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     app = create_app(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
     )
     client = TestClient(app)
 
@@ -749,8 +458,6 @@ def test_monthly_run_rejects_when_secret_not_configured(
     assert store.load_calls == 0
     assert market_data.requested_symbols == []
     assert evaluator.calls == []
-    assert telegram.sent_reports == []
-    assert telegram.sent_messages == []
 
 
 def test_monthly_run_reads_secret_from_env_var(
@@ -766,12 +473,10 @@ def test_monthly_run_reads_secret_from_env_var(
         {"AAPL": StockData(symbol="AAPL", name="Apple", price=150.0)}
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     app = create_app(
         store=store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
     )
     client = TestClient(app)
 
@@ -790,7 +495,6 @@ def test_monthly_run_reads_secret_from_env_var(
     assert accepted.json()["status"] == "ok"
     assert store.load_calls == 1
     assert [sym for sym, _ in evaluator.calls] == ["AAPL"]
-    assert len(telegram.sent_reports) == 1
 
 
 def test_docs_endpoints_disabled_by_default_and_enabled_via_env_or_arg(
@@ -817,109 +521,9 @@ def test_docs_endpoints_disabled_by_default_and_enabled_via_env_or_arg(
         assert explicit_enabled_client.get(path).status_code == 200
 
 
-def test_webhook_eval_runs_synchronously_by_default_and_uses_background_tasks_when_enabled(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    original_add_task = BackgroundTasks.add_task
-    scheduled_tasks: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
-
-    def _spy_add_task(
-        self: BackgroundTasks,
-        func: Any,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        scheduled_tasks.append((func, args, kwargs))
-        original_add_task(self, func, *args, **kwargs)
-
-    monkeypatch.setattr(BackgroundTasks, "add_task", _spy_add_task)
-    monkeypatch.delenv(WEBHOOK_BACKGROUND_EVAL_ENV_VAR, raising=False)
-
-    client_counter = 0
-
-    def _build_client(
-        *,
-        webhook_background_eval: bool | None = None,
-    ) -> tuple[TestClient, _FakeTelegramClient]:
-        nonlocal client_counter
-        client_counter += 1
-        profile = _sample_profile()
-        store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-        market_data = _FakeMarketDataProvider(
-            stocks={
-                "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=200.0),
-                "MSFT": StockData(symbol="MSFT", name="Microsoft Corp.", price=400.0),
-                "NVDA": StockData(symbol="NVDA", name="NVIDIA Corp.", price=120.0),
-            }
-        )
-        telegram = _FakeTelegramClient()
-        app = create_app(
-            store=store,
-            catalog_store=JsonCatalogStore(tmp_path / f"catalog-bg-{client_counter}"),
-            market_data=market_data,
-            evaluator=_FakeContextEvaluator(),
-            telegram_client=telegram,
-            webhook_secret="webhook-secret-sync-bg",
-            webhook_background_eval=webhook_background_eval,
-        )
-        return TestClient(app), telegram
-
-    headers = {TELEGRAM_SECRET_HEADER: "webhook-secret-sync-bg"}
-
-    # Par défaut : exécution synchrone dans le cycle de la requête, sans BackgroundTasks.
-    sync_client, sync_telegram = _build_client()
-    resp_sync = sync_client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA"),
-    )
-    assert resp_sync.status_code == 200
-    assert resp_sync.json() == {"ok": True}
-    assert scheduled_tasks == []
-    assert sync_telegram.sent_actions == [("1001", "typing")]
-    assert len(sync_telegram.sent_messages) == 2
-
-    # Activation via variable d'environnement : délégation via BackgroundTasks.add_task.
-    monkeypatch.setenv(WEBHOOK_BACKGROUND_EVAL_ENV_VAR, "true")
-    bg_env_client, bg_env_telegram = _build_client()
-    resp_bg_env = bg_env_client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA"),
-    )
-    assert resp_bg_env.status_code == 200
-    assert resp_bg_env.json() == {"ok": True}
-    assert len(scheduled_tasks) == 1
-    assert len(bg_env_telegram.sent_messages) == 2
-
-    # Surcharge explicite False prioritaire sur la variable d'environnement.
-    scheduled_tasks.clear()
-    override_sync_client, _ = _build_client(webhook_background_eval=False)
-    resp_override = override_sync_client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA"),
-    )
-    assert resp_override.status_code == 200
-    assert scheduled_tasks == []
-
-    # Activation via argument explicite True même si env var absente.
-    monkeypatch.delenv(WEBHOOK_BACKGROUND_EVAL_ENV_VAR, raising=False)
-    bg_arg_client, bg_arg_telegram = _build_client(webhook_background_eval=True)
-    resp_bg_arg = bg_arg_client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA"),
-    )
-    assert resp_bg_arg.status_code == 200
-    assert len(scheduled_tasks) == 1
-    assert len(bg_arg_telegram.sent_messages) == 2
-
-
 def test_monthly_run_sanitizes_exception_details_and_never_leaks_secrets() -> None:
     secret_eval = "AIza_SUPER_SECRET_GEMINI_TOKEN_12345"
-    secret_profile = "987654:SECRET_TELEGRAM_BOT_TOKEN_XYZ"
+    secret_market = "YF_SECRET_KEY_XYZ"
 
     class _SecretLeakingEvaluator:
         def evaluate(
@@ -928,6 +532,7 @@ def test_monthly_run_sanitizes_exception_details_and_never_leaks_secrets() -> No
             *,
             portfolio_context: str | None = None,
         ) -> StockEvaluation:
+            _ = portfolio_context
             if stock.symbol == "NVDA":
                 raise EvaluationError(f"Erreur interne Gemini avec clé {secret_eval}")
             return StockEvaluation(
@@ -941,37 +546,29 @@ def test_monthly_run_sanitizes_exception_details_and_never_leaks_secrets() -> No
                 model="gemini-test",
             )
 
-    class _SecretLeakingTelegram(_FakeTelegramClient):
-        def send_portfolio_report(
-            self,
-            chat_id: str,
-            profile: PortfolioProfile | None,
-            valuation: PortfolioValuation,
-            evaluations: Sequence[StockEvaluation],
-        ) -> list[dict[str, Any]]:
-            if chat_id == "3001":
-                raise TelegramError(f"Échec API Telegram pour token {secret_profile}")
-            return super().send_portfolio_report(chat_id, profile, valuation, evaluations)
+    class _SecretLeakingMarketData(_FakeMarketDataProvider):
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            if symbol == "BAD":
+                raise RuntimeError(f"Échec marché secret {secret_market}")
+            return super().get(symbol, force_refresh=force_refresh)
 
-    profile_fail_send = _sample_profile(
+    profile_fail_val = _sample_profile(
         profile_id="broken",
         name="Broken",
-        chat_id="3001",
-        positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+        positions=[PortfolioPosition(symbol="BAD", shares=1.0)],
     )
     profile_fail_symbol = _sample_profile(
         profile_id="partial",
         name="Partial",
-        chat_id="3002",
         positions=[
             PortfolioPosition(symbol="AAPL", shares=2.0),
             PortfolioPosition(symbol="NVDA", shares=0.0),
         ],
     )
     store = _FakePortfolioStore(
-        PreferencesConfig(profiles=[profile_fail_send, profile_fail_symbol])
+        PreferencesConfig(profiles=[profile_fail_val, profile_fail_symbol])
     )
-    market_data = _FakeMarketDataProvider(
+    market_data = _SecretLeakingMarketData(
         {
             "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0),
             "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0),
@@ -982,7 +579,6 @@ def test_monthly_run_sanitizes_exception_details_and_never_leaks_secrets() -> No
         store=store,
         market_data=market_data,
         evaluator=_SecretLeakingEvaluator(),
-        telegram_client=_SecretLeakingTelegram(),
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -994,13 +590,14 @@ def test_monthly_run_sanitizes_exception_details_and_never_leaks_secrets() -> No
 
     assert response.status_code == 200
     assert secret_eval not in response.text
-    assert secret_profile not in response.text
+    assert secret_market not in response.text
 
     body = response.json()
     assert body["status"] == "partial_error"
     assert body["results"][0]["error"] == PROFILE_PROCESSING_ERROR_MESSAGE
     assert body["results"][1]["symbol_errors"] == {"NVDA": SYMBOL_EVALUATION_ERROR_MESSAGE}
     assert body["errors"] == [
+        f"broken/BAD: {SYMBOL_EVALUATION_ERROR_MESSAGE}",
         f"broken: {PROFILE_PROCESSING_ERROR_MESSAGE}",
         f"partial/NVDA: {SYMBOL_EVALUATION_ERROR_MESSAGE}",
     ]
@@ -1010,7 +607,6 @@ def test_monthly_run_sanitizes_exception_details_and_never_leaks_secrets() -> No
     ("failing_target", "leaked_secret"),
     [
         ("portfolio_tracker.web.GeminiStockEvaluator", "AIza_SECRET_KEY_INIT"),
-        ("portfolio_tracker.web.TelegramClient", "123456:SECRET_BOT_TOKEN_INIT"),
     ],
 )
 def test_monthly_run_returns_generic_500_when_dependencies_fail(
@@ -1028,8 +624,7 @@ def test_monthly_run_returns_generic_500_when_dependencies_fail(
     app = create_app(
         store=store,
         market_data=_FakeMarketDataProvider({}),
-        evaluator=None if failing_target.endswith("GeminiStockEvaluator") else _FakeContextEvaluator(),
-        telegram_client=None if failing_target.endswith("TelegramClient") else _FakeTelegramClient(),
+        evaluator=None,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -1042,57 +637,6 @@ def test_monthly_run_returns_generic_500_when_dependencies_fail(
     assert response.status_code == 500
     assert response.json() == {"detail": MONTHLY_DEPENDENCIES_ERROR_MESSAGE}
     assert leaked_secret not in response.text
-
-
-def test_webhook_rejects_unauthenticated_before_body_size_and_enforces_413() -> None:
-    secret = "webhook-secret-bounded"
-    app = create_app(
-        store=_FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()])),
-        telegram_client=_FakeTelegramClient(),
-        webhook_secret=secret,
-        max_webhook_body_bytes=64,
-    )
-    client = TestClient(app)
-    oversized_body = b"{" + b"a" * 200 + b"}"
-
-    # Sans secret valide, le rejet 403 intervient avant même la lecture du corps surdimensionné.
-    unauth_resp = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: "wrong"},
-        content=oversized_body,
-    )
-    assert unauth_resp.status_code == 403
-
-    # Avec secret valide, un payload au-delà du plafond retourne 413.
-    too_large_resp = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        content=oversized_body,
-    )
-    assert too_large_resp.status_code == 413
-
-
-def test_webhook_deduplicates_repeated_update_id_to_prevent_double_trade() -> None:
-    profile = _sample_profile()
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    telegram = _FakeTelegramClient()
-    secret = "webhook-secret-idempotent"
-    app = create_app(
-        store=store,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
-    duplicate_update = _telegram_update("1001", "buy NVDA 2", update_id=777)
-
-    first = client.post("/telegram/webhook", headers=headers, json=duplicate_update)
-    second = client.post("/telegram/webhook", headers=headers, json=duplicate_update)
-
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert len(store.save_calls) == 1
-    assert len(telegram.sent_messages) == 1
 
 
 def test_monthly_run_accepts_valid_oidc_token_and_rejects_invalid_claims(
@@ -1139,7 +683,6 @@ def test_monthly_run_accepts_valid_oidc_token_and_rejects_invalid_claims(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
         market_data=_FakeMarketDataProvider({"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}),
         evaluator=_FakeContextEvaluator(),
-        telegram_client=_FakeTelegramClient(),
         monthly_job_oidc_audience=expected_audience,
         monthly_job_oidc_email=expected_email,
         oidc_verifier=_verifier,
@@ -1166,9 +709,8 @@ def test_monthly_run_returns_500_when_all_profiles_fail() -> None:
     profile = _sample_profile(positions=[PortfolioPosition(symbol="AAPL", shares=1.0)])
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
-        market_data=_FakeMarketDataProvider({"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}),
+        market_data=_FakeMarketDataProvider({"AAPL": StockData(symbol="AAPL", name="Apple", price=None)}),
         evaluator=_FakeContextEvaluator(),
-        telegram_client=_FakeTelegramClient(fail_send=True),
         monthly_job_secret="job-secret-all-fail",
     )
     client = TestClient(app)
@@ -1186,7 +728,7 @@ def test_monthly_run_returns_500_when_all_profiles_fail() -> None:
     assert body["profiles_failed"] == 1
 
 
-def test_monthly_run_short_circuits_on_gemini_auth_error_and_reports_errors_to_telegram() -> None:
+def test_monthly_run_short_circuits_on_gemini_auth_error() -> None:
     class _AuthFailingEvaluator:
         def __init__(self) -> None:
             self.calls: list[str] = []
@@ -1197,26 +739,9 @@ def test_monthly_run_short_circuits_on_gemini_auth_error_and_reports_errors_to_t
             *,
             portfolio_context: str | None = None,
         ) -> StockEvaluation:
+            _ = portfolio_context
             self.calls.append(stock.symbol)
             raise EvaluationError("Erreur HTTP 401 : API key not valid.")
-
-    class _ErrorAwareTelegram(_FakeTelegramClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self.report_kwargs: list[dict[str, Any]] = []
-
-        def send_portfolio_report(
-            self,
-            chat_id: str,
-            profile: PortfolioProfile | None,
-            valuation: PortfolioValuation,
-            evaluations: Sequence[StockEvaluation],
-            *,
-            errors: Sequence[tuple[str, str]] = (),
-            fatal_error: str | None = None,
-        ) -> list[dict[str, Any]]:
-            self.report_kwargs.append({"errors": list(errors), "fatal_error": fatal_error})
-            return super().send_portfolio_report(chat_id, profile, valuation, evaluations)
 
     profile = _sample_profile(
         positions=[
@@ -1225,7 +750,6 @@ def test_monthly_run_short_circuits_on_gemini_auth_error_and_reports_errors_to_t
         ]
     )
     evaluator = _AuthFailingEvaluator()
-    telegram = _ErrorAwareTelegram()
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
         market_data=_FakeMarketDataProvider(
@@ -1235,7 +759,6 @@ def test_monthly_run_short_circuits_on_gemini_auth_error_and_reports_errors_to_t
             }
         ),
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret="job-secret-auth-short-circuit",
     )
     client = TestClient(app)
@@ -1249,9 +772,6 @@ def test_monthly_run_short_circuits_on_gemini_auth_error_and_reports_errors_to_t
     assert response.json()["status"] == "partial_error"
     # Court-circuit dès le premier titre : MSFT ne doit pas être appelé.
     assert evaluator.calls == ["AAPL"]
-    assert len(telegram.report_kwargs) == 1
-    assert telegram.report_kwargs[0]["fatal_error"] is not None
-    assert "GEMINI_API_KEY" in telegram.report_kwargs[0]["fatal_error"]
 
 
 def test_configure_web_logging_is_idempotent_and_uses_json_on_cloud_run(
@@ -1295,100 +815,6 @@ def test_configure_web_logging_is_idempotent_and_uses_json_on_cloud_run(
     }
 
 
-def test_webhook_does_not_burn_update_id_when_handler_init_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    profile = _sample_profile()
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    calls = 0
-
-    def _flaky_create_store() -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("GCS temporairement indisponible")
-        return store
-
-    monkeypatch.setattr("portfolio_tracker.web.create_portfolio_store", _flaky_create_store)
-
-    telegram = _FakeTelegramClient()
-    secret = "webhook-secret-retry-init"
-    app = create_app(
-        market_data=_FakeMarketDataProvider({}),
-        evaluator=_FakeContextEvaluator(),
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app, raise_server_exceptions=False)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
-    update = _telegram_update("1001", "display", update_id=909)
-
-    first = client.post("/telegram/webhook", headers=headers, json=update)
-    assert first.status_code == 500
-    assert telegram.sent_messages == []
-
-    # Le retry Telegram avec le même update_id doit être traité après rétablissement.
-    second = client.post("/telegram/webhook", headers=headers, json=update)
-    assert second.status_code == 200
-    assert len(telegram.sent_messages) == 1
-    assert "AAPL" in telegram.sent_messages[0][1]
-
-
-def test_webhook_recovers_evaluator_after_initial_degraded_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    profile = _sample_profile()
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    market_data = _FakeMarketDataProvider(
-        {
-            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0),
-            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0),
-            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0),
-        }
-    )
-    fake_evaluator = _FakeContextEvaluator()
-    evaluator_available = False
-
-    def _dynamic_evaluator(*args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
-        if not evaluator_available:
-            raise EvaluationError("Clé API Gemini absente")
-        return fake_evaluator
-
-    monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _dynamic_evaluator)
-
-    telegram = _FakeTelegramClient()
-    secret = "webhook-secret-recover-eval"
-    app = create_app(
-        store=store,
-        market_data=market_data,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
-
-    # 1er appel sans clé Gemini : display fonctionne en mode dégradé.
-    resp_display = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "display", update_id=501),
-    )
-    assert resp_display.status_code == 200
-    assert len(telegram.sent_messages) == 1
-
-    # 2e appel une fois l'évaluateur disponible : eval doit réussir sans redémarrage.
-    evaluator_available = True
-    resp_eval = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA", update_id=502),
-    )
-    assert resp_eval.status_code == 200
-    assert [sym for sym, _ in fake_evaluator.calls] == ["NVDA"]
-    assert any("NVDA" in msg and "🟢" in msg for _, msg in telegram.sent_messages)
-
-
 def test_monthly_run_rejects_concurrent_execution_with_409() -> None:
     started = threading.Event()
     release = threading.Event()
@@ -1412,7 +838,6 @@ def test_monthly_run_rejects_concurrent_execution_with_409() -> None:
             {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
         ),
         evaluator=_BlockingEvaluator(),
-        telegram_client=_FakeTelegramClient(),
         monthly_job_secret=secret,
     )
     headers = {MONTHLY_JOB_SECRET_HEADER: secret}
@@ -1446,6 +871,8 @@ def test_monthly_run_rejects_concurrent_execution_with_409() -> None:
 def test_lazy_singletons_are_initialized_once_under_concurrent_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from google.oauth2 import id_token
+
     profile = _sample_profile()
     store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
     init_count = 0
@@ -1458,31 +885,30 @@ def test_lazy_singletons_are_initialized_once_under_concurrent_requests(
             init_count += 1
         return store
 
+    monkeypatch.setenv("PWA_SESSION_SECRET", "test-pwa-session-secret-0123456789")
     monkeypatch.setattr("portfolio_tracker.web.create_portfolio_store", _slow_create_store)
+    monkeypatch.setattr(
+        id_token,
+        "verify_oauth2_token",
+        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+    )
 
-    secret = "webhook-secret-threadsafe"
     app = create_app(
         market_data=_FakeMarketDataProvider({}),
         evaluator=_FakeContextEvaluator(),
-        telegram_client=_FakeTelegramClient(),
-        webhook_secret=secret,
+        google_oauth_client_id="test-client-id",
     )
-    headers = {TELEGRAM_SECRET_HEADER: secret}
     statuses: list[int] = []
     statuses_lock = threading.Lock()
 
-    def _worker(update_id: int) -> None:
-        with TestClient(app) as client:
+    def _worker() -> None:
+        with TestClient(app, headers={"Origin": "http://testserver"}) as client:
             barrier.wait(timeout=5.0)
-            resp = client.post(
-                "/telegram/webhook",
-                headers=headers,
-                json=_telegram_update("1001", "display", update_id=update_id),
-            )
+            resp = client.post("/api/auth/google", json={"id_token": "alice-token"})
         with statuses_lock:
             statuses.append(resp.status_code)
 
-    threads = [threading.Thread(target=_worker, args=(800 + idx,)) for idx in range(4)]
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -1510,21 +936,12 @@ def test_non_ascii_auth_headers_and_oidc_email_return_403_instead_of_500() -> No
             {"AAPL": StockData(symbol="AAPL", name="Apple", price=200.0)}
         ),
         evaluator=_FakeContextEvaluator(),
-        telegram_client=_FakeTelegramClient(),
-        webhook_secret="ascii-webhook-secret",
         monthly_job_secret="ascii-job-secret",
         monthly_job_oidc_audience=expected_audience,
         monthly_job_oidc_email=expected_email,
         oidc_verifier=_non_ascii_email_verifier,
     )
     client = TestClient(app)
-
-    webhook_resp = client.post(
-        "/telegram/webhook",
-        headers=httpx.Headers([(TELEGRAM_SECRET_HEADER.encode("ascii"), b"secret-\xe9-invalide")]),
-        json=_telegram_update("1001", "display"),
-    )
-    assert webhook_resp.status_code == 403
 
     job_secret_resp = client.post(
         "/jobs/monthly-run",
@@ -1834,7 +1251,6 @@ def test_refresh_catalog_unions_profiles_and_purges_only_true_orphans(tmp_path: 
     # Alice a retiré ORPHAN et SHARED ; elle détient AAPL et suit NVDA (shares=0).
     profile_alice = _sample_profile(
         profile_id="alice",
-        chat_id="1001",
         positions=[
             PortfolioPosition(symbol="AAPL", shares=3.0),
             PortfolioPosition(symbol="NVDA", shares=0.0),
@@ -1843,7 +1259,6 @@ def test_refresh_catalog_unions_profiles_and_purges_only_true_orphans(tmp_path: 
     # Bob détient encore SHARED et suit également NVDA (dédupliqué).
     profile_bob = _sample_profile(
         profile_id="bob",
-        chat_id="2002",
         positions=[
             PortfolioPosition(symbol="SHARED", shares=2.0),
             PortfolioPosition(symbol="NVDA", shares=0.0),
@@ -2207,7 +1622,6 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         }
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
     secret = "refresh-secret-all-fresh"
     app = create_app(
@@ -2216,7 +1630,6 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         alert_state_store=alert_store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -2236,7 +1649,7 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         "gemini_skipped": 2,
         "deleted": [],
         "errors": [],
-        "alerts": {"sent": 2, "skipped": 0, "errors": []},
+        "alerts": {"sent": 0, "triggered": 2, "skipped": 0, "errors": []},
     }
     assert evaluator.calls == []
     assert catalog_store.save_calls == []
@@ -2245,9 +1658,9 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
     aapl_entry = catalog_store.get_entry("AAPL")
     msft_entry = catalog_store.get_entry("MSFT")
     assert aapl_entry is not None and aapl_entry.updated_at == original_aapl_dt
-    assert aapl_entry.evaluation.score == 81
+    assert aapl_entry.evaluation is not None and aapl_entry.evaluation.score == 81
     assert msft_entry is not None and msft_entry.updated_at == original_msft_dt
-    assert msft_entry.evaluation.score == 74
+    assert msft_entry.evaluation is not None and msft_entry.evaluation.score == 74
 
 
 def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
@@ -2324,13 +1737,13 @@ def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
     stale_entry = catalog_store.get_entry("STALE")
     calm_entry = catalog_store.get_entry("CALM")
     assert up5_entry is not None and up5_entry.stock.price == 105.0
-    assert up5_entry.evaluation.model == "gemini-test"
+    assert up5_entry.evaluation is not None and up5_entry.evaluation.model == "gemini-test"
     assert down6_entry is not None and down6_entry.stock.price == 94.0
-    assert down6_entry.evaluation.model == "gemini-test"
+    assert down6_entry.evaluation is not None and down6_entry.evaluation.model == "gemini-test"
     assert stale_entry is not None and stale_entry.stock.price == 50.0
     assert stale_entry.updated_at > expired_dt
     assert calm_entry is not None and calm_entry.updated_at == recent_dt
-    assert calm_entry.evaluation.score == 88
+    assert calm_entry.evaluation is not None and calm_entry.evaluation.score == 88
 
 
 def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
@@ -2342,7 +1755,6 @@ def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
 
     profile_alice = _sample_profile(
         profile_id="alice",
-        chat_id="1001",
         max_position_pct=45.0,
         positions=[
             PortfolioPosition(symbol="AAPL", shares=3.0),  # 600 (60% > 45%)
@@ -2352,21 +1764,18 @@ def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
     )
     profile_bob = _sample_profile(
         profile_id="bob",
-        chat_id="2002",
         max_position_pct=60.0,
         positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],  # 200 (50% <= 60%)
         cash=200.0,  # total = 400
     )
     market_data = _FakeMarketDataProvider({})
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     secret = "monthly-secret-cache-hit"
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile_alice, profile_bob])),
         catalog_store=catalog_store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -2382,20 +1791,6 @@ def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
     assert market_data.requested_symbols == []
     assert evaluator.calls == []
 
-    # Valorisation et poids calculés indépendamment pour chaque profil.
-    assert len(telegram.sent_reports) == 2
-    alice_val = telegram.sent_reports[0][2]
-    assert alice_val.total_value == pytest.approx(1000.0)
-    alice_aapl = next(line for line in alice_val.lines if line.symbol == "AAPL")
-    assert alice_aapl.weight_pct == pytest.approx(60.0)
-    assert alice_aapl.exceeds_max_weight is True
-
-    bob_val = telegram.sent_reports[1][2]
-    assert bob_val.total_value == pytest.approx(400.0)
-    bob_aapl = next(line for line in bob_val.lines if line.symbol == "AAPL")
-    assert bob_aapl.weight_pct == pytest.approx(50.0)
-    assert bob_aapl.exceeds_max_weight is False
-
 
 def test_monthly_run_cache_miss_populates_shared_catalog_and_never_pollutes_on_yfinance_error(
     tmp_path: Path,
@@ -2405,19 +1800,16 @@ def test_monthly_run_cache_miss_populates_shared_catalog_and_never_pollutes_on_y
     # Alice et Bob détiennent tous les deux AAPL (cache miss initial) ; Charlie a un ticker invalide.
     profile_alice = _sample_profile(
         profile_id="alice",
-        chat_id="1001",
         positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
         cash=100.0,
     )
     profile_bob = _sample_profile(
         profile_id="bob",
-        chat_id="2002",
         positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
         cash=50.0,
     )
     profile_charlie = _sample_profile(
         profile_id="charlie",
-        chat_id="3003",
         positions=[PortfolioPosition(symbol="UNKNOWN", shares=1.0)],
         cash=0.0,
     )
@@ -2426,7 +1818,6 @@ def test_monthly_run_cache_miss_populates_shared_catalog_and_never_pollutes_on_y
         errors={"UNKNOWN": StockNotFoundError("Ticker inconnu")},
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     secret = "monthly-secret-cache-miss"
     app = create_app(
         store=_FakePortfolioStore(
@@ -2435,7 +1826,6 @@ def test_monthly_run_cache_miss_populates_shared_catalog_and_never_pollutes_on_y
         catalog_store=catalog_store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -2456,39 +1846,18 @@ def test_monthly_run_cache_miss_populates_shared_catalog_and_never_pollutes_on_y
     assert market_data.requested_symbols == ["AAPL", "UNKNOWN"]
     assert evaluator.calls == [("AAPL", None)]
     assert catalog_store.list_symbols() == {"AAPL"}
-    assert len(telegram.sent_reports) == 2
 
 
-def test_monthly_run_partial_yfinance_error_still_sends_report_without_catalog_pollution(
+def test_monthly_run_partial_yfinance_error_without_catalog_pollution(
     tmp_path: Path,
 ) -> None:
     secret_not_found = "YF_SECRET_NOT_FOUND_111"
     secret_market_err = "YF_SECRET_MARKET_ERR_222"
     catalog_store = JsonCatalogStore(tmp_path / "catalog-partial-yf")
 
-    class _ErrorCapturingTelegramClient(_FakeTelegramClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self.sent_report_errors: list[list[tuple[str, str]]] = []
-
-        def send_portfolio_report(
-            self,
-            chat_id: str,
-            profile: PortfolioProfile | None,
-            valuation: PortfolioValuation,
-            evaluations: Sequence[StockEvaluation],
-            *,
-            errors: Sequence[tuple[str, str]] = (),
-            fatal_error: str | None = None,
-        ) -> list[dict[str, Any]]:
-            _ = fatal_error
-            self.sent_report_errors.append(list(errors))
-            return super().send_portfolio_report(chat_id, profile, valuation, evaluations)
-
     profile = _sample_profile(
         profile_id="alice",
         name="Alice",
-        chat_id="1001",
         positions=[
             PortfolioPosition(symbol="AAPL", shares=2.0),  # 2 * 200 = 400
             PortfolioPosition(symbol="BADTICK", shares=3.0),  # StockNotFoundError
@@ -2508,14 +1877,12 @@ def test_monthly_run_partial_yfinance_error_still_sends_report_without_catalog_p
         },
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _ErrorCapturingTelegramClient()
     secret = "monthly-secret-partial-yf"
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
         catalog_store=catalog_store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
@@ -2544,21 +1911,6 @@ def test_monthly_run_partial_yfinance_error_still_sends_report_without_catalog_p
     assert profile_result["evaluated_symbols"] == ["AAPL", "MSFT"]
     assert set(profile_result["symbol_errors"]) == {"BADTICK", "DOWNYF"}
     assert profile_result["error"] is None
-
-    # Bilan Telegram envoyé avec les positions valides valorisées/évaluées et les erreurs sûres.
-    assert len(telegram.sent_reports) == 1
-    sent_chat_id, _sent_profile, sent_valuation, sent_evaluations = telegram.sent_reports[0]
-    assert sent_chat_id == "1001"
-    assert sent_valuation.total_value == pytest.approx(1000.0)
-    assert [line.symbol for line in sent_valuation.lines] == ["AAPL", "MSFT"]
-    assert [item.symbol for item in sent_evaluations] == ["AAPL", "MSFT"]
-
-    assert len(telegram.sent_report_errors) == 1
-    sent_errors = telegram.sent_report_errors[0]
-    assert [sym for sym, _ in sent_errors] == ["BADTICK", "DOWNYF"]
-    for _sym, msg in sent_errors:
-        assert secret_not_found not in msg
-        assert secret_market_err not in msg
 
     # Aucun appel Gemini ni écriture catalogue pour les tickers en échec yfinance.
     assert evaluator.calls == [("AAPL", None), ("MSFT", None)]
@@ -2929,7 +2281,6 @@ def test_monthly_run_ignores_expired_catalog_entry_and_recomputes_on_the_fly(
 
     profile = _sample_profile(
         profile_id="alice",
-        chat_id="1001",
         positions=[
             PortfolioPosition(symbol="AAPL", shares=2.0),  # 2 * 250 = 500 (recalculé)
             PortfolioPosition(symbol="MSFT", shares=1.0),  # 1 * 400 = 400 (cache frais)
@@ -2940,14 +2291,12 @@ def test_monthly_run_ignores_expired_catalog_entry_and_recomputes_on_the_fly(
         {"AAPL": StockData(symbol="AAPL", name="Apple", price=250.0, currency="USD")}
     )
     evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
     secret = "monthly-secret-ttl"
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
         catalog_store=catalog_store,
         market_data=market_data,
         evaluator=evaluator,
-        telegram_client=telegram,
         monthly_job_secret=secret,
         catalog_max_age=timedelta(days=7),
     )
@@ -2969,205 +2318,6 @@ def test_monthly_run_ignores_expired_catalog_entry_and_recomputes_on_the_fly(
     assert refreshed_aapl is not None
     assert refreshed_aapl.stock.price == 250.0
     assert refreshed_aapl.updated_at >= now
-
-    # La valorisation envoyée sur Telegram utilise bien le cours recalculé pour AAPL (250) et le cache pour MSFT (400).
-    assert len(telegram.sent_reports) == 1
-    sent_valuation = telegram.sent_reports[0][2]
-    assert sent_valuation.total_value == pytest.approx(1000.0)
-
-
-def test_webhook_eval_avoids_duplicate_gcs_reads_and_skips_fx_catalog_lookup(
-    tmp_path: Path,
-) -> None:
-    class _CountingCatalogStore(JsonCatalogStore):
-        def __init__(self, directory: Path) -> None:
-            super().__init__(directory)
-            self.get_calls: list[str] = []
-
-        def get_entry(self, symbol: str) -> CatalogEntry | None:
-            self.get_calls.append(symbol)
-            return super().get_entry(symbol)
-
-    now = datetime.now(UTC)
-    catalog_store = _CountingCatalogStore(tmp_path / "catalog-counting")
-    catalog_store.save_entry(
-        _sample_catalog_entry("AAPL", price=200.0, score=80, verdict="ACHAT", updated_at=now)
-    )
-    catalog_store.save_entry(
-        CatalogEntry(
-            symbol="MC.PA",
-            stock=StockData(symbol="MC.PA", name="LVMH", price=500.0, currency="EUR"),
-            evaluation=StockEvaluation(
-                symbol="MC.PA",
-                verdict="CONSERVER",
-                score=65,
-                comment="Entrée catalogue pour MC.PA.",
-                summary="Synthèse catalogue MC.PA.",
-                strengths=["Marque forte"],
-                risks=["Cycle luxe"],
-                model="gemini-catalog",
-            ),
-            updated_at=now,
-        )
-    )
-
-    profile = _sample_profile(
-        profile_id="alice",
-        chat_id="1001",
-        positions=[
-            PortfolioPosition(symbol="AAPL", shares=2.0),
-            PortfolioPosition(symbol="MC.PA", shares=1.0),
-        ],
-        cash=100.0,
-    )
-
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[profile]))
-    market_data = _FakeMarketDataProvider(
-        {
-            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.90, currency="EUR"),
-            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
-        }
-    )
-    evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
-    secret = "webhook-dedup-gcs"
-
-    app = create_app(
-        store=store,
-        catalog_store=catalog_store,
-        market_data=market_data,
-        evaluator=evaluator,
-        telegram_client=telegram,
-        webhook_secret=secret,
-        webhook_background_eval=False,
-    )
-    client = TestClient(app)
-
-    # 1. eval (cache hit complet) : 1 seule lecture preferences, 1 lecture catalogue par symbole, 0 sur USDEUR=X.
-    resp = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json={"update_id": 5001, "message": {"chat": {"id": 1001}, "text": "eval"}},
-    )
-    assert resp.status_code == 200
-    assert store.load_calls == 1
-    assert catalog_store.get_calls == ["AAPL", "MC.PA"]
-    assert "USDEUR=X" not in catalog_store.get_calls
-    assert market_data.requested_symbols == ["USDEUR=X"]
-    assert len(telegram.sent_messages) == 1
-    assert "AAPL" in telegram.sent_messages[0][1]
-
-    # 2. eval NVDA (cache miss) : accusé + rapport envoyés, mais 1 seule lecture preferences et 1 lecture par symbole.
-    store.load_calls = 0
-    catalog_store.get_calls.clear()
-    market_data.requested_symbols.clear()
-    telegram.sent_messages.clear()
-
-    resp_miss = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json={"update_id": 5002, "message": {"chat": {"id": 1001}, "text": "eval NVDA"}},
-    )
-    assert resp_miss.status_code == 200
-    assert store.load_calls == 1
-    assert catalog_store.get_calls.count("NVDA") == 1
-    assert catalog_store.get_calls.count("AAPL") == 1
-    assert catalog_store.get_calls.count("MC.PA") == 1
-    assert "USDEUR=X" not in catalog_store.get_calls
-    assert market_data.requested_symbols == ["USDEUR=X", "NVDA"]
-    assert len(telegram.sent_messages) == 2
-    assert telegram.sent_messages[0][1] == "⏳ Évaluation en cours pour NVDA..."
-    assert "NVDA" in telegram.sent_messages[1][1]
-
-
-@pytest.mark.parametrize("background_eval", [False, True])
-def test_webhook_suggest_sends_ack_typing_and_suggestions_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-    background_eval: bool,
-) -> None:
-    from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
-
-    class _FakeSuggester:
-        def __init__(self) -> None:
-            self.calls: int = 0
-
-        def suggest_diversification(
-            self,
-            *,
-            held_positions: Sequence[Any],
-            watchlist_positions: Sequence[Any],
-            strategy: str,
-            max_position_pct: float,
-        ) -> DiversificationSuggestions:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
-            self.calls += 1
-            return DiversificationSuggestions(
-                ideas=[
-                    DiversificationIdea(
-                        symbol="JNJ",
-                        name="Johnson & Johnson",
-                        sector="Santé",
-                        rationale="Exposition défensive.",
-                    ),
-                    DiversificationIdea(
-                        symbol="ASML.AS",
-                        name="ASML",
-                        sector="Tech EU",
-                        rationale="Leader lithographie.",
-                    ),
-                    DiversificationIdea(
-                        symbol="MC.PA",
-                        name="LVMH",
-                        sector="Luxe",
-                        rationale="Luxe mondial.",
-                    ),
-                ],
-                model="gemini-2.5-flash",
-            )
-
-    monkeypatch.setenv(
-        WEBHOOK_BACKGROUND_EVAL_ENV_VAR,
-        "true" if background_eval else "false",
-    )
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
-    market_data = _FakeMarketDataProvider(
-        {
-            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
-            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
-        }
-    )
-    suggester = _FakeSuggester()
-    telegram = _FakeTelegramClient()
-    secret = "suggest-webhook-secret"
-
-    app = create_app(
-        store=store,
-        market_data=market_data,
-        evaluator=_FakeContextEvaluator(),
-        suggester=suggester,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json=_telegram_update("1001", "suggest", update_id=7701),
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert suggester.calls == 1
-    assert store.save_calls == []
-    assert ("1001", "typing") in telegram.sent_actions
-    assert len(telegram.sent_messages) == 2
-    assert telegram.sent_messages[0] == (
-        "1001",
-        "⏳ Recherche de 3 idées de diversification en cours...",
-    )
-    assert "JNJ" in telegram.sent_messages[1][1]
-    assert "Pour suivre : watch <SYMBOL> | Pour acheter : buy <SYMBOL> <QTY>" in telegram.sent_messages[1][1]
 
 
 def test_lazy_gemini_evaluator_receives_market_data_provider(
@@ -3225,7 +2375,15 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
         created_instances.append(instance)
         return instance
 
+    from google.oauth2 import id_token
+
+    monkeypatch.setenv("PWA_SESSION_SECRET", "test-pwa-session-secret-0123456789")
     monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _fake_gemini_factory)
+    monkeypatch.setattr(
+        id_token,
+        "verify_oauth2_token",
+        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+    )
 
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
     fake_market_data = _FakeMarketDataProvider(
@@ -3235,24 +2393,17 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
             "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
         }
     )
-    telegram = _FakeTelegramClient()
-    secret = "lazy-gemini-market-data-secret"
 
     app = create_app(
         store=store,
         market_data=fake_market_data,
-        telegram_client=telegram,
-        webhook_secret=secret,
+        google_oauth_client_id="test-client-id",
         ai_cooldown_seconds=0.0,
     )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
 
-    resp_eval = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA", update_id=7801),
-    )
+    resp_eval = client.post("/api/eval/NVDA")
     assert resp_eval.status_code == 200
     assert len(init_kwargs) == 1
     assert init_kwargs[0].get("market_data") is fake_market_data
@@ -3260,15 +2411,11 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
     assert [sym for sym, _ in created_instances[0].calls] == ["NVDA"]
 
     # L'instance exposant suggest_diversification doit être réutilisée sans nouvelle instanciation.
-    resp_suggest = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "suggest", update_id=7802),
-    )
+    resp_suggest = client.post("/api/suggest")
     assert resp_suggest.status_code == 200
     assert len(init_kwargs) == 1
     assert created_instances[0].suggest_calls == 1
-    assert any("JNJ" in msg for _, msg in telegram.sent_messages)
+    assert any(idea["symbol"] == "JNJ" for idea in resp_suggest.json()["ideas"])
 
 
 def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest(
@@ -3325,7 +2472,15 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
         created_instances.append(instance)
         return instance
 
+    from google.oauth2 import id_token
+
+    monkeypatch.setenv("PWA_SESSION_SECRET", "test-pwa-session-secret-0123456789")
     monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _fake_gemini_factory)
+    monkeypatch.setattr(
+        id_token,
+        "verify_oauth2_token",
+        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+    )
 
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
     fake_market_data = _FakeMarketDataProvider(
@@ -3337,138 +2492,23 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
     # _FakeContextEvaluator n'expose pas suggest_diversification : _get_suggester() doit
     # instancier GeminiStockEvaluator(market_data=fake_market_data).
     custom_evaluator = _FakeContextEvaluator()
-    telegram = _FakeTelegramClient()
-    secret = "lazy-suggester-market-data-secret"
 
     app = create_app(
         store=store,
         market_data=fake_market_data,
         evaluator=custom_evaluator,
-        telegram_client=telegram,
-        webhook_secret=secret,
+        google_oauth_client_id="test-client-id",
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
 
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json=_telegram_update("1001", "suggest", update_id=7803),
-    )
+    response = client.post("/api/suggest")
     assert response.status_code == 200
     assert len(init_kwargs) == 1
     assert init_kwargs[0].get("market_data") is fake_market_data
     assert created_instances[0].market_data is fake_market_data
     assert created_instances[0].suggest_calls == 1
-    assert any("ASML.AS" in msg for _, msg in telegram.sent_messages)
-
-
-@pytest.mark.parametrize("background_eval", [False, True])
-@pytest.mark.parametrize("command_text", ["advise", "advise 1500"])
-def test_webhook_advise_sends_ack_typing_and_advice_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-    background_eval: bool,
-    command_text: str,
-) -> None:
-    from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
-
-    class _FakeAdvisor:
-        def __init__(self) -> None:
-            self.calls: list[float | None] = []
-
-        def advise_portfolio(
-            self,
-            *,
-            held_positions: Sequence[Any],
-            watchlist_positions: Sequence[Any],
-            strategy: str,
-            max_position_pct: float,
-            budget_amount: float | None = None,
-        ) -> PortfolioAdvice:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
-            self.calls.append(budget_amount)
-            is_budget = budget_amount is not None
-            return PortfolioAdvice(
-                diagnosis="Portefeuille concentré sur la Tech US.",
-                recommendations=[
-                    PortfolioAdviceItem(
-                        action="ALLEGER",
-                        symbol="AAPL",
-                        name="Apple",
-                        sector="Technology",
-                        allocation_pct=0.0 if is_budget else None,
-                        rationale="Réduire le poids Apple.",
-                    ),
-                    PortfolioAdviceItem(
-                        action="RENFORCER",
-                        symbol="MSFT",
-                        name="Microsoft",
-                        sector="Technology",
-                        allocation_pct=60.0 if is_budget else None,
-                        rationale="Renforcer Microsoft.",
-                    ),
-                    PortfolioAdviceItem(
-                        action="DIVERSIFIER",
-                        symbol="JNJ",
-                        name="Johnson & Johnson",
-                        sector="Healthcare",
-                        allocation_pct=40.0 if is_budget else None,
-                        rationale="Exposition Santé défensive.",
-                    ),
-                ],
-                budget_amount=budget_amount,
-                model="gemini-2.5-flash",
-            )
-
-    monkeypatch.setenv(
-        WEBHOOK_BACKGROUND_EVAL_ENV_VAR,
-        "true" if background_eval else "false",
-    )
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
-    market_data = _FakeMarketDataProvider(
-        {
-            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
-            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
-            "JNJ": StockData(symbol="JNJ", name="Johnson & Johnson", price=150.0, currency="USD"),
-        }
-    )
-    advisor = _FakeAdvisor()
-    telegram = _FakeTelegramClient()
-    secret = "advise-webhook-secret"
-
-    app = create_app(
-        store=store,
-        market_data=market_data,
-        evaluator=_FakeContextEvaluator(),
-        advisor=advisor,
-        telegram_client=telegram,
-        webhook_secret=secret,
-    )
-    client = TestClient(app)
-
-    response = client.post(
-        "/telegram/webhook",
-        headers={TELEGRAM_SECRET_HEADER: secret},
-        json=_telegram_update("1001", command_text, update_id=7901),
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    expected_budget = 1500.0 if command_text == "advise 1500" else None
-    assert advisor.calls == [expected_budget]
-    assert store.save_calls == []
-    assert ("1001", "typing") in telegram.sent_actions
-    assert len(telegram.sent_messages) == 2
-    assert telegram.sent_messages[0] == (
-        "1001",
-        "⏳ Analyse globale du portefeuille et préparation des conseils en cours...",
-    )
-    reply_text = telegram.sent_messages[1][1]
-    assert "Diagnostic : Portefeuille concentré sur la Tech US." in reply_text
-    assert "JNJ" in reply_text
-    if expected_budget is not None:
-        assert "Budget à déployer : 1500.00 EUR" in reply_text
-        assert "900.00 EUR" in reply_text
-        assert "600.00 EUR" in reply_text
+    assert any(idea["symbol"] == "ASML.AS" for idea in response.json()["ideas"])
 
 
 def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
@@ -3531,7 +2571,15 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
         created_instances.append(instance)
         return instance
 
+    from google.oauth2 import id_token
+
+    monkeypatch.setenv("PWA_SESSION_SECRET", "test-pwa-session-secret-0123456789")
     monkeypatch.setattr("portfolio_tracker.web.GeminiStockEvaluator", _fake_gemini_factory)
+    monkeypatch.setattr(
+        id_token,
+        "verify_oauth2_token",
+        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+    )
 
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
     fake_market_data = _FakeMarketDataProvider(
@@ -3541,36 +2589,25 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
             "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
         }
     )
-    telegram = _FakeTelegramClient()
-    secret = "lazy-advisor-single-instance-secret"
 
     app = create_app(
         store=store,
         market_data=fake_market_data,
-        telegram_client=telegram,
-        webhook_secret=secret,
+        google_oauth_client_id="test-client-id",
         ai_cooldown_seconds=0.0,
     )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
 
-    resp_eval = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "eval NVDA", update_id=7910),
-    )
+    resp_eval = client.post("/api/eval/NVDA")
     assert resp_eval.status_code == 200
     assert len(init_kwargs) == 1
 
-    resp_advise = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "advise", update_id=7911),
-    )
+    resp_advise = client.post("/api/advise")
     assert resp_advise.status_code == 200
     assert len(init_kwargs) == 1
     assert created_instances[0].advise_calls == 1
-    assert any("Diagnostic : Portefeuille équilibré" in msg for _, msg in telegram.sent_messages)
+    assert "Portefeuille équilibré" in resp_advise.json()["diagnosis"]
 
 
 def test_resolve_ai_cooldown_seconds_valid_and_invalid(
@@ -3602,457 +2639,13 @@ def test_resolve_ai_cooldown_seconds_valid_and_invalid(
             resolve_ai_cooldown_seconds(invalid_arg)
 
 
-def test_webhook_ai_cooldown_blocks_second_suggest_without_ack() -> None:
-    from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
-
-    class _CountingSuggester:
-        def __init__(self) -> None:
-            self.calls: int = 0
-
-        def suggest_diversification(
-            self,
-            *,
-            held_positions: Sequence[Any],
-            watchlist_positions: Sequence[Any],
-            strategy: str,
-            max_position_pct: float,
-        ) -> DiversificationSuggestions:
-            _ = (held_positions, watchlist_positions, strategy, max_position_pct)
-            self.calls += 1
-            return DiversificationSuggestions(
-                ideas=[
-                    DiversificationIdea(
-                        symbol="JNJ",
-                        name="Johnson & Johnson",
-                        sector="Santé",
-                        rationale="Exposition défensive.",
-                    ),
-                    DiversificationIdea(
-                        symbol="ASML.AS",
-                        name="ASML",
-                        sector="Tech EU",
-                        rationale="Leader lithographie.",
-                    ),
-                    DiversificationIdea(
-                        symbol="MC.PA",
-                        name="LVMH",
-                        sector="Luxe",
-                        rationale="Luxe mondial.",
-                    ),
-                ],
-                model="gemini-test",
-            )
-
-    store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
-    market_data = _FakeMarketDataProvider(
-        {
-            "AAPL": StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
-            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
-        }
-    )
-    suggester = _CountingSuggester()
-    telegram = _FakeTelegramClient()
-    secret = "cooldown-webhook-secret"
-
-    app = create_app(
-        store=store,
-        market_data=market_data,
-        evaluator=_FakeContextEvaluator(),
-        suggester=suggester,
-        telegram_client=telegram,
-        webhook_secret=secret,
-        ai_cooldown_seconds=30.0,
-    )
-    client = TestClient(app)
-    headers = {TELEGRAM_SECRET_HEADER: secret}
-
-    # 1er appel suggest : accusé immédiat + réponse IA.
-    resp1 = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "suggest", update_id=8101),
-    )
-    assert resp1.status_code == 200
-    assert resp1.json() == {"ok": True}
-    assert suggester.calls == 1
-    assert len(telegram.sent_messages) == 2
-    assert telegram.sent_messages[0] == (
-        "1001",
-        "⏳ Recherche de 3 idées de diversification en cours...",
-    )
-    assert "JNJ" in telegram.sent_messages[1][1]
-
-    # 2e appel suggest rapproché sur le même chat_id : bloqué sans accusé "en cours...".
-    resp2 = client.post(
-        "/telegram/webhook",
-        headers=headers,
-        json=_telegram_update("1001", "suggest", update_id=8102),
-    )
-    assert resp2.status_code == 200
-    assert resp2.json() == {"ok": True}
-    assert suggester.calls == 1
-    assert len(telegram.sent_messages) == 3
-    assert telegram.sent_messages[2][0] == "1001"
-    assert "Merci de patienter" in telegram.sent_messages[2][1]
-    assert "en cours..." not in telegram.sent_messages[2][1]
-
-
-def test_webhook_sync_handle_update_unexpected_error_returns_200_and_notifies_user(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _ExplodingHandler:
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            raise RuntimeError("boom-sync-handle-update")
-
-    telegram = _FakeTelegramClient()
-    secret = "super-secret-webhook-sync-1"
-    app = create_app(
-        command_handler=_ExplodingHandler(),
-        telegram_client=telegram,
-        webhook_secret=secret,
-        webhook_background_eval=False,
-    )
-    client = TestClient(app)
-
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        response = client.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "display", update_id=9101),
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert telegram.sent_messages == [("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE)]
-    assert any(
-        "RuntimeError" in record.getMessage() and "1001" in record.getMessage()
-        for record in caplog.records
-    )
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_webhook_sync_handle_prepared_update_unexpected_error_returns_200_and_notifies_user(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _ExplodingPreparedHandler:
-        def prepare_update(self, update: dict[str, Any]) -> tuple[str | None, Any]:
-            _ = update
-            return "⏳ Évaluation en cours pour NVDA...", {"prepared": True}
-
-        def handle_prepared_update(
-            self,
-            update: dict[str, Any],
-            prepared_context: Any,
-        ) -> str | None:
-            _ = (update, prepared_context)
-            raise ValueError("boom-sync-prepared")
-
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            raise AssertionError("handle_update ne doit pas être appelé si prepared_context est fourni")
-
-    telegram = _FakeTelegramClient()
-    secret = "super-secret-webhook-sync-2"
-    app = create_app(
-        command_handler=_ExplodingPreparedHandler(),
-        telegram_client=telegram,
-        webhook_secret=secret,
-        webhook_background_eval=False,
-    )
-    client = TestClient(app)
-
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        response = client.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "eval NVDA", update_id=9102),
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert telegram.sent_messages == [
-        ("1001", "⏳ Évaluation en cours pour NVDA..."),
-        ("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE),
-    ]
-    assert any(
-        "ValueError" in record.getMessage() and "1001" in record.getMessage()
-        for record in caplog.records
-    )
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_webhook_background_eval_unexpected_error_sends_internal_error_message(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _ExplodingBackgroundHandler:
-        def prepare_update(self, update: dict[str, Any]) -> tuple[str | None, Any]:
-            _ = update
-            return "⏳ Analyse du portefeuille en cours...", {"mode": "bg"}
-
-        def handle_prepared_update(
-            self,
-            update: dict[str, Any],
-            prepared_context: Any,
-        ) -> str | None:
-            _ = (update, prepared_context)
-            raise RuntimeError("boom-background-prepared")
-
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            raise AssertionError("handle_update ne doit pas être appelé si prepared_context est fourni")
-
-    telegram = _FakeTelegramClient()
-    secret = "super-secret-webhook-bg-1"
-    app = create_app(
-        command_handler=_ExplodingBackgroundHandler(),
-        telegram_client=telegram,
-        webhook_secret=secret,
-        webhook_background_eval=True,
-    )
-    client = TestClient(app)
-
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        response = client.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "advise 1000", update_id=9103),
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert telegram.sent_actions == [("1001", "typing")]
-    assert telegram.sent_messages == [
-        ("1001", "⏳ Analyse du portefeuille en cours..."),
-        ("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE),
-    ]
-    assert any(
-        "RuntimeError" in record.getMessage() and "1001" in record.getMessage()
-        for record in caplog.records
-    )
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_webhook_background_ack_only_handle_update_error_sends_internal_error_message(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _ExplodingAckOnlyBackgroundHandler:
-        def get_ack_message(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            return "⏳ Évaluation en cours pour AAPL..."
-
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            raise RuntimeError("boom-background-handle-update")
-
-    telegram = _FakeTelegramClient()
-    secret = "super-secret-webhook-bg-2"
-    app = create_app(
-        command_handler=_ExplodingAckOnlyBackgroundHandler(),
-        telegram_client=telegram,
-        webhook_secret=secret,
-        webhook_background_eval=True,
-    )
-    client = TestClient(app)
-
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        response = client.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "eval AAPL", update_id=9104),
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert telegram.sent_actions == [("1001", "typing")]
-    assert telegram.sent_messages == [
-        ("1001", "⏳ Évaluation en cours pour AAPL..."),
-        ("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE),
-    ]
-    assert any(
-        "RuntimeError" in record.getMessage() and "1001" in record.getMessage()
-        for record in caplog.records
-    )
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_webhook_prepare_update_error_falls_back_to_handle_update_without_ack(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _FailingPrepareHandler:
-        def __init__(self, *, fail_handle: bool) -> None:
-            self.fail_handle = fail_handle
-            self.handle_calls: int = 0
-            self.prepared_calls: int = 0
-
-        def prepare_update(self, update: dict[str, Any]) -> tuple[str | None, Any]:
-            _ = update
-            raise RuntimeError("boom-prepare")
-
-        def handle_prepared_update(
-            self,
-            update: dict[str, Any],
-            prepared_context: Any,
-        ) -> str | None:
-            _ = (update, prepared_context)
-            self.prepared_calls += 1
-            return "ne-doit-pas-etre-appele"
-
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            self.handle_calls += 1
-            if self.fail_handle:
-                raise RuntimeError("boom-handle-after-prepare")
-            return "Réponse normale après échec de préparation."
-
-    secret = "super-secret-webhook-prepare"
-
-    # Cas 1 : prepare_update échoue, mais handle_update réussit.
-    handler_ok = _FailingPrepareHandler(fail_handle=False)
-    telegram_ok = _FakeTelegramClient()
-    client_ok = TestClient(
-        create_app(
-            command_handler=handler_ok,
-            telegram_client=telegram_ok,
-            webhook_secret=secret,
-            webhook_background_eval=True,
-        )
-    )
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        resp_ok = client_ok.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "eval NVDA", update_id=9105),
-        )
-
-    assert resp_ok.status_code == 200
-    assert resp_ok.json() == {"ok": True}
-    assert handler_ok.handle_calls == 1
-    assert handler_ok.prepared_calls == 0
-    assert telegram_ok.sent_actions == []
-    assert telegram_ok.sent_messages == [
-        ("1001", "Réponse normale après échec de préparation."),
-    ]
-    assert any("préparation" in record.getMessage() for record in caplog.records)
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-    # Cas 2 : prepare_update échoue et handle_update échoue aussi -> message d'erreur interne.
-    caplog.clear()
-    handler_fail = _FailingPrepareHandler(fail_handle=True)
-    telegram_fail = _FakeTelegramClient()
-    client_fail = TestClient(
-        create_app(
-            command_handler=handler_fail,
-            telegram_client=telegram_fail,
-            webhook_secret=secret,
-            webhook_background_eval=False,
-        )
-    )
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        resp_fail = client_fail.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "eval NVDA", update_id=9106),
-        )
-
-    assert resp_fail.status_code == 200
-    assert resp_fail.json() == {"ok": True}
-    assert handler_fail.handle_calls == 1
-    assert handler_fail.prepared_calls == 0
-    assert telegram_fail.sent_actions == []
-    assert telegram_fail.sent_messages == [("1001", WEBHOOK_INTERNAL_ERROR_MESSAGE)]
-    assert len(caplog.records) >= 2
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_webhook_get_ack_message_error_falls_back_to_handle_update_without_ack(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _FailingAckHandler:
-        def __init__(self) -> None:
-            self.handle_calls: int = 0
-
-        def get_ack_message(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            raise RuntimeError("boom-get-ack")
-
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            self.handle_calls += 1
-            return "Réponse normale après échec get_ack_message."
-
-    handler = _FailingAckHandler()
-    telegram = _FakeTelegramClient()
-    secret = "super-secret-webhook-ack-err"
-    client = TestClient(
-        create_app(
-            command_handler=handler,
-            telegram_client=telegram,
-            webhook_secret=secret,
-            webhook_background_eval=True,
-        )
-    )
-
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        response = client.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json=_telegram_update("1001", "eval MSFT", update_id=9107),
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert handler.handle_calls == 1
-    assert telegram.sent_actions == []
-    assert telegram.sent_messages == [
-        ("1001", "Réponse normale après échec get_ack_message."),
-    ]
-    assert any("préparation" in record.getMessage() for record in caplog.records)
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_webhook_unexpected_error_without_chat_id_does_not_call_send_message(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    class _ExplodingHandler:
-        def handle_update(self, update: dict[str, Any]) -> str | None:
-            _ = update
-            raise RuntimeError("boom-no-chat-id")
-
-    telegram = _FakeTelegramClient()
-    secret = "super-secret-webhook-no-chat"
-    client = TestClient(
-        create_app(
-            command_handler=_ExplodingHandler(),
-            telegram_client=telegram,
-            webhook_secret=secret,
-            webhook_background_eval=False,
-        )
-    )
-
-    with caplog.at_level(logging.ERROR, logger="portfolio_tracker.web"):
-        response = client.post(
-            "/telegram/webhook",
-            headers={TELEGRAM_SECRET_HEADER: secret},
-            json={"update_id": 9108},
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert telegram.sent_messages == []
-    assert telegram.sent_actions == []
-    assert any("RuntimeError" in record.getMessage() for record in caplog.records)
-    assert all(secret not in record.getMessage() for record in caplog.records)
-
-
-def test_refresh_catalog_sends_passive_alerts_with_cooldown_and_isolates_telegram_errors(
+def test_refresh_catalog_evaluates_passive_alerts_with_cooldown(
     tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     profile = PortfolioProfile(
         id="alice",
         name="Alice",
-        telegram_chat_id="1001",
+        email="alice@example.com",
         strategy="Croissance",
         max_position_pct=25.0,
         snapshot=PortfolioSnapshot(
@@ -4096,7 +2689,6 @@ def test_refresh_catalog_sends_passive_alerts_with_cooldown_and_isolates_telegra
                 model="gemini-test",
             )
 
-    telegram = _FakeTelegramClient()
     alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
     secret = "refresh-alerts-secret"
     app = create_app(
@@ -4105,51 +2697,24 @@ def test_refresh_catalog_sends_passive_alerts_with_cooldown_and_isolates_telegra
         alert_state_store=alert_store,
         market_data=market_data,
         evaluator=_UpgradingEvaluator(),
-        telegram_client=telegram,
         monthly_job_secret=secret,
     )
     client = TestClient(app)
 
-    # 1er run : alerte groupée envoyée (PRICE_DROP, SCORE_SURGE, VERDICT_UPGRADE)
+    # 1er run : alertes évaluées et persistées (PRICE_DROP, SCORE_SURGE, VERDICT_UPGRADE)
     resp1 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
     assert resp1.status_code == 200
     body1 = resp1.json()
-    assert body1["alerts"]["sent"] == 3
+    assert body1["alerts"]["triggered"] == 3
+    assert body1["alerts"]["sent"] == 0
     assert body1["alerts"]["errors"] == []
-    assert len(telegram.sent_messages) == 1
-    assert telegram.sent_messages[0][0] == "1001"
-    assert "🔔 Alertes portefeuille — Alice" in telegram.sent_messages[0][1]
 
-    # 2e run immédiat : cooldown actif -> aucun nouveau message envoyé
+    # 2e run immédiat : cooldown actif -> aucune nouvelle alerte déclenchée
     resp2 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
     assert resp2.status_code == 200
-    assert len(telegram.sent_messages) == 1
-
-    # Panne Telegram : isolée (log WARNING + bilan JSON sans faire échouer le job)
-    class _FailingTelegramClient(_FakeTelegramClient):
-        def send_message(self, chat_id: str, text: str) -> list[dict[str, Any]]:
-            _ = (chat_id, text)
-            raise TelegramError("Telegram 503")
-
-    failing_app = create_app(
-        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
-        catalog_store=catalog_store,
-        alert_state_store=JsonAlertStateStore(directory=tmp_path / "alerts-fail"),
-        market_data=market_data,
-        evaluator=_UpgradingEvaluator(),
-        telegram_client=_FailingTelegramClient(),
-        monthly_job_secret=secret,
-    )
-    with caplog.at_level(logging.WARNING, logger="portfolio_tracker.web"):
-        resp3 = TestClient(failing_app).post(
-            "/jobs/refresh-catalog",
-            headers={MONTHLY_JOB_SECRET_HEADER: secret},
-        )
-    assert resp3.status_code == 200
-    body3 = resp3.json()
-    assert body3["status"] == "ok"
-    assert body3["alerts"]["errors"] == ["alice: échec d'envoi des alertes"]
-    assert any("Échec d'envoi des alertes passives" in r.getMessage() for r in caplog.records)
+    body2 = resp2.json()
+    assert body2["alerts"]["triggered"] == 0
+    assert body2["alerts"]["sent"] == 0
 
 
 def test_spa_frontend_not_mounted_when_directory_absent(
@@ -4179,7 +2744,6 @@ def test_spa_frontend_mounts_assets_and_fallback_without_shadowing_backend_route
     monkeypatch.setenv("PORTFOLIO_FRONTEND_DIR", str(dist_dir))
     app = create_app(
         store=_FakePortfolioStore(PreferencesConfig(profiles=[])),
-        webhook_secret="tg-secret",
         monthly_job_secret="job-secret",
     )
     client = TestClient(app)
@@ -4202,7 +2766,6 @@ def test_spa_frontend_mounts_assets_and_fallback_without_shadowing_backend_route
     assert client.get("/health").json() == {"status": "ok"}
     assert client.get("/api/me").status_code == 401
     assert client.get("/api/unknown-endpoint").status_code in (401, 404)
-    assert client.post("/telegram/webhook", json={"update_id": 1}).status_code in (401, 403)
     assert client.post("/jobs/monthly-run").status_code in (401, 403)
 
 

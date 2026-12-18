@@ -59,7 +59,7 @@ def multi_profile_payload() -> dict[str, object]:
             {
                 "id": "sacha",
                 "name": "Sacha",
-                "telegram_chat_id": "100001",
+                "email": "sacha@example.com",
                 "strategy": "Croissance tech et qualité long terme",
                 "max_position_pct": 25.0,
                 "snapshot": {
@@ -75,7 +75,7 @@ def multi_profile_payload() -> dict[str, object]:
             {
                 "id": "alex",
                 "name": "Alex",
-                "telegram_chat_id": "100002",
+                "email": "alex@example.com",
                 "strategy": "Rendement et valeurs défensives",
                 "max_position_pct": 30.0,
                 "snapshot": {
@@ -201,7 +201,7 @@ def test_portfolio_profile_migrates_legacy_watchlist_into_snapshot_positions() -
         {
             "id": "sacha",
             "name": "Sacha",
-            "telegram_chat_id": "12345",
+            "email": "sacha@example.com",
             "strategy": "Croissance",
             "watchlist": [" nvda ", "aapl", "NVDA", "msft", " AAPL"],
         }
@@ -218,7 +218,7 @@ def test_portfolio_profile_migrates_legacy_watchlist_into_snapshot_positions() -
         {
             "id": "sacha",
             "name": "Sacha",
-            "telegram_chat_id": "12345",
+            "email": "sacha@example.com",
             "strategy": "Croissance",
             "watchlist": ["nvda", " MSFT ", "NVDA", "asml"],
             "snapshot": {
@@ -248,7 +248,7 @@ def test_portfolio_profile_migrates_legacy_watchlist_into_snapshot_positions() -
         {
             "id": "sacha",
             "name": "Sacha",
-            "telegram_chat_id": "12345",
+            "email": "sacha@example.com",
             "strategy": "Croissance",
             "watchlist": ["NVDA", "asml"],
             "snapshot": existing_snapshot,
@@ -264,7 +264,7 @@ def test_portfolio_profile_migrates_legacy_watchlist_into_snapshot_positions() -
         {
             "id": "sacha",
             "name": "Sacha",
-            "telegram_chat_id": "12345",
+            "email": "sacha@example.com",
             "strategy": "Croissance",
             "watchlist": None,
         }
@@ -280,8 +280,8 @@ def test_portfolio_profile_migrates_legacy_watchlist_into_snapshot_positions() -
         {"id": "   "},
         {"name": ""},
         {"name": "  "},
-        {"telegram_chat_id": ""},
-        {"telegram_chat_id": "   "},
+        {"email": ""},
+        {"email": "not-an-email"},
         {"strategy": ""},
         {"strategy": "\t\n"},
         {"max_position_pct": 0},
@@ -298,7 +298,7 @@ def test_portfolio_profile_rejects_invalid_fields(field_overrides: dict[str, obj
     base: dict[str, object] = {
         "id": "sacha",
         "name": "Sacha",
-        "telegram_chat_id": "12345",
+        "email": "sacha@example.com",
         "strategy": "Croissance",
         "max_position_pct": 25.0,
     }
@@ -311,7 +311,7 @@ def test_portfolio_profile_accepts_max_position_pct_boundary_100() -> None:
     profile = PortfolioProfile(
         id="concentrated",
         name="Concentrated",
-        telegram_chat_id="999",
+        email="concentrated@example.com",
         strategy="Conviction",
         max_position_pct=100.0,
     )
@@ -335,7 +335,7 @@ def test_portfolio_profile_normalizes_base_currency(
     profile = PortfolioProfile(
         id="sacha",
         name="Sacha",
-        telegram_chat_id="12345",
+        email="sacha@example.com",
         strategy="Croissance",
         base_currency=raw_base_currency,
     )
@@ -349,38 +349,38 @@ def test_portfolio_profile_rejects_non_string_base_currency(bad_base_currency: o
             {
                 "id": "sacha",
                 "name": "Sacha",
-                "telegram_chat_id": "12345",
+                "email": "sacha@example.com",
                 "strategy": "Croissance",
                 "base_currency": bad_base_currency,
             }
         )
 
 
-def test_preferences_config_rejects_duplicate_ids_and_chat_ids() -> None:
+def test_preferences_config_rejects_duplicate_ids_and_emails() -> None:
     p1 = PortfolioProfile(
         id="sacha",
         name="Sacha",
-        telegram_chat_id="111",
+        email="sacha@example.com",
         strategy="Tech",
     )
     p2_dup_id = PortfolioProfile(
         id="sacha",
         name="Autre",
-        telegram_chat_id="222",
+        email="autre@example.com",
         strategy="Value",
     )
-    p2_dup_chat = PortfolioProfile(
+    p2_dup_email = PortfolioProfile(
         id="autre",
         name="Autre",
-        telegram_chat_id="111",
+        email="SACHA@example.com",
         strategy="Value",
     )
 
     with pytest.raises(ValidationError, match="Identifiant de profil en doublon"):
         PreferencesConfig(profiles=[p1, p2_dup_id])
 
-    with pytest.raises(ValidationError, match="telegram_chat_id en doublon"):
-        PreferencesConfig(profiles=[p1, p2_dup_chat])
+    with pytest.raises(ValidationError):
+        PreferencesConfig(profiles=[p1, p2_dup_email])
 
 
 def test_preferences_config_validates_complete_multi_profile_fixture(
@@ -404,7 +404,7 @@ def test_valuate_portfolio_computes_exact_weights_sorting_and_max_weight_flag() 
     profile = PortfolioProfile(
         id="sacha",
         name="Sacha",
-        telegram_chat_id="100001",
+        email="sacha@example.com",
         strategy="Croissance",
         max_position_pct=25.0,
         snapshot=PortfolioSnapshot(
@@ -673,7 +673,7 @@ def test_valuate_portfolio_applies_profile_base_currency() -> None:
     profile = PortfolioProfile(
         id="sacha",
         name="Sacha",
-        telegram_chat_id="100001",
+        email="sacha@example.com",
         strategy="Croissance",
         base_currency=" usd ",
         snapshot=PortfolioSnapshot(
@@ -805,7 +805,7 @@ def test_valuate_portfolio_multi_currency_pence_with_explicit_fx_rates() -> None
     profile = PortfolioProfile(
         id="sacha-uk",
         name="Sacha",
-        telegram_chat_id="100001",
+        email="sacha-uk@example.com",
         strategy="Qualité Europe",
         base_currency="EUR",
         snapshot=PortfolioSnapshot(
@@ -918,7 +918,7 @@ def test_json_store_uses_env_var_path(
             PortfolioProfile(
                 id="sacha",
                 name="Sacha",
-                telegram_chat_id="12345",
+                email="sacha@example.com",
                 strategy="Tech",
             )
         ]
@@ -932,20 +932,20 @@ def test_json_store_uses_env_var_path(
     "raw_content",
     [
         "{invalid json",
-        '{"profiles": [{"id": "a", "name": "A", "telegram_chat_id": "1", "strategy": "S", "max_position_pct": NaN}]}',
+        '{"profiles": [{"id": "a", "name": "A", "email": "a@example.com", "strategy": "S", "max_position_pct": NaN}]}',
         json.dumps(
             {
                 "profiles": [
                     {
                         "id": "dup",
                         "name": "A",
-                        "telegram_chat_id": "1",
+                        "email": "a@example.com",
                         "strategy": "S",
                     },
                     {
                         "id": "dup",
                         "name": "B",
-                        "telegram_chat_id": "2",
+                        "email": "b@example.com",
                         "strategy": "S",
                     },
                 ]
@@ -993,7 +993,7 @@ def test_json_store_thread_safe_concurrent_reads_and_writes(tmp_path: Path) -> N
                 PortfolioProfile(
                     id="sacha",
                     name="Sacha",
-                    telegram_chat_id="100001",
+                    email="sacha@example.com",
                     strategy="Croissance",
                     snapshot=PortfolioSnapshot(
                         updated_at=datetime(2026, 12, 10, 20, 0, tzinfo=UTC),

@@ -42,10 +42,10 @@ export default defineConfig({
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//, /^\/telegram\//, /^\/jobs\//, /^\/health$/],
+        navigateFallbackDenylist: [/^\/api\//, /^\/jobs\//, /^\/health$/],
         runtimeCaching: [
           {
-            urlPattern: /^\/(api|telegram|jobs)\/.*/i,
+            urlPattern: /^\/(api|jobs)\/.*/i,
             handler: 'NetworkOnly',
           },
           {

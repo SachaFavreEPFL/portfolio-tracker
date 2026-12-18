@@ -113,9 +113,9 @@ export const Navigation: React.FC<NavigationProps> = ({
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Navigation principale"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur border-t border-slate-200 dark:border-white/[0.08] pb-[env(safe-area-inset-bottom)]"
+        className="md:hidden fixed bottom-0 left-0 right-0 w-full max-w-full z-30 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur border-t border-slate-200 dark:border-white/[0.08] pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-4 h-16">
+        <div className="grid grid-cols-4 h-16 w-full min-w-0">
           {TABS.map(({ id, shortLabel, icon: Icon }) => {
             const active = activeTab === id;
             const disabled = !isAuthenticated && id !== 'profile';
@@ -125,7 +125,7 @@ export const Navigation: React.FC<NavigationProps> = ({
                 type="button"
                 disabled={disabled}
                 onClick={() => onSelectTab(id)}
-                className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+                className={`flex flex-col items-center justify-center gap-1 min-w-0 text-[11px] font-medium transition-colors ${
                   active
                     ? 'text-[#6366F1]'
                     : disabled
@@ -133,8 +133,8 @@ export const Navigation: React.FC<NavigationProps> = ({
                       : 'text-slate-500 dark:text-[#94A3B8]'
                 }`}
               >
-                <Icon className="w-5 h-5" />
-                <span>{shortLabel}</span>
+                <Icon className="w-5 h-5 shrink-0" />
+                <span className="truncate max-w-full px-1">{shortLabel}</span>
               </button>
             );
           })}

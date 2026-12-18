@@ -376,20 +376,21 @@ def test_stock_advisor_protocol_compatible_with_gemini_evaluator() -> None:
     assert hasattr(evaluator, "advise_portfolio")
 
 
-def test_portfolio_profile_email_and_telegram_backward_compatibility() -> None:
-    # Rétrocompatibilité : un preferences.json historique sans clé "email" reste valide
+def test_portfolio_profile_email_required_and_ignores_legacy_telegram_chat_id() -> None:
+    # Rétrocompatibilité : un preferences.json historique contenant telegram_chat_id l'ignore
     legacy = PortfolioProfile.model_validate(
         {
             "id": "alice",
             "name": "Alice",
+            "email": "Alice@Example.COM",
             "telegram_chat_id": "1001",
             "strategy": "Croissance long terme",
         }
     )
-    assert legacy.email is None
-    assert legacy.telegram_chat_id == "1001"
+    assert legacy.email == "alice@example.com"
+    assert not hasattr(legacy, "telegram_chat_id")
 
-    # Profil PWA pur sans telegram_chat_id, avec normalisation d'e-mail
+    # Profil PWA avec normalisation d'e-mail
     pwa_profile = PortfolioProfile(
         id="bob-pwa",
         name="Bob",
@@ -397,36 +398,27 @@ def test_portfolio_profile_email_and_telegram_backward_compatibility() -> None:
         strategy="Rendement et valeur",
     )
     assert pwa_profile.email == "bob.dupont@example.com"
-    assert pwa_profile.telegram_chat_id is None
-
-    # Profil mixte (e-mail + Telegram liés)
-    linked = PortfolioProfile(
-        id="carol",
-        name="Carol",
-        email="carol@example.com",
-        telegram_chat_id="2002",
-        strategy="Équilibré",
-    )
-    assert linked.email == "carol@example.com"
-    assert linked.telegram_chat_id == "2002"
 
 
-def test_portfolio_profile_requires_email_or_telegram_and_validates_email() -> None:
-    # Au moins un canal (email ou telegram_chat_id) est obligatoire
+def test_portfolio_profile_requires_valid_email() -> None:
+    # L'e-mail est obligatoire
     with pytest.raises(ValidationError):
-        PortfolioProfile(
-            id="nobody",
-            name="Nobody",
-            strategy="Croissance",
+        PortfolioProfile.model_validate(
+            {
+                "id": "nobody",
+                "name": "Nobody",
+                "strategy": "Croissance",
+            }
         )
 
     with pytest.raises(ValidationError):
-        PortfolioProfile(
-            id="nobody-none",
-            name="Nobody",
-            email=None,
-            telegram_chat_id=None,
-            strategy="Croissance",
+        PortfolioProfile.model_validate(
+            {
+                "id": "nobody-none",
+                "name": "Nobody",
+                "email": None,
+                "strategy": "Croissance",
+            }
         )
 
     # E-mails invalides rejetés
@@ -440,17 +432,7 @@ def test_portfolio_profile_requires_email_or_telegram_and_validates_email() -> N
             )
 
 
-def test_preferences_config_enforces_email_and_telegram_uniqueness_when_present() -> None:
-    # Plusieurs profils sans e-mail (Telegram uniquement) sont autorisés
-    cfg_legacy = PreferencesConfig(
-        profiles=[
-            PortfolioProfile(id="p1", name="P1", telegram_chat_id="101", strategy="S1"),
-            PortfolioProfile(id="p2", name="P2", telegram_chat_id="102", strategy="S2"),
-        ]
-    )
-    assert len(cfg_legacy.profiles) == 2
-
-    # Plusieurs profils sans telegram_chat_id (PWA uniquement) sont autorisés
+def test_preferences_config_enforces_email_uniqueness() -> None:
     cfg_pwa = PreferencesConfig(
         profiles=[
             PortfolioProfile(id="p1", name="P1", email="a@example.com", strategy="S1"),
@@ -465,20 +447,5 @@ def test_preferences_config_enforces_email_and_telegram_uniqueness_when_present(
             profiles=[
                 PortfolioProfile(id="p1", name="P1", email="alice@example.com", strategy="S1"),
                 PortfolioProfile(id="p2", name="P2", email="  ALICE@EXAMPLE.COM ", strategy="S2"),
-            ]
-        )
-
-    # Doublon de telegram_chat_id non nul rejeté
-    with pytest.raises(ValidationError):
-        PreferencesConfig(
-            profiles=[
-                PortfolioProfile(id="p1", name="P1", telegram_chat_id="999", strategy="S1"),
-                PortfolioProfile(
-                    id="p2",
-                    name="P2",
-                    email="p2@example.com",
-                    telegram_chat_id="999",
-                    strategy="S2",
-                ),
             ]
         )

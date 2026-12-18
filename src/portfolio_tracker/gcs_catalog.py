@@ -9,7 +9,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from portfolio_tracker.contracts import CatalogEntry, StockCatalogStore, normalize_symbol
+from portfolio_tracker.contracts import (
+    CatalogEntry,
+    StockCatalogStore,
+    StockData,
+    merge_catalog_market_data,
+    normalize_symbol,
+)
 from portfolio_tracker.firestore_store import (
     FirestoreCatalogStore,
     resolve_firestore_project_id,
@@ -17,9 +23,11 @@ from portfolio_tracker.firestore_store import (
 from portfolio_tracker.gcs_store import (
     CLOUD_RUN_SERVICE_ENV_VAR,
     GCS_BUCKET_ENV_VAR,
+    GcsPreconditionError,
     GcsStoreError,
     GoogleAPIError,
     NotFound,
+    PreconditionFailed,
     _build_default_storage_client,
     _reject_non_finite_json_constant,
     _require_non_empty_name,
@@ -80,10 +88,13 @@ def is_catalog_entry_fresh(
     now: datetime,
     max_age: timedelta,
 ) -> bool:
-    """Retourne True si l'entrée catalogue est fraîche (0 <= now - updated_at < max_age)."""
+    """Retourne True si l'entrée catalogue contient une évaluation IA fraîche."""
     if max_age <= timedelta(0):
         raise ValueError("max_age doit être strictement positif.")
-    age = _to_utc(now) - _to_utc(entry.updated_at)
+    if entry.evaluation is None:
+        return False
+    eval_timestamp = entry.evaluation_updated_at or entry.updated_at
+    age = _to_utc(now) - _to_utc(eval_timestamp)
     return timedelta(0) <= age < max_age
 
 
@@ -154,6 +165,8 @@ class JsonCatalogStore(StockCatalogStore):
 
     def __init__(self, directory: Path | None = None) -> None:
         self._directory = directory if directory is not None else _resolve_default_catalog_dir()
+        # Verrou réentrant intra-processus pour sérialiser les lectures-modifications-écritures.
+        self._lock = threading.RLock()
 
     @property
     def directory(self) -> Path:
@@ -182,43 +195,60 @@ class JsonCatalogStore(StockCatalogStore):
         return _deserialize_entry(raw, source=str(path), error_cls=JsonStoreError)
 
     def save_entry(self, entry: CatalogEntry) -> None:
-        path = self._entry_path(entry.symbol)
-        payload = _serialize_entry(entry, error_cls=JsonStoreError)
+        with self._lock:
+            path = self._entry_path(entry.symbol)
+            payload = _serialize_entry(entry, error_cls=JsonStoreError)
 
-        tmp_path: str | None = None
-        try:
-            self._directory.mkdir(parents=True, exist_ok=True)
-            # Écriture dans un fichier temporaire du même dossier puis remplacement atomique.
-            fd, tmp_path = tempfile.mkstemp(
-                dir=self._directory,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(tmp_path, path)
-            tmp_path = None
-        except OSError as exc:
-            raise JsonStoreError(
-                f"Impossible d'enregistrer l'entrée de catalogue {path} : {exc}"
-            ) from exc
-        finally:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+            tmp_path: str | None = None
+            try:
+                self._directory.mkdir(parents=True, exist_ok=True)
+                # Écriture dans un fichier temporaire du même dossier puis remplacement atomique.
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=self._directory,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                os.replace(tmp_path, path)
+                tmp_path = None
+            except OSError as exc:
+                raise JsonStoreError(
+                    f"Impossible d'enregistrer l'entrée de catalogue {path} : {exc}"
+                ) from exc
+            finally:
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+    def update_market_data(
+        self,
+        stock: StockData,
+        *,
+        updated_at: datetime | None = None,
+    ) -> CatalogEntry:
+        """Met à jour les données marché d'un titre sous verrou en préservant l'évaluation."""
+        normalized = _validate_catalog_symbol(stock.symbol)
+        now_utc = _to_utc(updated_at) if updated_at is not None else datetime.now(UTC)
+        with self._lock:
+            existing = self.get_entry(normalized)
+            entry = merge_catalog_market_data(existing, stock, updated_at=now_utc)
+            self.save_entry(entry)
+            return entry
 
     def delete_entry(self, symbol: str) -> None:
-        path = self._entry_path(symbol)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return
-        except OSError as exc:
-            raise JsonStoreError(
-                f"Impossible de supprimer l'entrée de catalogue {path} : {exc}"
-            ) from exc
+        with self._lock:
+            path = self._entry_path(symbol)
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise JsonStoreError(
+                    f"Impossible de supprimer l'entrée de catalogue {path} : {exc}"
+                ) from exc
 
     def list_symbols(self) -> set[str]:
         if not self._directory.exists():
@@ -342,6 +372,81 @@ class GcsCatalogStore(StockCatalogStore):
             ) from exc
         except Exception as exc:
             raise GcsStoreError(f"Impossible d'enregistrer {uri} : {exc}") from exc
+
+    def update_market_data(
+        self,
+        stock: StockData,
+        *,
+        updated_at: datetime | None = None,
+    ) -> CatalogEntry:
+        """Met à jour les données marché via CAS optimiste (if_generation_match) sur GCS."""
+        normalized = _validate_catalog_symbol(stock.symbol)
+        now_utc = _to_utc(updated_at) if updated_at is not None else datetime.now(UTC)
+        object_name = self._object_name(normalized)
+        uri = self._uri(object_name)
+        max_attempts = 5
+
+        for attempt in range(max_attempts):
+            blob = self._get_blob(object_name)
+            generation: int | None = None
+            existing: CatalogEntry | None = None
+            try:
+                if hasattr(blob, "reload"):
+                    blob.reload()
+                    raw_gen = getattr(blob, "generation", None)
+                    if (
+                        isinstance(raw_gen, int)
+                        and not isinstance(raw_gen, bool)
+                        and raw_gen >= 0
+                    ):
+                        generation = raw_gen
+                download_kwargs: dict[str, Any] = {"encoding": "utf-8"}
+                if generation is not None:
+                    download_kwargs["if_generation_match"] = generation
+                raw = blob.download_as_text(**download_kwargs)
+                existing = _deserialize_entry(raw, source=uri, error_cls=GcsStoreError)
+            except NotFound:
+                generation = 0
+                existing = None
+            except PreconditionFailed as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise GcsPreconditionError(
+                    f"Conflit de version (HTTP 412) lors de la lecture de {uri} : {exc}"
+                ) from exc
+            except GcsStoreError:
+                raise
+            except GoogleAPIError as exc:
+                raise GcsStoreError(
+                    f"Erreur Google Cloud Storage lors de la lecture de {uri} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise GcsStoreError(f"Impossible de lire {uri} : {exc}") from exc
+
+            entry = merge_catalog_market_data(existing, stock, updated_at=now_utc)
+            payload = _serialize_entry(entry, error_cls=GcsStoreError)
+            upload_kwargs: dict[str, Any] = {"content_type": "application/json"}
+            if generation is not None:
+                upload_kwargs["if_generation_match"] = generation
+            try:
+                blob.upload_from_string(payload, **upload_kwargs)
+                return entry
+            except PreconditionFailed as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise GcsPreconditionError(
+                    f"Conflit de version (HTTP 412) lors de l'écriture de {uri} : {exc}"
+                ) from exc
+            except GcsStoreError:
+                raise
+            except GoogleAPIError as exc:
+                raise GcsStoreError(
+                    f"Erreur Google Cloud Storage lors de l'écriture de {uri} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise GcsStoreError(f"Impossible d'enregistrer {uri} : {exc}") from exc
+
+        raise GcsPreconditionError(f"Conflit de version persistant sur {uri}.")
 
     def delete_entry(self, symbol: str) -> None:
         object_name = self._object_name(symbol)

@@ -198,6 +198,7 @@ def test_catalog_entry_valid_creation_and_symbol_normalization() -> None:
 
     assert entry.symbol == "BRK.B"
     assert entry.stock.symbol == "BRK.B"
+    assert entry.evaluation is not None
     assert entry.evaluation.score == 82
     assert entry.updated_at == datetime(2026, 4, 10, 8, 0, tzinfo=UTC)
 
