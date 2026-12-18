@@ -30,6 +30,19 @@ export class ApiError extends Error {
   }
 }
 
+type UnauthorizedHandler = () => void;
+
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+const UNAUTHORIZED_IGNORED_PATHS = new Set([
+  '/api/auth/google',
+  '/api/auth/register',
+]);
+
+export function setOnUnauthorized(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
@@ -38,11 +51,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const response = await fetch(path, {
     ...options,
-    credentials: 'same-origin',
+    credentials: 'include',
     headers,
   });
 
   if (!response.ok) {
+    if (response.status === 401 && !UNAUTHORIZED_IGNORED_PATHS.has(path)) {
+      unauthorizedHandler?.();
+    }
     let detail = `Erreur HTTP ${response.status}`;
     try {
       const payload = (await response.json()) as { detail?: string; message?: string };

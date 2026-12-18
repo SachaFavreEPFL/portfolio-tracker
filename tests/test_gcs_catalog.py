@@ -33,9 +33,11 @@ from portfolio_tracker.gcs_catalog import (
 from portfolio_tracker.gcs_store import (
     CLOUD_RUN_SERVICE_ENV_VAR,
     GCS_BUCKET_ENV_VAR,
+    GcsPreconditionError,
     GcsStoreError,
     GoogleAPIError,
     NotFound,
+    PreconditionFailed,
 )
 from portfolio_tracker.json_store import JsonStoreError
 
@@ -930,3 +932,54 @@ def test_is_catalog_entry_fresh_rejects_non_positive_max_age(bad_max_age: timede
 
     with pytest.raises(ValueError, match="max_age"):
         is_catalog_entry_fresh(entry, now=now, max_age=bad_max_age)
+
+
+def test_gcs_catalog_store_save_entry_cas_conflict_retries_and_raises_precondition_error() -> None:
+    class _CasBlob:
+        def __init__(self, generations: list[int], fail_count: int) -> None:
+            self._generations = generations
+            self._fail_count = fail_count
+            self.generation: int | None = None
+            self.upload_generations: list[int | None] = []
+            self.reload_calls = 0
+
+        def reload(self) -> None:
+            idx = min(self.reload_calls, len(self._generations) - 1)
+            self.generation = self._generations[idx]
+            self.reload_calls += 1
+
+        def upload_from_string(
+            self,
+            data: str,
+            *,
+            content_type: str | None = None,
+            if_generation_match: int | None = None,
+        ) -> None:
+            del data, content_type
+            self.upload_generations.append(if_generation_match)
+            if len(self.upload_generations) <= self._fail_count:
+                raise PreconditionFailed("412 generation mismatch")
+
+    class _CasBucket:
+        def __init__(self, blob: _CasBlob) -> None:
+            self._blob = blob
+
+        def blob(self, object_name: str) -> _CasBlob:
+            assert object_name == "catalog/AAPL.json"
+            return self._blob
+
+    # 1er essai en conflit (412) puis succès au 2e essai avec la nouvelle génération
+    retry_blob = _CasBlob(generations=[10, 11], fail_count=1)
+    retry_store = GcsCatalogStore("portfolio-bucket", client=_FakeClient(_CasBucket(retry_blob)))  # type: ignore[arg-type]
+    retry_store.save_entry(_sample_entry("AAPL"))
+    assert retry_blob.upload_generations == [10, 11]
+    assert retry_blob.reload_calls == 2
+
+    # 5 conflits consécutifs -> lève GcsPreconditionError
+    exhausted_blob = _CasBlob(generations=[20, 21, 22, 23, 24], fail_count=5)
+    exhausted_store = GcsCatalogStore(
+        "portfolio-bucket", client=_FakeClient(_CasBucket(exhausted_blob))  # type: ignore[arg-type]
+    )
+    with pytest.raises(GcsPreconditionError, match="Conflit de version"):
+        exhausted_store.save_entry(_sample_entry("AAPL"))
+    assert exhausted_blob.upload_generations == [20, 21, 22, 23, 24]

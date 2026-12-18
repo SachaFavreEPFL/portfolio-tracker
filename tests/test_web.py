@@ -2538,6 +2538,7 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
             max_position_pct: float,
             budget_amount: float | None = None,
             include_etfs: bool = True,
+            account_type: str = "CTO_PEA",
         ) -> PortfolioAdvice:
             _ = (
                 held_positions,
@@ -2546,6 +2547,7 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
                 max_position_pct,
                 budget_amount,
                 include_etfs,
+                account_type,
             )
             self.advise_calls += 1
             return PortfolioAdvice(

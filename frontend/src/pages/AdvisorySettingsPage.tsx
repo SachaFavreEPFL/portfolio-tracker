@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Compass, Lightbulb, LogOut, Save, Settings, ShoppingCart } from 'lucide-react';
+import { Bell, Compass, Lightbulb, LogOut, Save, Settings, ShoppingCart, TrendingDown } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import type {
+  AccountType,
   AlertSettings,
   DiversificationSuggestions,
   PortfolioAdvice,
@@ -53,16 +54,17 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   // AlertSettings
   const [alerts, setAlerts] = useState<AlertSettings>(profile.alerts);
   const [alertsSaving, setAlertsSaving] = useState(false);
-  const [alertsMsg, setAlertsMsg] = useState<string | null>(null);
+  const [alertsMsg, setAlertsMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // Profile / Strategy
   const [name, setName] = useState(profile.name);
   const [strategy, setStrategy] = useState(profile.strategy);
   const [maxPosPct, setMaxPosPct] = useState(String(profile.max_position_pct));
   const [baseCurrency, setBaseCurrency] = useState(profile.base_currency ?? 'EUR');
+  const [accountType, setAccountType] = useState<AccountType>(profile.account_type ?? 'CTO_PEA');
   const [includeEtfs, setIncludeEtfs] = useState(profile.include_etfs ?? true);
   const [profileSaving, setProfileSaving] = useState(false);
-  const [profileMsg, setProfileMsg] = useState<string | null>(null);
+  const [profileMsg, setProfileMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     setAlerts(profile.alerts);
@@ -70,6 +72,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     setStrategy(profile.strategy);
     setMaxPosPct(String(profile.max_position_pct));
     setBaseCurrency(profile.base_currency ?? 'EUR');
+    setAccountType(profile.account_type ?? 'CTO_PEA');
     setIncludeEtfs(profile.include_etfs ?? true);
   }, [profile]);
 
@@ -120,11 +123,12 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       const updated = await api.updateAlerts(alerts);
       setAlerts(updated);
       onProfileUpdated({ ...profile, alerts: updated });
-      setAlertsMsg('Paramètres d’alertes enregistrés.');
+      setAlertsMsg({ type: 'ok', text: 'Paramètres d’alertes enregistrés.' });
     } catch (err) {
-      setAlertsMsg(
-        err instanceof ApiError ? err.message : 'Erreur lors de la sauvegarde.',
-      );
+      setAlertsMsg({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Erreur lors de la sauvegarde.',
+      });
     } finally {
       setAlertsSaving(false);
     }
@@ -140,14 +144,16 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         strategy: strategy.trim(),
         max_position_pct: Number(maxPosPct),
         base_currency: baseCurrency.trim() || null,
+        account_type: accountType,
         include_etfs: includeEtfs,
       });
       onProfileUpdated(updated);
-      setProfileMsg('Profil et stratégie mis à jour.');
+      setProfileMsg({ type: 'ok', text: 'Profil et stratégie mis à jour.' });
     } catch (err) {
-      setProfileMsg(
-        err instanceof ApiError ? err.message : 'Erreur lors de la mise à jour.',
-      );
+      setProfileMsg({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Erreur lors de la mise à jour.',
+      });
     } finally {
       setProfileSaving(false);
     }
@@ -326,17 +332,31 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                           {rec.allocation_pct.toFixed(1)} % du budget
                         </span>
                       )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onSelectSymbol(rec.symbol, { intent: 'buy' });
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
-                      >
-                        <ShoppingCart className="w-3.5 h-3.5" />
-                        Acheter
-                      </button>
+                      {rec.action === 'ALLEGER' || rec.action === 'VENDRE' ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectSymbol(rec.symbol);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold transition-colors"
+                        >
+                          <TrendingDown className="w-3.5 h-3.5" />
+                          {rec.action === 'VENDRE' ? 'Vendre' : 'Alléger'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectSymbol(rec.symbol, { intent: 'buy' });
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
+                        >
+                          <ShoppingCart className="w-3.5 h-3.5" />
+                          Acheter
+                        </button>
+                      )}
                     </div>
                   </div>
                   <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
@@ -425,7 +445,15 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             </div>
           </div>
 
-          {alertsMsg && <p className="text-xs text-[#10B981]">{alertsMsg}</p>}
+          {alertsMsg && (
+            <p
+              className={`text-xs ${
+                alertsMsg.type === 'error' ? 'text-[#EF4444]' : 'text-[#10B981]'
+              }`}
+            >
+              {alertsMsg.text}
+            </p>
+          )}
 
           <button
             type="submit"
@@ -503,6 +531,21 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             </div>
           </div>
 
+          <div>
+            <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+              Type de compte
+            </label>
+            <select
+              value={accountType}
+              onChange={(e) => setAccountType(e.target.value as AccountType)}
+              className="input-surface w-full px-3 py-2 text-sm"
+            >
+              <option value="CTO_PEA">CTO &amp; PEA (Les deux)</option>
+              <option value="PEA">PEA uniquement</option>
+              <option value="CTO">CTO uniquement</option>
+            </select>
+          </div>
+
           <label className="flex items-center justify-between gap-3 text-sm cursor-pointer">
             <span>Inclure des propositions d&apos;ETF (diversification)</span>
             <input
@@ -513,7 +556,15 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             />
           </label>
 
-          {profileMsg && <p className="text-xs text-[#10B981]">{profileMsg}</p>}
+          {profileMsg && (
+            <p
+              className={`text-xs ${
+                profileMsg.type === 'error' ? 'text-[#EF4444]' : 'text-[#10B981]'
+              }`}
+            >
+              {profileMsg.text}
+            </p>
+          )}
 
           <button
             type="submit"

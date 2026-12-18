@@ -30,6 +30,7 @@ export interface AckAlertsResponse {
 }
 
 export type QuoteType = 'EQUITY' | 'ETF';
+export type AccountType = 'CTO' | 'PEA' | 'CTO_PEA';
 
 export interface ProfileOut {
   id: string;
@@ -38,6 +39,7 @@ export interface ProfileOut {
   strategy: string;
   max_position_pct: number;
   base_currency: string | null;
+  account_type: AccountType;
   include_etfs: boolean;
   alerts: AlertSettings;
 }
@@ -58,6 +60,7 @@ export interface RegisterRequest {
   strategy: string;
   max_position_pct: number;
   base_currency: string | null;
+  account_type?: AccountType;
   include_etfs: boolean;
   invite_code: string | null;
 }
@@ -222,6 +225,7 @@ export interface UpdateProfileRequest {
   strategy?: string;
   max_position_pct?: number;
   base_currency?: string | null;
+  account_type?: AccountType;
   include_etfs?: boolean;
 }
 

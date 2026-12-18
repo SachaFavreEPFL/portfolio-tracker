@@ -197,7 +197,7 @@ def _advice_item(
 
 
 def test_portfolio_advice_item_validates_action_symbol_allocation_and_rationale() -> None:
-    for valid_action in ("RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"):
+    for valid_action in ("RENFORCER", "ALLEGER", "VENDRE", "INITIER", "DIVERSIFIER"):
         item = PortfolioAdviceItem(
             action=valid_action,  # type: ignore[arg-type]
             symbol="  mc.pa ",
@@ -217,14 +217,14 @@ def test_portfolio_advice_item_validates_action_symbol_allocation_and_rationale(
     with pytest.raises(ValidationError):
         setattr(item, "symbol", "AAPL")
 
-    # Rejet d'une action non autorisée (ex. VENDRE)
+    # Rejet d'une action non autorisée (ex. CONSERVER)
     with pytest.raises(ValidationError):
         PortfolioAdviceItem(
-            action="VENDRE",  # type: ignore[arg-type]
+            action="CONSERVER",  # type: ignore[arg-type]
             symbol="NVDA",
             name="NVIDIA",
             sector="Tech",
-            rationale="Sortie totale.",
+            rationale="Conserver en l'état.",
         )
 
     # Rejet bool et hors bornes pour allocation_pct
@@ -689,3 +689,47 @@ def test_suggest_position_context_supports_quote_type() -> None:
 
     with pytest.raises(ValidationError):
         SuggestPositionContext.model_validate({"symbol": "CW8.PA", "quote_type": "MUTUALFUND"})
+
+
+def test_portfolio_profile_account_type_defaults_and_validation() -> None:
+    legacy = PortfolioProfile.model_validate(
+        {
+            "id": "legacy-acc",
+            "name": "Legacy",
+            "email": "legacy@example.com",
+            "strategy": "Croissance",
+        }
+    )
+    assert legacy.account_type == "CTO_PEA"
+
+    for account_type in ("CTO", "PEA", "CTO_PEA"):
+        profile = PortfolioProfile(
+            id=f"user-{account_type.lower()}",
+            name="Test",
+            email="test@example.com",
+            strategy="Croissance",
+            account_type=account_type,  # type: ignore[arg-type]
+        )
+        assert profile.account_type == account_type
+
+    with pytest.raises(ValidationError):
+        PortfolioProfile.model_validate(
+            {
+                "id": "bad-acc",
+                "name": "Bad",
+                "email": "bad@example.com",
+                "strategy": "Croissance",
+                "account_type": "ASSURANCE_VIE",
+            }
+        )
+
+
+def test_portfolio_profile_id_rejects_path_traversal_characters() -> None:
+    for invalid_id in ("/", "alice/bob", "/alice", "..", "../alice", "alice..bob"):
+        with pytest.raises(ValidationError):
+            PortfolioProfile(
+                id=invalid_id,
+                name="Alice",
+                email="alice@example.com",
+                strategy="Croissance",
+            )

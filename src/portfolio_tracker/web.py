@@ -17,7 +17,7 @@ from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, TextIO, cast, runtime_checkable
+from typing import Any, Protocol, TextIO, TypeVar, cast, runtime_checkable
 from urllib.parse import urlsplit
 
 from fastapi import (
@@ -45,6 +45,7 @@ from portfolio_tracker.alerts import (
     filter_alerts_by_cooldown,
 )
 from portfolio_tracker.contracts import (
+    AccountType,
     AlertSettings,
     AlertStateStore,
     ApiUsageActorType,
@@ -143,6 +144,10 @@ SEARCH_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_SEARCH_RATE_LIMIT_MAX"
 SEARCH_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = "PORTFOLIO_SEARCH_RATE_LIMIT_WINDOW_SECONDS"
 DEFAULT_SEARCH_RATE_LIMIT_MAX = 20
 DEFAULT_SEARCH_RATE_LIMIT_WINDOW_SECONDS = 60.0
+PORTFOLIO_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_READ_RATE_LIMIT_MAX"
+PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = "PORTFOLIO_READ_RATE_LIMIT_WINDOW_SECONDS"
+DEFAULT_PORTFOLIO_RATE_LIMIT_MAX = 30
+DEFAULT_PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS = 60.0
 GOOGLE_OAUTH_CLIENT_ID_ENV_VAR = "GOOGLE_OAUTH_CLIENT_ID"
 PWA_SESSION_SECRET_ENV_VAR = "PWA_SESSION_SECRET"
 MIN_PWA_SESSION_SECRET_LENGTH = 32
@@ -427,6 +432,29 @@ def resolve_search_rate_limit_window_seconds(window_seconds: float | None = None
         env_var=SEARCH_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
         default=DEFAULT_SEARCH_RATE_LIMIT_WINDOW_SECONDS,
     )
+
+
+def resolve_portfolio_rate_limit_max(max_requests: int | None = None) -> int:
+    """Résout le nombre maximal de lectures du portefeuille par fenêtre et par profil."""
+    return _resolve_non_negative_int(
+        max_requests,
+        env_var=PORTFOLIO_RATE_LIMIT_MAX_ENV_VAR,
+        default=DEFAULT_PORTFOLIO_RATE_LIMIT_MAX,
+    )
+
+
+def resolve_portfolio_rate_limit_window_seconds(window_seconds: float | None = None) -> float:
+    """Résout la durée (en secondes) de la fenêtre glissante pour GET /api/portfolio."""
+    return _resolve_non_negative_float(
+        window_seconds,
+        env_var=PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
+        default=DEFAULT_PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS,
+    )
+
+
+def _has_valid_price(stock: StockData) -> bool:
+    """Indique si le titre possède un cours fini et positif ou nul."""
+    return stock.price is not None and math.isfinite(stock.price) and stock.price >= 0
 
 
 def should_refresh_gemini(
@@ -819,6 +847,23 @@ def _normalize_origin_url(raw_url: str) -> tuple[str, str, int | None] | None:
     return (scheme, hostname, port)
 
 
+def _is_cloud_run_runtime() -> bool:
+    """Indique si l'application s'exécute sur Cloud Run (K_SERVICE défini)."""
+    return bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+
+
+def _is_https_request(request: Request) -> bool:
+    """Détermine si la requête cliente est servie en HTTPS."""
+    if request.url.scheme.lower() == "https":
+        return True
+    if _is_cloud_run_runtime():
+        forwarded_proto = (
+            request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        )
+        return forwarded_proto == "https"
+    return False
+
+
 def _is_same_origin_api_request(request: Request) -> bool:
     """Vérifie Origin/Referer sur les requêtes mutantes /api/* pour bloquer le CSRF."""
     if request.method.upper() not in {"POST", "PUT", "PATCH", "DELETE"}:
@@ -837,12 +882,18 @@ def _is_same_origin_api_request(request: Request) -> bool:
     if candidate_origin is None:
         return False
 
+    # Les en-têtes X-Forwarded-* ne sont fiables que derrière le proxy Cloud Run (K_SERVICE).
+    trust_proxy_headers = _is_cloud_run_runtime()
     forwarded_proto = (
         request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        if trust_proxy_headers
+        else ""
     )
     expected_scheme = forwarded_proto or request.url.scheme.lower()
     forwarded_host = (
         request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip().lower()
+        if trust_proxy_headers
+        else ""
     )
     host_header = request.headers.get("host", "").split(",", 1)[0].strip().lower()
     expected_host = forwarded_host or host_header or (request.url.netloc or "").lower()
@@ -951,6 +1002,7 @@ def _serialize_profile(profile: PortfolioProfile) -> dict[str, Any]:
         "strategy": profile.strategy,
         "max_position_pct": profile.max_position_pct,
         "base_currency": profile.base_currency,
+        "account_type": profile.account_type,
         "include_etfs": profile.include_etfs,
         "alerts": profile.alerts.model_dump(mode="json"),
     }
@@ -1023,6 +1075,7 @@ class _RegisterRequest(BaseModel):
     strategy: str = Field(max_length=500)
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
+    account_type: AccountType = "CTO_PEA"
     include_etfs: bool = True
     invite_code: str | None = None
 
@@ -1089,6 +1142,7 @@ class _ProfileUpdateRequest(BaseModel):
     strategy: str | None = Field(default=None, max_length=500)
     max_position_pct: float | None = Field(default=None, gt=0, le=100)
     base_currency: str | None = None
+    account_type: AccountType | None = None
     include_etfs: bool | None = None
 
     @field_validator("name", "strategy", mode="before")
@@ -1275,6 +1329,8 @@ def create_app(
     auth_rate_limit_window_seconds: float | None = None,
     search_rate_limit_max: int | None = None,
     search_rate_limit_window_seconds: float | None = None,
+    portfolio_rate_limit_max: int | None = None,
+    portfolio_rate_limit_window_seconds: float | None = None,
     frontend_dir: str | Path | None = None,
 ) -> FastAPI:
     """Fabrique l'application FastAPI avec instanciation paresseuse et injection de dépendances."""
@@ -1309,6 +1365,13 @@ def create_app(
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
         response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store, private")
+        if _is_https_request(request):
+            response.headers.setdefault(
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            )
         return response
 
     cached_store: PortfolioStore | None = store
@@ -1547,6 +1610,12 @@ def create_app(
     def _get_search_rate_limit_window_seconds() -> float:
         return resolve_search_rate_limit_window_seconds(search_rate_limit_window_seconds)
 
+    def _get_portfolio_rate_limit_max() -> int:
+        return resolve_portfolio_rate_limit_max(portfolio_rate_limit_max)
+
+    def _get_portfolio_rate_limit_window_seconds() -> float:
+        return resolve_portfolio_rate_limit_window_seconds(portfolio_rate_limit_window_seconds)
+
     def _make_job_auth_dependency(
         audience_getter: Callable[[], str],
         audience_env_var: str,
@@ -1756,11 +1825,7 @@ def create_app(
 
                 try:
                     fresh_stock = resolved_market_data.get(symbol, force_refresh=True)
-                    if (
-                        fresh_stock.price is None
-                        or not math.isfinite(fresh_stock.price)
-                        or fresh_stock.price < 0
-                    ):
+                    if not _has_valid_price(fresh_stock):
                         raise MarketDataError(
                             f"Cours indisponible ou invalide pour le symbole {symbol} : "
                             f"{fresh_stock.price!r}."
@@ -1979,11 +2044,7 @@ def create_app(
                         continue
                     try:
                         stock = resolved_market_data.get(symbol)
-                        if (
-                            stock.price is None
-                            or not math.isfinite(stock.price)
-                            or stock.price < 0
-                        ):
+                        if not _has_valid_price(stock):
                             raise MarketDataError(
                                 f"Cours indisponible ou invalide pour le symbole {symbol} : "
                                 f"{stock.price!r}."
@@ -2141,27 +2202,45 @@ def create_app(
         _get_search_rate_limit_max,
         _get_search_rate_limit_window_seconds,
     )
+    portfolio_rate_limiter = _SlidingWindowRateLimiter(
+        _get_portfolio_rate_limit_max,
+        _get_portfolio_rate_limit_window_seconds,
+    )
+
+    def _enforce_rate_limit(
+        limiter: _SlidingWindowRateLimiter,
+        key: str,
+        message_prefix: str,
+    ) -> None:
+        wait_seconds = limiter.check_and_record(key)
+        if wait_seconds is not None:
+            retry_after = max(1, math.ceil(wait_seconds))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"{message_prefix} Réessayez dans {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
 
     def _enforce_auth_rate_limit(request: Request) -> None:
-        client_ip = _extract_client_ip(request)
-        wait_seconds = auth_rate_limiter.check_and_record(client_ip)
-        if wait_seconds is not None:
-            retry_after = max(1, math.ceil(wait_seconds))
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Trop de tentatives d'authentification. Réessayez dans {retry_after}s.",
-                headers={"Retry-After": str(retry_after)},
-            )
+        _enforce_rate_limit(
+            auth_rate_limiter,
+            _extract_client_ip(request),
+            "Trop de tentatives d'authentification.",
+        )
 
     def _enforce_search_rate_limit(profile: PortfolioProfile) -> None:
-        wait_seconds = search_rate_limiter.check_and_record(profile.id)
-        if wait_seconds is not None:
-            retry_after = max(1, math.ceil(wait_seconds))
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Trop de recherches d'actions. Réessayez dans {retry_after}s.",
-                headers={"Retry-After": str(retry_after)},
-            )
+        _enforce_rate_limit(
+            search_rate_limiter,
+            profile.id,
+            "Trop de recherches d'actions.",
+        )
+
+    def _enforce_portfolio_rate_limit(profile: PortfolioProfile) -> None:
+        _enforce_rate_limit(
+            portfolio_rate_limiter,
+            profile.id,
+            "Trop de rafraîchissements du portefeuille.",
+        )
 
     def _get_google_oauth_client_id() -> str:
         if google_oauth_client_id is not None:
@@ -2326,9 +2405,14 @@ def create_app(
                     detail="Profil introuvable pour cette session.",
                 ) from exc
             except (FirestoreConflictError, ValidationError) as exc:
+                logger.warning(
+                    "Conflit ou validation lors de la sauvegarde (%s) : %s",
+                    action_label,
+                    exc,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail=str(exc),
+                    detail="Conflit ou données invalides lors de la sauvegarde.",
                 ) from exc
             except FirestoreStoreError as exc:
                 logger.error("Erreur Firestore (%s) : %s", action_label, exc)
@@ -2371,9 +2455,14 @@ def create_app(
             try:
                 updated_config = PreferencesConfig(profiles=new_profiles)
             except ValidationError as exc:
+                logger.warning(
+                    "Validation des préférences impossible (%s) : %s",
+                    action_label,
+                    exc,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
-                    detail=str(exc),
+                    detail="Données de profil invalides.",
                 ) from exc
 
             try:
@@ -2643,9 +2732,10 @@ def create_app(
         try:
             max_profiles = _get_pwa_max_profiles()
         except ValueError as exc:
+            logger.error("Configuration PWA_MAX_PROFILES invalide : %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(exc),
+                detail="Configuration serveur invalide.",
             ) from exc
 
         store_instance = _get_store()
@@ -2658,6 +2748,7 @@ def create_app(
                     strategy=payload.strategy,
                     max_position_pct=payload.max_position_pct,
                     base_currency=payload.base_currency,
+                    account_type=payload.account_type,
                     include_etfs=payload.include_etfs,
                     max_profiles=max_profiles,
                     id_generator=lambda existing_ids: _generate_unique_profile_id(
@@ -2675,9 +2766,10 @@ def create_app(
                     detail="Nombre maximal de profils atteint.",
                 ) from exc
             except ValidationError as exc:
+                logger.warning("Validation du profil impossible (register) : %s", exc)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(exc),
+                    detail="Données d'inscription invalides.",
                 ) from exc
             except FirestoreStoreError as exc:
                 logger.error("Erreur Firestore (register) : %s", exc)
@@ -2723,15 +2815,17 @@ def create_app(
                         strategy=payload.strategy,
                         max_position_pct=payload.max_position_pct,
                         base_currency=payload.base_currency,
+                        account_type=payload.account_type,
                         include_etfs=payload.include_etfs,
                         alerts=AlertSettings(),
                         snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
                     )
                     updated_config = PreferencesConfig(profiles=[*config.profiles, candidate])
                 except ValidationError as exc:
+                    logger.warning("Validation du profil impossible (register) : %s", exc)
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                        detail=str(exc),
+                        detail="Données d'inscription invalides.",
                     ) from exc
 
                 try:
@@ -2779,6 +2873,7 @@ def create_app(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
         """Retourne la valorisation déterministe, les positions, la watchlist et le catalogue."""
+        _enforce_portfolio_rate_limit(profile)
         catalog_entries: dict[str, CatalogEntry | None] = {}
         resolved_stocks: dict[str, StockData] = {}
         for pos in profile.snapshot.positions:
@@ -2804,18 +2899,14 @@ def create_app(
             sym = pos.symbol.strip().upper()
             if sym in resolved_stocks:
                 stock = resolved_stocks[sym]
-                if stock.price is not None and math.isfinite(stock.price) and stock.price >= 0:
+                if _has_valid_price(stock):
                     continue
             try:
                 fresh_stock = market_provider.get(sym)
             except Exception as exc:
                 logger.warning("Cours indisponible pour %s (api_portfolio) : %s", sym, exc)
                 continue
-            if (
-                fresh_stock.price is not None
-                and math.isfinite(fresh_stock.price)
-                and fresh_stock.price >= 0
-            ):
+            if _has_valid_price(fresh_stock):
                 resolved_stocks[sym] = fresh_stock
 
         valid_held = [
@@ -3099,6 +3190,8 @@ def create_app(
             "symbol": normalized,
         }
 
+    _AiResultT = TypeVar("_AiResultT")
+
     def _acquire_ai_cooldown_or_429(profile_id: str) -> None:
         wait_seconds = ai_cooldown.acquire(profile_id)
         if wait_seconds is not None:
@@ -3108,6 +3201,46 @@ def create_app(
                 detail=f"Commande IA en cooldown. Réessayez dans {retry_after}s.",
                 headers={"Retry-After": str(retry_after)},
             )
+
+    def _run_with_ai_cooldown(
+        profile_id: str,
+        fn: Callable[[], _AiResultT],
+    ) -> _AiResultT:
+        _acquire_ai_cooldown_or_429(profile_id)
+        record_success = False
+        try:
+            result = fn()
+            record_success = True
+            return result
+        finally:
+            ai_cooldown.release(profile_id, record_success=record_success)
+
+    def _call_gemini_for_user(
+        *,
+        profile_id: str,
+        operation: str,
+        symbols: Sequence[str],
+        fn: Callable[[], _AiResultT],
+    ) -> _AiResultT:
+        try:
+            return _call_with_usage_tracking(
+                provider="gemini",
+                operation=operation,
+                actor_type="user",
+                actor_id=profile_id,
+                symbols=symbols,
+                fn=fn,
+            )
+        except Exception as exc:
+            status_code = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if is_gemini_auth_error(exc)
+                else status.HTTP_502_BAD_GATEWAY
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail=format_safe_symbol_error(exc),
+            ) from exc
 
     @application.get("/api/tickers/index")
     def api_tickers_index(
@@ -3237,28 +3370,13 @@ def create_app(
                 detail=format_safe_symbol_error(exc),
             ) from exc
 
-        _acquire_ai_cooldown_or_429(profile.id)
-        record_success = False
-        try:
-            try:
-                evaluation = _call_with_usage_tracking(
-                    provider="gemini",
-                    operation="evaluate",
-                    actor_type="user",
-                    actor_id=profile.id,
-                    symbols=[normalized],
-                    fn=lambda: resolved_evaluator.evaluate(stock),
-                )
-            except Exception as exc:
-                status_code = (
-                    status.HTTP_503_SERVICE_UNAVAILABLE
-                    if is_gemini_auth_error(exc)
-                    else status.HTTP_502_BAD_GATEWAY
-                )
-                raise HTTPException(
-                    status_code=status_code,
-                    detail=format_safe_symbol_error(exc),
-                ) from exc
+        def _run_eval() -> dict[str, Any]:
+            evaluation = _call_gemini_for_user(
+                profile_id=profile.id,
+                operation="evaluate",
+                symbols=[normalized],
+                fn=lambda: resolved_evaluator.evaluate(stock),
+            )
 
             entry = CatalogEntry(
                 symbol=normalized,
@@ -3273,7 +3391,6 @@ def create_app(
             except Exception as exc:
                 logger.warning("Impossible de mettre en cache %s : %s", normalized, exc)
 
-            record_success = True
             return {
                 "symbol": normalized,
                 "cached": False,
@@ -3281,8 +3398,8 @@ def create_app(
                 "stock": stock.model_dump(mode="json"),
                 "evaluation": evaluation.model_dump(mode="json"),
             }
-        finally:
-            ai_cooldown.release(profile.id, record_success=record_success)
+
+        return _run_with_ai_cooldown(profile.id, _run_eval)
 
     @application.post("/api/suggest")
     def api_suggest(
@@ -3302,10 +3419,7 @@ def create_app(
                 detail="Suggestions indisponibles : fournisseur Gemini non configuré.",
             )
 
-        _acquire_ai_cooldown_or_429(profile.id)
-
-        record_success = False
-        try:
+        def _run_suggest() -> dict[str, Any]:
             held_contexts, watchlist_contexts = _build_api_advice_context(
                 profile,
                 include_analysis=False,
@@ -3320,35 +3434,21 @@ def create_app(
                     item.symbol for item in (*held_contexts, *watchlist_contexts)
                 )
             )
-            try:
-                suggestions = _call_with_usage_tracking(
-                    provider="gemini",
-                    operation="suggest",
-                    actor_type="user",
-                    actor_id=profile.id,
-                    symbols=context_symbols,
-                    fn=lambda: resolved_suggester.suggest_diversification(
-                        held_positions=held_contexts,
-                        watchlist_positions=watchlist_contexts,
-                        strategy=profile.strategy,
-                        max_position_pct=profile.max_position_pct,
-                        include_etfs=profile.include_etfs,
-                    ),
-                )
-            except Exception as exc:
-                status_code = (
-                    status.HTTP_503_SERVICE_UNAVAILABLE
-                    if is_gemini_auth_error(exc)
-                    else status.HTTP_502_BAD_GATEWAY
-                )
-                raise HTTPException(
-                    status_code=status_code,
-                    detail=format_safe_symbol_error(exc),
-                ) from exc
-            record_success = True
+            suggestions = _call_gemini_for_user(
+                profile_id=profile.id,
+                operation="suggest",
+                symbols=context_symbols,
+                fn=lambda: resolved_suggester.suggest_diversification(
+                    held_positions=held_contexts,
+                    watchlist_positions=watchlist_contexts,
+                    strategy=profile.strategy,
+                    max_position_pct=profile.max_position_pct,
+                    include_etfs=profile.include_etfs,
+                ),
+            )
             return suggestions.model_dump(mode="json")
-        finally:
-            ai_cooldown.release(profile.id, record_success=record_success)
+
+        return _run_with_ai_cooldown(profile.id, _run_suggest)
 
     @application.post("/api/advise")
     def api_advise(
@@ -3369,11 +3469,9 @@ def create_app(
                 detail="Conseils indisponibles : fournisseur Gemini non configuré.",
             )
 
-        _acquire_ai_cooldown_or_429(profile.id)
-
         budget_amount = payload.budget_amount if payload is not None else None
-        record_success = False
-        try:
+
+        def _run_advise() -> dict[str, Any]:
             held_contexts, watchlist_contexts = _build_api_advice_context(
                 profile,
                 include_analysis=True,
@@ -3388,36 +3486,23 @@ def create_app(
                     item.symbol for item in (*held_contexts, *watchlist_contexts)
                 )
             )
-            try:
-                advice = _call_with_usage_tracking(
-                    provider="gemini",
-                    operation="advise",
-                    actor_type="user",
-                    actor_id=profile.id,
-                    symbols=context_symbols,
-                    fn=lambda: resolved_advisor.advise_portfolio(
-                        held_positions=held_contexts,
-                        watchlist_positions=watchlist_contexts,
-                        strategy=profile.strategy,
-                        max_position_pct=profile.max_position_pct,
-                        budget_amount=budget_amount,
-                        include_etfs=profile.include_etfs,
-                    ),
-                )
-            except Exception as exc:
-                status_code = (
-                    status.HTTP_503_SERVICE_UNAVAILABLE
-                    if is_gemini_auth_error(exc)
-                    else status.HTTP_502_BAD_GATEWAY
-                )
-                raise HTTPException(
-                    status_code=status_code,
-                    detail=format_safe_symbol_error(exc),
-                ) from exc
-            record_success = True
+            advice = _call_gemini_for_user(
+                profile_id=profile.id,
+                operation="advise",
+                symbols=context_symbols,
+                fn=lambda: resolved_advisor.advise_portfolio(
+                    held_positions=held_contexts,
+                    watchlist_positions=watchlist_contexts,
+                    strategy=profile.strategy,
+                    max_position_pct=profile.max_position_pct,
+                    budget_amount=budget_amount,
+                    include_etfs=profile.include_etfs,
+                    account_type=profile.account_type,
+                ),
+            )
             return advice.model_dump(mode="json")
-        finally:
-            ai_cooldown.release(profile.id, record_success=record_success)
+
+        return _run_with_ai_cooldown(profile.id, _run_advise)
 
     @application.patch("/api/profile")
     def api_profile_update(
@@ -3435,9 +3520,10 @@ def create_app(
             try:
                 return PortfolioProfile.model_validate(merged)
             except ValidationError as exc:
+                logger.warning("Validation du profil impossible (api_profile) : %s", exc)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(exc),
+                    detail="Paramètres de profil invalides.",
                 ) from exc
 
         updated = _mutate_authenticated_profile(profile.id, _apply, action_label="api_profile")
@@ -3459,9 +3545,10 @@ def create_app(
             try:
                 validated_alerts = AlertSettings.model_validate(merged_alerts)
             except ValidationError as exc:
+                logger.warning("Validation des alertes impossible (api_profile_alerts) : %s", exc)
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(exc),
+                    detail="Paramètres d'alertes invalides.",
                 ) from exc
             return current.model_copy(update={"alerts": validated_alerts})
 
@@ -3470,12 +3557,44 @@ def create_app(
         )
         return updated.alerts.model_dump(mode="json")
 
+    _AlertInboxResultT = TypeVar("_AlertInboxResultT")
+
+    def _call_alert_inbox(
+        action: Callable[[AlertInboxStore], _AlertInboxResultT],
+        *,
+        action_label: str,
+    ) -> _AlertInboxResultT:
+        try:
+            return action(_get_alert_inbox_store())
+        except HTTPException:
+            raise
+        except FirestoreStoreError as exc:
+            logger.error("Erreur Firestore (%s) : %s", action_label, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stockage des alertes indisponible.",
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "Erreur stockage des alertes (%s, %s) : %s",
+                action_label,
+                type(exc).__name__,
+                exc,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stockage des alertes indisponible.",
+            ) from exc
+
     @application.get("/api/alerts")
     def api_alerts_list(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
         """Retourne les alertes passives non lues du profil authentifié."""
-        alerts = _get_alert_inbox_store().list_unread(profile.id)
+        alerts = _call_alert_inbox(
+            lambda store: store.list_unread(profile.id),
+            action_label="api_alerts_list",
+        )
         return {
             "alerts": [
                 {
@@ -3497,7 +3616,10 @@ def create_app(
     ) -> dict[str, int]:
         """Acquitte tout ou partie des alertes non lues du profil authentifié."""
         alert_ids = payload.alert_ids if payload is not None else None
-        acked, remaining = _get_alert_inbox_store().ack_alerts(profile.id, alert_ids)
+        acked, remaining = _call_alert_inbox(
+            lambda store: store.ack_alerts(profile.id, alert_ids),
+            action_label="api_alerts_ack",
+        )
         return {"acked": acked, "remaining": remaining}
 
     # ------------------------------------------------------------------

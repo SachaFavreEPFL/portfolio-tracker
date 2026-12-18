@@ -197,6 +197,7 @@ class _FakeAdvisor:
         max_position_pct: float,
         budget_amount: float | None = None,
         include_etfs: bool = True,
+        account_type: str = "CTO_PEA",
     ) -> PortfolioAdvice:
         self.calls.append(budget_amount)
         self.detailed_calls.append(
@@ -207,6 +208,7 @@ class _FakeAdvisor:
                 "max_position_pct": max_position_pct,
                 "budget_amount": budget_amount,
                 "include_etfs": include_etfs,
+                "account_type": account_type,
             }
         )
         is_budget = budget_amount is not None
@@ -1009,12 +1011,21 @@ def test_api_csrf_blocks_cross_origin_and_allows_same_or_forwarded_origin(
     )
     assert patch_same.status_code == 200
 
-    # Accepté avec X-Forwarded-Proto / X-Forwarded-Host alignés sur Origin
+    # Hors Cloud Run (K_SERVICE absent), X-Forwarded-* est ignoré -> rejet 403
     forwarded_headers = {
         "X-Forwarded-Proto": "https",
         "X-Forwarded-Host": "app.example.com",
         "Origin": "https://app.example.com",
     }
+    post_forwarded_untrusted = client.post(
+        "/api/positions/watch",
+        json={"symbol": "AAPL"},
+        headers=forwarded_headers,
+    )
+    assert post_forwarded_untrusted.status_code == 403
+
+    # Sur Cloud Run (K_SERVICE défini), X-Forwarded-Proto / X-Forwarded-Host alignés sur Origin -> 200
+    monkeypatch.setenv("K_SERVICE", "portfolio-tracker")
     post_forwarded = client.post(
         "/api/positions/watch",
         json={"symbol": "AAPL"},
@@ -2671,3 +2682,226 @@ def test_short_pwa_session_secret_fails_closed_with_503(
     me_signed_resp = client.get("/api/me")
     assert me_signed_resp.status_code == 503
     assert short_secret not in me_signed_resp.json()["detail"]
+
+
+def test_api_alerts_list_and_ack_return_503_on_store_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie que GET /api/alerts et POST /api/alerts/ack retournent 503 sur erreur du store."""
+
+    class _FailingAlertInboxStore(InMemoryAlertInboxStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.error: Exception = FirestoreStoreError("Firestore indisponible")
+
+        def list_unread(self, profile_id: str, limit: int = 50) -> list[Any]:
+            raise self.error
+
+        def ack_alerts(
+            self,
+            profile_id: str,
+            alert_ids: Sequence[str] | None = None,
+        ) -> tuple[int, int]:
+            raise self.error
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com")
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    failing_inbox_store = _FailingAlertInboxStore()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        alert_inbox_store=failing_inbox_store,
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    list_fs_resp = client.get("/api/alerts")
+    assert list_fs_resp.status_code == 503
+    assert list_fs_resp.json()["detail"] == "Stockage des alertes indisponible."
+
+    ack_fs_resp = client.post("/api/alerts/ack", json={"alert_ids": ["a1"]})
+    assert ack_fs_resp.status_code == 503
+    assert ack_fs_resp.json()["detail"] == "Stockage des alertes indisponible."
+
+    failing_inbox_store.error = RuntimeError("panne inattendue")
+
+    list_unexpected_resp = client.get("/api/alerts")
+    assert list_unexpected_resp.status_code == 503
+    assert list_unexpected_resp.json()["detail"] == "Stockage des alertes indisponible."
+    assert "panne inattendue" not in list_unexpected_resp.json()["detail"]
+
+    ack_unexpected_resp = client.post("/api/alerts/ack", json={})
+    assert ack_unexpected_resp.status_code == 503
+    assert ack_unexpected_resp.json()["detail"] == "Stockage des alertes indisponible."
+    assert "panne inattendue" not in ack_unexpected_resp.json()["detail"]
+
+
+def test_api_cache_control_no_store_and_tickers_index_exception(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie Cache-Control: no-store, private sur /api/* sauf /api/tickers/index."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    auth_resp = client.post("/api/auth/google", json={"id_token": "alice-token"})
+    assert auth_resp.status_code == 200
+    assert auth_resp.headers.get("Cache-Control") == "no-store, private"
+
+    portfolio_resp = client.get("/api/portfolio")
+    assert portfolio_resp.status_code == 200
+    assert portfolio_resp.headers.get("Cache-Control") == "no-store, private"
+
+    me_resp = client.get("/api/me")
+    assert me_resp.status_code == 200
+    assert me_resp.headers.get("Cache-Control") == "no-store, private"
+
+    tickers_resp = client.get("/api/tickers/index")
+    assert tickers_resp.status_code == 200
+    assert tickers_resp.headers.get("Cache-Control") == "private, max-age=3600"
+
+
+def test_api_hsts_header_on_https_cloud_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie Strict-Transport-Security sur requête HTTPS derrière Cloud Run (K_SERVICE)."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app)
+
+    # Hors Cloud Run : x-forwarded-proto: https seul ne suffit pas pour émettre HSTS
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    local_resp = client.get("/health", headers={"x-forwarded-proto": "https"})
+    assert local_resp.status_code == 200
+    assert "Strict-Transport-Security" not in local_resp.headers
+
+    # Sur Cloud Run (K_SERVICE défini) : HSTS émis avec x-forwarded-proto: https
+    monkeypatch.setenv("K_SERVICE", "portfolio-tracker")
+    https_resp = client.get("/health", headers={"x-forwarded-proto": "https"})
+    assert https_resp.status_code == 200
+    assert (
+        https_resp.headers.get("Strict-Transport-Security")
+        == "max-age=31536000; includeSubDomains"
+    )
+
+
+def test_api_portfolio_rate_limiting_returns_429_with_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie le rate limiting (429 + Retry-After) sur GET /api/portfolio."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+        portfolio_rate_limit_max=2,
+        portfolio_rate_limit_window_seconds=60.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    for _ in range(2):
+        ok_resp = client.get("/api/portfolio")
+        assert ok_resp.status_code == 200
+
+    limited_resp = client.get("/api/portfolio")
+    assert limited_resp.status_code == 429
+    assert "Retry-After" in limited_resp.headers
+    assert int(limited_resp.headers["Retry-After"]) >= 1
+
+
+def test_api_http_exception_does_not_leak_internal_details(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie l'absence de fuite de détails internes (PWA_MAX_PROFILES, str(exc)) dans HTTPException."""
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"new-token": {"email": "new@example.com", "email_verified": True}},
+    )
+    monkeypatch.setenv("PWA_MAX_PROFILES", "not-an-int")
+
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    resp = client.post(
+        "/api/auth/register",
+        json={
+            "id_token": "new-token",
+            "name": "Alice",
+            "strategy": "Croissance",
+            "max_position_pct": 25.0,
+        },
+    )
+    assert resp.status_code == 500
+    detail = resp.json()["detail"]
+    assert detail == "Configuration serveur invalide."
+    assert "PWA_MAX_PROFILES" not in detail
+    assert "not-an-int" not in detail
+
+    # Vérifie aussi qu'une erreur Firestore sur /api/auth/register ne fuite pas str(exc)
+    class _FailingRegisterStore(FirestorePortfolioStore):
+        def register_profile(self, **kwargs: Any) -> PortfolioProfile:
+            del kwargs
+            raise FirestoreStoreError("internal-firestore-secret")
+
+    monkeypatch.delenv("PWA_MAX_PROFILES", raising=False)
+    fs_store = _FailingRegisterStore(client=_FakeFirestoreClient())
+    fs_app = create_app(
+        store=fs_store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog2"),
+        market_data=_FakeMarketDataProvider(),
+        google_oauth_client_id="test-client-id",
+    )
+    fs_test_client = TestClient(fs_app, headers={"Origin": "http://testserver"})
+    fs_resp = fs_test_client.post(
+        "/api/auth/register",
+        json={
+            "id_token": "new-token",
+            "name": "Alice",
+            "strategy": "Croissance",
+            "max_position_pct": 25.0,
+        },
+    )
+    assert fs_resp.status_code == 503
+    fs_detail = fs_resp.json()["detail"]
+    assert fs_detail == "Stockage des préférences indisponible."
+    assert "internal-firestore-secret" not in fs_detail

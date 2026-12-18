@@ -15,6 +15,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from portfolio_tracker.contracts import (
+    AccountType,
     AlertKind,
     AlertSettings,
     AlertStateStore,
@@ -45,6 +46,8 @@ DEFAULT_ALERT_INBOX_COLLECTION = "alert_inbox"
 DEFAULT_ALERT_INBOX_LIMIT = 20
 DEFAULT_API_USAGE_LOGS_COLLECTION = "api_usage_logs"
 DEFAULT_API_USAGE_TTL_DAYS = 90
+DEFAULT_FIRESTORE_TIMEOUT_SECONDS = 10.0
+FIRESTORE_MAX_BATCH_OPERATIONS = 500
 
 logger = logging.getLogger(__name__)
 
@@ -194,20 +197,35 @@ def _run_transaction(
     return fn(transaction, *args, **kwargs)
 
 
+def _call_with_timeout(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float = DEFAULT_FIRESTORE_TIMEOUT_SECONDS,
+    **kwargs: Any,
+) -> Any:
+    """Appelle une méthode Firestore avec timeout explicite (repli si mock sans timeout)."""
+    try:
+        return fn(*args, timeout=timeout, **kwargs)
+    except TypeError as exc:
+        if "timeout" not in str(exc):
+            raise
+        return fn(*args, **kwargs)
+
+
 def _stream_in_transaction(collection_ref: Any, transaction: Any) -> list[Any]:
     """Lit les documents d'une collection dans une transaction Firestore."""
     try:
-        return list(collection_ref.stream(transaction=transaction))
+        return list(_call_with_timeout(collection_ref.stream, transaction=transaction))
     except TypeError:
-        return list(collection_ref.stream())
+        return list(_call_with_timeout(collection_ref.stream))
 
 
 def _get_doc_in_transaction(doc_ref: Any, transaction: Any) -> Any:
     """Lit un document dans une transaction Firestore."""
     try:
-        return doc_ref.get(transaction=transaction)
+        return _call_with_timeout(doc_ref.get, transaction=transaction)
     except TypeError:
-        return doc_ref.get()
+        return _call_with_timeout(doc_ref.get)
 
 
 def _serialize_profile_doc(profile: PortfolioProfile) -> dict[str, Any]:
@@ -251,15 +269,15 @@ def _default_profile_id_generator(
     return f"{slug}-{uuid.uuid4().hex[:8]}"
 
 
-class FirestorePortfolioStore(PortfolioStore):
-    """Stockage Firestore (collection `profiles`) implémentant `PortfolioStore` et transactions."""
+class _BaseFirestoreStore:
+    """Socle commun pour les dépôts Firestore (client paresseux thread-safe et accès collection)."""
 
     def __init__(
         self,
         *,
         project_id: str | None = None,
         database: str | None = None,
-        collection_name: str = DEFAULT_PROFILES_COLLECTION,
+        collection_name: str,
         client: Any | None = None,
     ) -> None:
         self._project_id = resolve_firestore_project_id(project_id)
@@ -301,11 +319,45 @@ class FirestorePortfolioStore(PortfolioStore):
                 f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
             ) from exc
 
+    def _save_doc_transactional(self, doc_ref: Any, payload: dict[str, Any]) -> None:
+        client = self._get_client()
+        # Évite une ré-entrance infinie ou un double comptage si un mock injecte une écriture dans transaction().
+        if callable(getattr(client, "transaction", None)) and not getattr(
+            client, "injected", False
+        ):
+
+            def _tx_save(transaction: Any) -> None:
+                transaction.set(doc_ref, payload)
+
+            _run_transaction(client, _tx_save)
+            return
+        _call_with_timeout(doc_ref.set, payload)
+
+
+class FirestorePortfolioStore(_BaseFirestoreStore, PortfolioStore):
+    """Stockage Firestore (collection `profiles`) implémentant `PortfolioStore` et transactions."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_PROFILES_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+        self._write_lock = threading.Lock()
+
     def load_preferences(self) -> tuple[PreferencesConfig, str | int | None]:
         """Charge tous les profils depuis Firestore (version_token toujours None)."""
         collection_ref = self._collection()
         try:
-            snapshots = list(collection_ref.stream())
+            snapshots = list(_call_with_timeout(collection_ref.stream))
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -342,32 +394,50 @@ class FirestorePortfolioStore(PortfolioStore):
         """Écrase les profils dans Firestore et supprime les documents devenus obsolètes."""
         # Firestore isole chaque profil par document ; version_token (GCS) est ignoré.
         _ = version_token
+        validated_profiles = [
+            (_validate_profile_id(profile.id), profile) for profile in config.profiles
+        ]
         collection_ref = self._collection()
         client = self._get_client()
         try:
-            existing_ids = {
-                str(getattr(snap, "id", ""))
-                for snap in collection_ref.stream()
-                if getattr(snap, "exists", True)
-            }
-            target_ids = {profile.id for profile in config.profiles}
-            stale_ids = sorted(sid for sid in (existing_ids - target_ids) if sid)
-            batch_factory = getattr(client, "batch", None)
-            if callable(batch_factory):
-                # WriteBatch garantit l'atomicité entre créations/mises à jour et suppressions.
-                batch = batch_factory()
-                for profile in config.profiles:
-                    doc_ref = collection_ref.document(profile.id)
-                    batch.set(doc_ref, _serialize_profile_doc(profile))
-                for stale_id in stale_ids:
-                    batch.delete(collection_ref.document(stale_id))
-                batch.commit()
-            else:
-                for profile in config.profiles:
-                    doc_ref = collection_ref.document(profile.id)
-                    doc_ref.set(_serialize_profile_doc(profile))
-                for stale_id in stale_ids:
-                    collection_ref.document(stale_id).delete()
+            with self._write_lock:
+                existing_ids = {
+                    str(getattr(snap, "id", ""))
+                    for snap in _call_with_timeout(collection_ref.stream)
+                    if getattr(snap, "exists", True)
+                }
+                target_ids = {pid for pid, _ in validated_profiles}
+                stale_ids = sorted(sid for sid in (existing_ids - target_ids) if sid)
+
+                operations: list[tuple[str, Any, dict[str, Any] | None]] = [
+                    ("set", collection_ref.document(pid), _serialize_profile_doc(profile))
+                    for pid, profile in validated_profiles
+                ]
+                operations.extend(
+                    ("delete", collection_ref.document(stale_id), None)
+                    for stale_id in stale_ids
+                )
+                if not operations:
+                    return
+
+                batch_factory = getattr(client, "batch", None)
+                if callable(batch_factory):
+                    # Découpe par tranches de 500 opérations max (limite Firestore WriteBatch).
+                    for start in range(0, len(operations), FIRESTORE_MAX_BATCH_OPERATIONS):
+                        chunk = operations[start : start + FIRESTORE_MAX_BATCH_OPERATIONS]
+                        batch = batch_factory()
+                        for op_kind, doc_ref, payload in chunk:
+                            if op_kind == "set":
+                                batch.set(doc_ref, payload)
+                            else:
+                                batch.delete(doc_ref)
+                        _call_with_timeout(batch.commit)
+                else:
+                    for op_kind, doc_ref, payload in operations:
+                        if op_kind == "set":
+                            _call_with_timeout(doc_ref.set, payload)
+                        else:
+                            _call_with_timeout(doc_ref.delete)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -384,7 +454,7 @@ class FirestorePortfolioStore(PortfolioStore):
         validated_id = _validate_profile_id(profile_id)
         doc_ref = self._collection().document(validated_id)
         try:
-            snapshot = doc_ref.get()
+            snapshot = _call_with_timeout(doc_ref.get)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -415,7 +485,7 @@ class FirestorePortfolioStore(PortfolioStore):
             limit_fn = getattr(query, "limit", None)
             if callable(limit_fn):
                 query = limit_fn(1)
-            snapshots = list(query.stream())
+            snapshots = list(_call_with_timeout(query.stream))
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -435,11 +505,12 @@ class FirestorePortfolioStore(PortfolioStore):
         return None
 
     def save_profile(self, profile: PortfolioProfile) -> None:
-        """Enregistre ou remplace un document profil dans Firestore."""
+        """Enregistre ou remplace un document profil dans Firestore via transaction."""
         validated_id = _validate_profile_id(profile.id)
         doc_ref = self._collection().document(validated_id)
+        payload = _serialize_profile_doc(profile)
         try:
-            doc_ref.set(_serialize_profile_doc(profile))
+            self._save_doc_transactional(doc_ref, payload)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -456,7 +527,7 @@ class FirestorePortfolioStore(PortfolioStore):
         validated_id = _validate_profile_id(profile_id)
         doc_ref = self._collection().document(validated_id)
         try:
-            doc_ref.delete()
+            _call_with_timeout(doc_ref.delete)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -476,6 +547,7 @@ class FirestorePortfolioStore(PortfolioStore):
         strategy: str,
         max_position_pct: float = 25.0,
         base_currency: str | None = None,
+        account_type: AccountType = "CTO_PEA",
         include_etfs: bool = True,
         max_profiles: int = 5,
         id_generator: Callable[[set[str]], str] | None = None,
@@ -506,11 +578,12 @@ class FirestorePortfolioStore(PortfolioStore):
                 raise FirestoreLimitError("Nombre maximal de profils atteint.")
 
             existing_ids = {item.id for item in existing_profiles}
-            new_id = (
+            raw_new_id = (
                 id_generator(existing_ids)
                 if id_generator is not None
                 else _default_profile_id_generator(name, normalized_email, existing_ids)
             )
+            new_id = _validate_profile_id(raw_new_id)
             candidate = PortfolioProfile(
                 id=new_id,
                 name=name,
@@ -518,6 +591,7 @@ class FirestorePortfolioStore(PortfolioStore):
                 strategy=strategy,
                 max_position_pct=max_position_pct,
                 base_currency=base_currency,
+                account_type=account_type,
                 include_etfs=include_etfs,
                 alerts=AlertSettings(),
                 snapshot=PortfolioSnapshot(updated_at=datetime.now(UTC)),
@@ -751,7 +825,7 @@ def _deserialize_catalog_entry(data: Any, *, symbol: str) -> CatalogEntry:
         ) from exc
 
 
-class FirestoreCatalogStore(StockCatalogStore):
+class FirestoreCatalogStore(_BaseFirestoreStore, StockCatalogStore):
     """Stockage Firestore (collection `catalog`) implémentant `StockCatalogStore`."""
 
     def __init__(
@@ -762,50 +836,19 @@ class FirestoreCatalogStore(StockCatalogStore):
         collection_name: str = DEFAULT_CATALOG_COLLECTION,
         client: Any | None = None,
     ) -> None:
-        self._project_id = resolve_firestore_project_id(project_id)
-        self._database = resolve_firestore_database(database)
-        self._collection_name = _require_non_empty_name(
-            collection_name,
-            field_name="collection_name",
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
         )
-        self._client = client
-        self._client_lock = threading.Lock()
-
-    @property
-    def project_id(self) -> str | None:
-        return self._project_id
-
-    @property
-    def collection_name(self) -> str:
-        return self._collection_name
-
-    def _get_client(self) -> Any:
-        if self._client is None:
-            with self._client_lock:
-                if self._client is None:
-                    self._client = _build_default_firestore_client(
-                        project_id=self._project_id,
-                        database=self._database,
-                    )
-        return self._client
-
-    def _collection(self) -> Any:
-        client = self._get_client()
-        try:
-            return client.collection(self._collection_name)
-        except FirestoreStoreError:
-            raise
-        except Exception as exc:
-            raise FirestoreStoreError(
-                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
-            ) from exc
 
     def get_entry(self, symbol: str) -> CatalogEntry | None:
         """Retourne l'entrée du catalogue pour un symbole normalisé, ou None."""
         normalized = normalize_symbol(symbol, field_name="symbol")
         doc_ref = self._collection().document(normalized)
         try:
-            snapshot = doc_ref.get()
+            snapshot = _call_with_timeout(doc_ref.get)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -822,12 +865,12 @@ class FirestoreCatalogStore(StockCatalogStore):
         return _deserialize_catalog_entry(snapshot.to_dict(), symbol=normalized)
 
     def save_entry(self, entry: CatalogEntry) -> None:
-        """Enregistre une entrée du catalogue (symbole normalisé comme ID de document)."""
+        """Enregistre une entrée du catalogue via transaction Firestore."""
         normalized = normalize_symbol(entry.symbol, field_name="symbol")
         payload = _serialize_catalog_entry(entry, symbol=normalized)
         doc_ref = self._collection().document(normalized)
         try:
-            doc_ref.set(payload)
+            self._save_doc_transactional(doc_ref, payload)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -885,7 +928,7 @@ class FirestoreCatalogStore(StockCatalogStore):
         normalized = normalize_symbol(symbol, field_name="symbol")
         doc_ref = self._collection().document(normalized)
         try:
-            doc_ref.delete()
+            _call_with_timeout(doc_ref.delete)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -901,7 +944,7 @@ class FirestoreCatalogStore(StockCatalogStore):
         """Retourne l'ensemble des symboles valides présents dans le catalogue."""
         collection_ref = self._collection()
         try:
-            snapshots = list(collection_ref.stream())
+            snapshots = list(_call_with_timeout(collection_ref.stream))
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -928,7 +971,7 @@ class FirestoreCatalogStore(StockCatalogStore):
         """Retourne toutes les entrées du catalogue triées par symbole."""
         collection_ref = self._collection()
         try:
-            snapshots = list(collection_ref.stream())
+            snapshots = list(_call_with_timeout(collection_ref.stream))
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -965,7 +1008,7 @@ def _parse_firestore_timestamp(raw_ts: Any, *, key: str, profile_id: str) -> dat
     )
 
 
-class FirestoreAlertStateStore(AlertStateStore):
+class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
     """Stockage Firestore (collection `alert_states`) de l'historique d'alertes par profil."""
 
     def __init__(
@@ -976,50 +1019,19 @@ class FirestoreAlertStateStore(AlertStateStore):
         collection_name: str = DEFAULT_ALERT_STATES_COLLECTION,
         client: Any | None = None,
     ) -> None:
-        self._project_id = resolve_firestore_project_id(project_id)
-        self._database = resolve_firestore_database(database)
-        self._collection_name = _require_non_empty_name(
-            collection_name,
-            field_name="collection_name",
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
         )
-        self._client = client
-        self._client_lock = threading.Lock()
-
-    @property
-    def project_id(self) -> str | None:
-        return self._project_id
-
-    @property
-    def collection_name(self) -> str:
-        return self._collection_name
-
-    def _get_client(self) -> Any:
-        if self._client is None:
-            with self._client_lock:
-                if self._client is None:
-                    self._client = _build_default_firestore_client(
-                        project_id=self._project_id,
-                        database=self._database,
-                    )
-        return self._client
-
-    def _collection(self) -> Any:
-        client = self._get_client()
-        try:
-            return client.collection(self._collection_name)
-        except FirestoreStoreError:
-            raise
-        except Exception as exc:
-            raise FirestoreStoreError(
-                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
-            ) from exc
 
     def load_state(self, profile_id: str) -> dict[str, datetime]:
         """Charge les derniers horodatages d'alertes (UTC) pour un profil."""
         validated_id = _validate_profile_id(profile_id)
         doc_ref = self._collection().document(validated_id)
         try:
-            snapshot = doc_ref.get()
+            snapshot = _call_with_timeout(doc_ref.get)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -1056,12 +1068,12 @@ class FirestoreAlertStateStore(AlertStateStore):
         return parsed
 
     def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None:
-        """Sauvegarde les horodatages d'alertes (UTC) d'un profil dans Firestore."""
+        """Sauvegarde les horodatages d'alertes (UTC) d'un profil dans Firestore via transaction."""
         validated_id = _validate_profile_id(profile_id)
         payload = {key: _to_utc(ts) for key, ts in sorted(state.items())}
         doc_ref = self._collection().document(validated_id)
         try:
-            doc_ref.set(payload)
+            self._save_doc_transactional(doc_ref, payload)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -1204,7 +1216,7 @@ def _build_pending_alerts(
     ]
 
 
-class FirestoreAlertInboxStore(AlertInboxStore):
+class FirestoreAlertInboxStore(_BaseFirestoreStore, AlertInboxStore):
     """Stockage Firestore (collection `alert_inbox`) des alertes non lues par profil."""
 
     def __init__(
@@ -1216,55 +1228,24 @@ class FirestoreAlertInboxStore(AlertInboxStore):
         max_alerts: int = DEFAULT_ALERT_INBOX_LIMIT,
         client: Any | None = None,
     ) -> None:
-        self._project_id = resolve_firestore_project_id(project_id)
-        self._database = resolve_firestore_database(database)
-        self._collection_name = _require_non_empty_name(
-            collection_name,
-            field_name="collection_name",
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
         )
         self._max_alerts = _validate_alert_inbox_limit(max_alerts)
-        self._client = client
-        self._client_lock = threading.Lock()
-
-    @property
-    def project_id(self) -> str | None:
-        return self._project_id
-
-    @property
-    def collection_name(self) -> str:
-        return self._collection_name
 
     @property
     def max_alerts(self) -> int:
         return self._max_alerts
-
-    def _get_client(self) -> Any:
-        if self._client is None:
-            with self._client_lock:
-                if self._client is None:
-                    self._client = _build_default_firestore_client(
-                        project_id=self._project_id,
-                        database=self._database,
-                    )
-        return self._client
-
-    def _collection(self) -> Any:
-        client = self._get_client()
-        try:
-            return client.collection(self._collection_name)
-        except FirestoreStoreError:
-            raise
-        except Exception as exc:
-            raise FirestoreStoreError(
-                f"Impossible d'accéder à la collection Firestore '{self._collection_name}' : {exc}"
-            ) from exc
 
     def list_unread(self, profile_id: str) -> list[PendingAlert]:
         """Retourne les alertes non lues d'un profil (les plus récentes en premier)."""
         validated_id = _validate_profile_id(profile_id)
         doc_ref = self._collection().document(validated_id)
         try:
-            snapshot = doc_ref.get()
+            snapshot = _call_with_timeout(doc_ref.get)
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -1489,7 +1470,7 @@ def sanitize_usage_error_message(
     return cleaned
 
 
-class FirestoreApiUsageStore(ApiUsageStore):
+class FirestoreApiUsageStore(_BaseFirestoreStore, ApiUsageStore):
     """Stockage Firestore (collection `api_usage_logs`) en écriture best-effort."""
 
     def __init__(
@@ -1500,32 +1481,12 @@ class FirestoreApiUsageStore(ApiUsageStore):
         collection_name: str = DEFAULT_API_USAGE_LOGS_COLLECTION,
         client: Any | None = None,
     ) -> None:
-        self._project_id = resolve_firestore_project_id(project_id)
-        self._database = resolve_firestore_database(database)
-        self._collection_name = _require_non_empty_name(
-            collection_name,
-            field_name="collection_name",
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
         )
-        self._client = client
-        self._client_lock = threading.Lock()
-
-    @property
-    def project_id(self) -> str | None:
-        return self._project_id
-
-    @property
-    def collection_name(self) -> str:
-        return self._collection_name
-
-    def _get_client(self) -> Any:
-        if self._client is None:
-            with self._client_lock:
-                if self._client is None:
-                    self._client = _build_default_firestore_client(
-                        project_id=self._project_id,
-                        database=self._database,
-                    )
-        return self._client
 
     def record_call(self, log: ApiUsageLog) -> None:
         """Enregistre un appel API externe dans Firestore sans jamais faire échouer l'appelant."""
@@ -1543,8 +1504,8 @@ class FirestoreApiUsageStore(ApiUsageStore):
                 "duration_ms": log.duration_ms,
                 "expire_at": _to_utc(log.expire_at),
             }
-            collection = self._get_client().collection(self._collection_name)
-            collection.document().set(payload)
+            doc_ref = self._collection().document()
+            _call_with_timeout(doc_ref.set, payload)
         except Exception as exc:
             logger.warning(
                 "Échec best-effort de télémétrie API dans %s (%s) : %s",

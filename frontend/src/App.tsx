@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiError, api } from './api/client';
+import { ApiError, api, setOnUnauthorized } from './api/client';
 import { Navigation, type NavTab } from './components/Navigation';
 import { AdvisorySettingsPage } from './pages/AdvisorySettingsPage';
 import { LoginOnboardingPage } from './pages/LoginOnboardingPage';
@@ -182,15 +182,22 @@ export const App: React.FC = () => {
     setActiveTab('portfolio');
   };
 
-  const handleLoggedOut = () => {
-    clearAdvisoryState(profile?.id ?? null);
+  const handleLoggedOut = useCallback(() => {
+    clearAdvisoryState(loadedAdvisoryProfileRef.current);
     loadedAdvisoryProfileRef.current = null;
     setProfile(null);
     setPortfolio(null);
     setSelectedSymbol('');
     setStockIntent(null);
     setActiveTab('profile');
-  };
+  }, [clearAdvisoryState]);
+
+  useEffect(() => {
+    setOnUnauthorized(handleLoggedOut);
+    return () => {
+      setOnUnauthorized(null);
+    };
+  }, [handleLoggedOut]);
 
   const handleSelectSymbol = (symbol: string, options?: { intent?: 'buy' }) => {
     setSelectedSymbol(symbol.toUpperCase());

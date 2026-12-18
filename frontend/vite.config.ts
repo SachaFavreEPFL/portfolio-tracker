@@ -45,11 +45,13 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/api\//, /^\/jobs\//, /^\/health$/],
         runtimeCaching: [
           {
-            urlPattern: /^\/(api|jobs)\/.*/i,
+            urlPattern: ({ sameOrigin, url }) =>
+              sameOrigin && /^\/(api|jobs)\//i.test(url.pathname),
             handler: 'NetworkOnly',
           },
           {
-            urlPattern: /^\/health$/i,
+            urlPattern: ({ sameOrigin, url }) =>
+              sameOrigin && /^\/health$/i.test(url.pathname),
             handler: 'NetworkOnly',
           },
           {

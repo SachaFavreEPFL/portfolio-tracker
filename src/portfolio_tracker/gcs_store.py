@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ GCS_BUCKET_ENV_VAR = "PORTFOLIO_GCS_BUCKET"
 GCS_OBJECT_ENV_VAR = "PORTFOLIO_GCS_OBJECT"
 CLOUD_RUN_SERVICE_ENV_VAR = "K_SERVICE"
 DEFAULT_GCS_OBJECT_NAME = "preferences.json"
+DEFAULT_GCS_TIMEOUT_SECONDS = 15.0
 
 try:
     from google.api_core.exceptions import (
@@ -42,6 +44,21 @@ class GcsStoreError(Exception):
 
 class GcsPreconditionError(GcsStoreError):
     """Erreur levée lors d'un conflit de concurrence optimiste GCS (HTTP 412)."""
+
+
+def _call_gcs_with_timeout(
+    fn: Callable[..., Any],
+    *args: Any,
+    timeout: float = DEFAULT_GCS_TIMEOUT_SECONDS,
+    **kwargs: Any,
+) -> Any:
+    """Appelle une méthode GCS avec timeout explicite (repli si mock sans timeout)."""
+    try:
+        return fn(*args, timeout=timeout, **kwargs)
+    except TypeError as exc:
+        if "timeout" not in str(exc):
+            raise
+        return fn(*args, **kwargs)
 
 
 def _reject_non_finite_json_constant(value: str) -> Any:
@@ -175,9 +192,10 @@ class GcsPortfolioStore(PortfolioStore):
         blob = self._get_blob()
         try:
             # reload() récupère les métadonnées (notamment blob.generation) avant le téléchargement.
-            blob.reload()
+            _call_gcs_with_timeout(blob.reload)
             generation = _parse_blob_generation(blob.generation, uri=self._uri)
-            raw = blob.download_as_text(
+            raw = _call_gcs_with_timeout(
+                blob.download_as_text,
                 encoding="utf-8",
                 if_generation_match=generation,
             )
@@ -239,7 +257,8 @@ class GcsPortfolioStore(PortfolioStore):
 
         blob = self._get_blob()
         try:
-            blob.upload_from_string(
+            _call_gcs_with_timeout(
+                blob.upload_from_string,
                 payload,
                 content_type="application/json",
                 if_generation_match=generation_match,

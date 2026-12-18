@@ -23,6 +23,7 @@ from portfolio_tracker.contracts import (
     MAX_COMMENT_LENGTH,
     MAX_DIAGNOSIS_LENGTH,
     MAX_RATIONALE_LENGTH,
+    AccountType,
     DiversificationIdea,
     DiversificationSuggestions,
     EvaluationBreakdown,
@@ -166,7 +167,7 @@ _ADVISE_RESPONSE_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "action": {
                         "type": "STRING",
-                        "enum": ["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"],
+                        "enum": ["RENFORCER", "ALLEGER", "VENDRE", "INITIER", "DIVERSIFIER"],
                     },
                     "symbol": {"type": "STRING"},
                     "name": {"type": "STRING"},
@@ -498,6 +499,77 @@ def _format_aggregates(items: list[tuple[str, float, int]]) -> str:
     )
 
 
+def _account_type_instructions(account_type: AccountType) -> str:
+    if account_type == "PEA":
+        return (
+            "- Enveloppe fiscale : PEA uniquement. Pour toute nouvelle idée (`INITIER`, `DIVERSIFIER`), "
+            "propose EXCLUSIVEMENT des actions européennes ou des ETF synthétiques éligibles au PEA.\n"
+        )
+    if account_type == "CTO":
+        return (
+            "- Enveloppe fiscale : CTO (Compte-Titres Ordinaire) uniquement. "
+            "Aucune contrainte d'éligibilité PEA ; ne justifie jamais un choix par l'éligibilité PEA.\n"
+        )
+    return (
+        "- Enveloppe fiscale : CTO & PEA combinés. Tiens compte du fait que les titres US relèvent du CTO "
+        "et les ETF/actions européennes du PEA (évite d'ignorer le frottement d'enveloppe lors des arbitrages).\n"
+    )
+
+
+def _compute_advise_signals(
+    held_positions: Sequence[SuggestPositionContext],
+    *,
+    max_position_pct: float,
+) -> tuple[str, str, str, str, set[str], set[str], bool]:
+    """Calcule les alertes déterministes de concentration et de micro-lignes sur les positions détenues."""
+    near_limit_threshold = 0.8 * max_position_pct
+    exceeding: list[str] = []
+    near_limit: list[str] = []
+    micro_positions: list[str] = []
+    weights: list[float] = []
+    has_etf = False
+
+    for pos in held_positions:
+        if pos.quote_type == "ETF":
+            has_etf = True
+        if pos.weight_pct is None:
+            continue
+        weights.append(pos.weight_pct)
+        if pos.weight_pct > max_position_pct:
+            exceeding.append(f"{pos.symbol} ({pos.weight_pct:.1f}% > {max_position_pct:.1f}%)")
+        elif pos.weight_pct >= near_limit_threshold:
+            near_limit.append(
+                f"{pos.symbol} ({pos.weight_pct:.1f}% >= {near_limit_threshold:.1f}%)"
+            )
+        if 0.0 < pos.weight_pct < 2.0:
+            micro_positions.append(f"{pos.symbol} ({pos.weight_pct:.1f}%)")
+
+    top3_weight = sum(sorted(weights, reverse=True)[:3]) if weights else 0.0
+    top3_summary = f"{top3_weight:.1f}% (alerte concentration >= 50%)" if top3_weight >= 50.0 else f"{top3_weight:.1f}%"
+
+    equity_positions = [pos for pos in held_positions if pos.quote_type != "ETF"]
+    overweight_countries = {
+        label
+        for label, weight, _ in _aggregate_exposure(equity_positions, attr="country")
+        if label != "Non renseigné" and weight >= 50.0
+    }
+    overweight_sectors = {
+        label
+        for label, weight, _ in _aggregate_exposure(equity_positions, attr="sector")
+        if label != "Non renseigné" and weight >= 35.0
+    }
+
+    return (
+        ", ".join(exceeding) if exceeding else "aucune",
+        ", ".join(near_limit) if near_limit else "aucune",
+        ", ".join(micro_positions) if micro_positions else "aucune",
+        top3_summary,
+        overweight_countries,
+        overweight_sectors,
+        has_etf,
+    )
+
+
 def _build_advise_prompt(
     *,
     held_positions: Sequence[SuggestPositionContext],
@@ -506,6 +578,7 @@ def _build_advise_prompt(
     max_position_pct: float,
     has_budget: bool,
     include_etfs: bool = True,
+    account_type: AccountType = "CTO_PEA",
     analysis_date: str | None = None,
 ) -> str:
     """Construit un prompt strictement anonymisé pour le conseil global d'amélioration."""
@@ -533,18 +606,40 @@ def _build_advise_prompt(
     sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
     country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
     currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
-    exceeding = [
-        f"{pos.symbol} ({pos.weight_pct:.1f}% > {max_position_pct:.1f}%)"
-        for pos in held_positions
-        if pos.weight_pct is not None and pos.weight_pct > max_position_pct
-    ]
-    exceeds_summary = ", ".join(exceeding) if exceeding else "aucune"
+    (
+        exceeds_summary,
+        near_limit_summary,
+        micro_summary,
+        top3_summary,
+        overweight_countries,
+        overweight_sectors,
+        has_etf,
+    ) = _compute_advise_signals(held_positions, max_position_pct=max_position_pct)
+
+    anti_concentration_lines: list[str] = []
+    if overweight_countries or overweight_sectors:
+        parts: list[str] = []
+        if overweight_countries:
+            parts.append(f"pays surpondérés ({', '.join(sorted(overweight_countries))})")
+        if overweight_sectors:
+            parts.append(f"secteurs surpondérés ({', '.join(sorted(overweight_sectors))})")
+        anti_concentration_lines.append(
+            "- Règle anti-concentration : ne propose aucune action `INITIER` ou `DIVERSIFIER` "
+            f"sur une action individuelle appartenant aux {' et '.join(parts)}.\n"
+        )
+    if has_etf:
+        anti_concentration_lines.append(
+            "- Note chevauchement ETF : les ETF larges (ex. MSCI World, S&P 500) contiennent déjà "
+            "~65-70% d'actions US et une forte part de Tech ; tiens-en compte dans l'exposition réelle.\n"
+        )
+    anti_concentration_block = "".join(anti_concentration_lines)
+    account_instructions = _account_type_instructions(account_type)
 
     budget_instructions = (
         "- Mode déploiement de budget : l'utilisateur souhaite investir un nouveau budget. "
         "Propose au moins une recommandation d'achat (`RENFORCER`, `INITIER` ou `DIVERSIFIER`). "
         "Chaque ligne d'achat doit recevoir un `allocation_pct` (> 0) dont la somme totale vaut "
-        "EXACTEMENT 100.0. Toute éventuelle ligne `ALLEGER` doit avoir `allocation_pct` à 0 ou null.\n"
+        "EXACTEMENT 100.0. Toute éventuelle ligne `ALLEGER` ou `VENDRE` doit avoir `allocation_pct` à 0 ou null.\n"
         if has_budget
         else "- Mode diagnostic global (sans nouveau budget à déployer) : mets `allocation_pct` à null "
         "pour chaque recommandation.\n"
@@ -556,7 +651,7 @@ def _build_advise_prompt(
         "améliore la diversification ou la structure du portefeuille.\n"
         if include_etfs
         else "- Préférence ETF désactivée (`include_etfs=False`) : tiens compte des éventuels ETF déjà "
-        "détenus dans le diagnostic global (y compris `ALLEGER` si pertinent), mais propose EXCLUSIVEMENT "
+        "détenus dans le diagnostic global (y compris `ALLEGER` ou `VENDRE` si pertinent), mais propose EXCLUSIVEMENT "
         "des actions individuelles (`EQUITY`) pour toute nouvelle idée ou recommandation d'achat "
         "(`INITIER`, `RENFORCER`, `DIVERSIFIER`) — ne recommande pas d'ETF.\n"
     )
@@ -568,6 +663,7 @@ def _build_advise_prompt(
         "global et propose entre 3 et 5 recommandations prioritaires et concrètes pour améliorer le portefeuille.\n"
         f"{date_line}"
         f"Stratégie du portefeuille : {cleaned_strategy}\n"
+        f"Enveloppe / Type de compte : {account_type}\n"
         f"Exposition maximale cible par position : {max_position_pct:.1f}%\n"
         f"Inclure des ETF dans les recommandations : {'Oui' if include_etfs else 'Non (actions individuelles uniquement)'}\n"
         f"Nombre de lignes détenues : {len(held_positions)} | En watchlist : {len(watchlist_positions)}\n\n"
@@ -576,7 +672,10 @@ def _build_advise_prompt(
         f"- Répartition sectorielle : {sector_summary}\n"
         f"- Répartition géographique : {country_summary}\n"
         f"- Répartition par devise : {currency_summary}\n"
-        f"- Alertes dépassement seuil max (exceeds_max_weight) : {exceeds_summary}\n\n"
+        f"- Concentration Top 3 : {top3_summary}\n"
+        f"- Alertes dépassement seuil max (exceeds_max_weight) : {exceeds_summary}\n"
+        f"- Alertes proximité plafond (>= 80% du seuil) : {near_limit_summary}\n"
+        f"- Micro-lignes résiduelles (< 2%) : {micro_summary}\n\n"
         f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
         f"Titres suivis en watchlist (non détenus) :\n{watchlist_block}\n\n"
         "Contraintes impératives :\n"
@@ -587,13 +686,17 @@ def _build_advise_prompt(
         "- `recommendations` : entre 3 et 5 recommandations distinctes (aucun symbole en doublon).\n"
         "- Règles strictes pour `action` :\n"
         "  * `RENFORCER` : uniquement pour un symbole déjà présent dans les positions détenues.\n"
-        "  * `ALLEGER` : uniquement pour un symbole déjà présent dans les positions détenues.\n"
+        "  * `ALLEGER` : allègement partiel d'un symbole déjà détenu (traite de façon cohérente toutes les lignes dépassant ou frôlant le plafond).\n"
+        "  * `VENDRE` : liquidation totale d'un symbole déjà détenu (ex. micro-ligne résiduelle ou thèse fondamentale dégradée).\n"
         "  * `INITIER` : uniquement pour un symbole non détenu (en watchlist ou absent du portefeuille).\n"
         "  * `DIVERSIFIER` : uniquement pour une nouvelle idée absente à la fois des positions détenues et de la watchlist.\n"
+        f"{account_instructions}"
+        f"{anti_concentration_block}"
         f"{etf_instructions}"
         f"{budget_instructions}"
         f"- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules (ex. {symbol_examples}).\n"
-        f"- Chaque `rationale` justifie la décision en français en la reliant au portefeuille ({MAX_RATIONALE_LENGTH} caractères maximum).\n"
+        f"- Chaque `rationale` justifie la décision en français en la reliant au portefeuille ({MAX_RATIONALE_LENGTH} caractères maximum), "
+        "en indiquant si possible un poids cible indicatif pour les allègements/renforcements.\n"
         "- Utilise Google Search pour vérifier les fondamentaux (ou l'indice/TER/encours pour un ETF) et l'actualité récente des titres cités."
     )
 
@@ -1037,7 +1140,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
             if item.symbol in seen_symbols:
                 raise ValueError(f"symbole en doublon dans les recommandations : '{item.symbol}'")
 
-            if item.action in ("RENFORCER", "ALLEGER"):
+            if item.action in ("RENFORCER", "ALLEGER", "VENDRE"):
                 if item.symbol not in held_symbols:
                     raise ValueError(
                         f"action {item.action} invalide pour '{item.symbol}' : "
@@ -1134,6 +1237,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
         max_position_pct: float,
         budget_amount: float | None = None,
         include_etfs: bool = True,
+        account_type: AccountType = "CTO_PEA",
     ) -> PortfolioAdvice:
         """Analyse le portefeuille et propose 3 à 5 actions concrètes sans fuiter de données absolues."""
         if budget_amount is not None:
@@ -1164,6 +1268,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
             max_position_pct=max_position_pct,
             has_budget=budget_amount is not None,
             include_etfs=include_etfs,
+            account_type=account_type,
             analysis_date=analysis_date,
         )
 
@@ -1173,7 +1278,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
             if last_validation_note is not None:
                 budget_reminder = (
                     " En mode budget, la somme des allocation_pct sur les lignes d'achat "
-                    "(RENFORCER, INITIER, DIVERSIFIER) doit valoir 100.0 et ALLEGER doit valoir 0 ou null."
+                    "(RENFORCER, INITIER, DIVERSIFIER) doit valoir 100.0 et ALLEGER/VENDRE doit valoir 0 ou null."
                     if budget_amount is not None
                     else ""
                 )

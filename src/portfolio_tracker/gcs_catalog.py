@@ -29,6 +29,7 @@ from portfolio_tracker.gcs_store import (
     NotFound,
     PreconditionFailed,
     _build_default_storage_client,
+    _call_gcs_with_timeout,
     _reject_non_finite_json_constant,
     _require_non_empty_name,
 )
@@ -276,6 +277,20 @@ class JsonCatalogStore(StockCatalogStore):
         return symbols
 
 
+def _resolve_blob_generation(blob: Any) -> int | None:
+    """Lit la génération courante d'un blob GCS (0 si absent, None si mock sans reload)."""
+    if not hasattr(blob, "reload"):
+        return None
+    try:
+        _call_gcs_with_timeout(blob.reload)
+    except NotFound:
+        return 0
+    raw_gen = getattr(blob, "generation", None)
+    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0:
+        return raw_gen
+    return None
+
+
 class GcsCatalogStore(StockCatalogStore):
     """Stockage Google Cloud Storage du catalogue global (<prefix>/<SYMBOL>.json)."""
 
@@ -340,7 +355,7 @@ class GcsCatalogStore(StockCatalogStore):
         uri = self._uri(object_name)
         blob = self._get_blob(object_name)
         try:
-            raw = blob.download_as_text(encoding="utf-8")
+            raw = _call_gcs_with_timeout(blob.download_as_text, encoding="utf-8")
         except NotFound:
             return None
         except GcsStoreError:
@@ -355,23 +370,49 @@ class GcsCatalogStore(StockCatalogStore):
         return _deserialize_entry(raw, source=uri, error_cls=GcsStoreError)
 
     def save_entry(self, entry: CatalogEntry) -> None:
+        """Enregistre une entrée du catalogue via CAS optimiste (if_generation_match) sur GCS."""
         object_name = self._object_name(entry.symbol)
         uri = self._uri(object_name)
         payload = _serialize_entry(entry, error_cls=GcsStoreError)
-        blob = self._get_blob(object_name)
-        try:
-            blob.upload_from_string(
-                payload,
-                content_type="application/json",
-            )
-        except GcsStoreError:
-            raise
-        except GoogleAPIError as exc:
-            raise GcsStoreError(
-                f"Erreur Google Cloud Storage lors de l'écriture de {uri} : {exc}"
-            ) from exc
-        except Exception as exc:
-            raise GcsStoreError(f"Impossible d'enregistrer {uri} : {exc}") from exc
+        max_attempts = 5
+
+        for attempt in range(max_attempts):
+            blob = self._get_blob(object_name)
+            try:
+                generation = _resolve_blob_generation(blob)
+            except GcsStoreError:
+                raise
+            except GoogleAPIError as exc:
+                raise GcsStoreError(
+                    f"Erreur Google Cloud Storage lors de la lecture des métadonnées de {uri} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise GcsStoreError(
+                    f"Impossible de lire les métadonnées de {uri} : {exc}"
+                ) from exc
+
+            upload_kwargs: dict[str, Any] = {"content_type": "application/json"}
+            if generation is not None:
+                upload_kwargs["if_generation_match"] = generation
+            try:
+                _call_gcs_with_timeout(blob.upload_from_string, payload, **upload_kwargs)
+                return
+            except PreconditionFailed as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise GcsPreconditionError(
+                    f"Conflit de version (HTTP 412) lors de l'écriture de {uri} : {exc}"
+                ) from exc
+            except GcsStoreError:
+                raise
+            except GoogleAPIError as exc:
+                raise GcsStoreError(
+                    f"Erreur Google Cloud Storage lors de l'écriture de {uri} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise GcsStoreError(f"Impossible d'enregistrer {uri} : {exc}") from exc
+
+        raise GcsPreconditionError(f"Conflit de version persistant sur {uri}.")
 
     def update_market_data(
         self,
@@ -392,7 +433,7 @@ class GcsCatalogStore(StockCatalogStore):
             existing: CatalogEntry | None = None
             try:
                 if hasattr(blob, "reload"):
-                    blob.reload()
+                    _call_gcs_with_timeout(blob.reload)
                     raw_gen = getattr(blob, "generation", None)
                     if (
                         isinstance(raw_gen, int)
@@ -403,7 +444,7 @@ class GcsCatalogStore(StockCatalogStore):
                 download_kwargs: dict[str, Any] = {"encoding": "utf-8"}
                 if generation is not None:
                     download_kwargs["if_generation_match"] = generation
-                raw = blob.download_as_text(**download_kwargs)
+                raw = _call_gcs_with_timeout(blob.download_as_text, **download_kwargs)
                 existing = _deserialize_entry(raw, source=uri, error_cls=GcsStoreError)
             except NotFound:
                 generation = 0
@@ -429,7 +470,7 @@ class GcsCatalogStore(StockCatalogStore):
             if generation is not None:
                 upload_kwargs["if_generation_match"] = generation
             try:
-                blob.upload_from_string(payload, **upload_kwargs)
+                _call_gcs_with_timeout(blob.upload_from_string, payload, **upload_kwargs)
                 return entry
             except PreconditionFailed as exc:
                 if attempt + 1 < max_attempts:
@@ -453,7 +494,7 @@ class GcsCatalogStore(StockCatalogStore):
         uri = self._uri(object_name)
         blob = self._get_blob(object_name)
         try:
-            blob.delete()
+            _call_gcs_with_timeout(blob.delete)
         except NotFound:
             return
         except GcsStoreError:

@@ -37,6 +37,7 @@ from portfolio_tracker.firestore_store import (
     DEFAULT_CATALOG_COLLECTION,
     DEFAULT_PROFILES_COLLECTION,
     FIRESTORE_DATABASE_ENV_VAR,
+    FIRESTORE_MAX_BATCH_OPERATIONS,
     FIRESTORE_PROJECT_ENV_VAR,
     GOOGLE_CLOUD_PROJECT_ENV_VAR,
     FirestoreAlertInboxStore,
@@ -396,6 +397,25 @@ def test_portfolio_store_save_preferences_uses_single_atomic_batch() -> None:
     assert docs["new-user"]["name"] == "New User"
 
 
+def test_portfolio_store_save_preferences_splits_batches_over_500_operations() -> None:
+    total_profiles = FIRESTORE_MAX_BATCH_OPERATIONS + 5
+    profiles = [
+        _sample_profile(f"user-{i:04d}", name=f"User {i}", email=f"user-{i}@example.com")
+        for i in range(total_profiles)
+    ]
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    store.save_preferences(PreferencesConfig(profiles=profiles))
+
+    assert len(client.batches) == 2
+    assert len(client.batches[0].set_calls) == FIRESTORE_MAX_BATCH_OPERATIONS
+    assert len(client.batches[1].set_calls) == 5
+    assert client.batches[0].commit_calls == 1
+    assert client.batches[1].commit_calls == 1
+    assert len(client.collections[DEFAULT_PROFILES_COLLECTION]) == total_profiles
+
+
 def test_portfolio_store_save_preferences_no_partial_writes_on_batch_or_commit_error() -> None:
     initial_keep = _sample_profile("keep-user", name="Original", email="keep@example.com").model_dump(
         mode="json"
@@ -610,6 +630,25 @@ def test_register_profile_handles_id_collision_and_transaction_errors() -> None:
     err_store = FirestorePortfolioStore(client=err_client)
     with pytest.raises(FirestoreStoreError, match="Erreur transactionnelle"):
         err_store.register_profile(name="Sacha", email="s3@example.com", strategy="S3")
+
+
+def test_register_profile_validates_id_from_id_generator() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestorePortfolioStore(client=client)
+
+    for invalid_id in ("../evil", "alice/bob", "..", "   "):
+        def _bad_generator(_existing_ids: set[str], value: str = invalid_id) -> str:
+            return value
+
+        with pytest.raises(ValueError):
+            store.register_profile(
+                name="Alice",
+                email="alice@example.com",
+                strategy="Croissance",
+                id_generator=_bad_generator,
+            )
+
+    assert client.collections.get(DEFAULT_PROFILES_COLLECTION, {}) == {}
 
 
 # ---------------------------------------------------------------------------

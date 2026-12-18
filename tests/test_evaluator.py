@@ -3049,3 +3049,127 @@ def test_advise_portfolio_prompt_respects_include_etfs_and_quote_type() -> None:
     assert "EXCLUSIVEMENT des actions individuelles (`EQUITY`)" in prompt_without_etf
     assert "ne recommande pas d'ETF" in prompt_without_etf
     assert "Inclure des ETF dans les recommandations : Non" in prompt_without_etf
+
+
+def test_advise_portfolio_prompt_signals_account_type_and_vendre_action() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    captured_prompts: list[str] = []
+
+    def fake_http_client(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: int,
+    ) -> dict[str, Any]:
+        _ = (url, headers, timeout)
+        captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+        return _gemini_response_from_text(
+            json.dumps(
+                {
+                    "diagnosis": "Concentration excessive sur 3 titres et micro-ligne résiduelle.",
+                    "recommendations": [
+                        {
+                            "action": "ALLEGER",
+                            "symbol": "OR.PA",
+                            "name": "L'Oréal",
+                            "sector": "Consumer Defensive",
+                            "allocation_pct": None,
+                            "rationale": "Ramener vers 12% pour diluer le Top 3.",
+                        },
+                        {
+                            "action": "VENDRE",
+                            "symbol": "MSTR",
+                            "name": "Strategy Inc.",
+                            "sector": "Technology",
+                            "allocation_pct": None,
+                            "rationale": "Liquider cette micro-ligne incompatible qualité.",
+                        },
+                        {
+                            "action": "RENFORCER",
+                            "symbol": "WPEA.PA",
+                            "name": "iShares MSCI World PEA",
+                            "sector": "ETF Diversifié",
+                            "allocation_pct": None,
+                            "rationale": "Muscler le cœur ETF.",
+                        },
+                    ],
+                }
+            )
+        )
+
+    evaluator = GeminiStockEvaluator(api_key="test-key", http_client=fake_http_client)
+    held = [
+        SuggestPositionContext(
+            symbol="OR.PA",
+            weight_pct=23.6,
+            sector="Consumer Defensive",
+            country="France",
+            currency="EUR",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="AAPL",
+            weight_pct=23.5,
+            sector="Technology",
+            country="United States",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="MSFT",
+            weight_pct=21.9,
+            sector="Technology",
+            country="United States",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="WPEA.PA",
+            weight_pct=5.3,
+            currency="EUR",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="MSTR",
+            weight_pct=0.4,
+            sector="Technology",
+            country="United States",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+    ]
+
+    advice_pea = evaluator.advise_portfolio(
+        held_positions=held,
+        watchlist_positions=[],
+        strategy="Qualité long terme",
+        max_position_pct=25.0,
+        account_type="PEA",
+    )
+    assert [item.action for item in advice_pea.recommendations] == [
+        "ALLEGER",
+        "VENDRE",
+        "RENFORCER",
+    ]
+
+    evaluator.advise_portfolio(
+        held_positions=held,
+        watchlist_positions=[],
+        strategy="Qualité long terme",
+        max_position_pct=25.0,
+        account_type="CTO",
+    )
+
+    assert len(captured_prompts) == 2
+    prompt_pea, prompt_cto = captured_prompts
+
+    assert "Concentration Top 3 : 69.0% (alerte concentration >= 50%)" in prompt_pea
+    assert "OR.PA (23.6% >= 20.0%)" in prompt_pea
+    assert "AAPL (23.5% >= 20.0%)" in prompt_pea
+    assert "MSFT (21.9% >= 20.0%)" in prompt_pea
+    assert "Micro-lignes résiduelles (< 2%) : MSTR (0.4%)" in prompt_pea
+    assert "Règle anti-concentration" in prompt_pea
+    assert "Note chevauchement ETF" in prompt_pea
+    assert "Enveloppe fiscale : PEA uniquement" in prompt_pea
+    assert "Enveloppe fiscale : CTO (Compte-Titres Ordinaire) uniquement" in prompt_cto

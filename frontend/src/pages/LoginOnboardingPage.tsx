@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { LogOut, ShieldCheck, UserPlus } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
-import type { ProfileOut } from '../types/api';
+import type { AccountType, ProfileOut } from '../types/api';
 
 interface LoginOnboardingPageProps {
   profile: ProfileOut | null;
@@ -25,6 +25,7 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
   const [strategy, setStrategy] = useState('Croissance long terme et qualité');
   const [maxPositionPct, setMaxPositionPct] = useState('25');
   const [baseCurrency, setBaseCurrency] = useState('EUR');
+  const [accountType, setAccountType] = useState<AccountType>('CTO_PEA');
   const [includeEtfs, setIncludeEtfs] = useState(true);
   const [inviteCode, setInviteCode] = useState('');
 
@@ -65,6 +66,7 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
         strategy: strategy.trim(),
         max_position_pct: Number.isFinite(parsedPct) ? parsedPct : 25,
         base_currency: baseCurrency.trim() || null,
+        account_type: accountType,
         include_etfs: includeEtfs,
         invite_code: inviteCode.trim() || null,
       });
@@ -250,6 +252,21 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
                   <option value="CHF">CHF</option>
                 </select>
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-[#94A3B8] mb-1">
+                Type de compte
+              </label>
+              <select
+                value={accountType}
+                onChange={(e) => setAccountType(e.target.value as AccountType)}
+                className="input-surface w-full px-3.5 py-2.5 text-sm"
+              >
+                <option value="CTO_PEA">CTO &amp; PEA (Les deux)</option>
+                <option value="PEA">PEA uniquement</option>
+                <option value="CTO">CTO uniquement</option>
+              </select>
             </div>
 
             <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-white/[0.02] px-3.5 py-2.5 text-sm cursor-pointer">

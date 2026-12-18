@@ -13,7 +13,8 @@ EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
 QuoteType = Literal["EQUITY", "ETF"]
-AdviseActionType = Literal["RENFORCER", "ALLEGER", "INITIER", "DIVERSIFIER"]
+AccountType = Literal["CTO", "PEA", "CTO_PEA"]
+AdviseActionType = Literal["RENFORCER", "ALLEGER", "VENDRE", "INITIER", "DIVERSIFIER"]
 ApiUsageProvider = Literal["yfinance", "gemini"]
 ApiUsageActorType = Literal["user", "job"]
 ApiUsageStatus = Literal["success", "error"]
@@ -395,6 +396,7 @@ class PortfolioProfile(BaseModel):
     strategy: str
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
     base_currency: str | None = None
+    account_type: AccountType = "CTO_PEA"
     include_etfs: bool = True
     alerts: AlertSettings = Field(default_factory=AlertSettings)
     snapshot: PortfolioSnapshot = Field(
@@ -479,6 +481,15 @@ class PortfolioProfile(BaseModel):
     @classmethod
     def _validate_non_empty_texts(cls, value: Any) -> str:
         return _require_non_empty_str(value)
+
+    @field_validator("id", mode="after")
+    @classmethod
+    def _validate_profile_id_safety(cls, value: str) -> str:
+        if "/" in value or ".." in value:
+            raise ValueError(
+                f"Identifiant de profil invalide (caractères interdits '/' ou '..') : {value!r}."
+            )
+        return value
 
     @field_validator("email", mode="before")
     @classmethod
@@ -848,6 +859,7 @@ class StockAdvisor(Protocol):
         max_position_pct: float,
         budget_amount: float | None = None,
         include_etfs: bool = True,
+        account_type: AccountType = "CTO_PEA",
     ) -> PortfolioAdvice: ...
 
 
