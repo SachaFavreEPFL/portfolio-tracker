@@ -12,16 +12,16 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import ValidationError
 
 from portfolio_tracker.contracts import (
     AccountType,
-    AlertKind,
     AlertSettings,
     AlertStateStore,
     ApiUsageLog,
     ApiUsageStore,
     CatalogEntry,
+    PendingAlert,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
@@ -30,6 +30,7 @@ from portfolio_tracker.contracts import (
     StockAlert,
     StockCatalogStore,
     StockData,
+    StockEvaluation,
     merge_catalog_market_data,
     normalize_symbol,
 )
@@ -825,6 +826,40 @@ def _deserialize_catalog_entry(data: Any, *, symbol: str) -> CatalogEntry:
         ) from exc
 
 
+def merge_catalog_evaluation(
+    existing: CatalogEntry | None,
+    stock: StockData,
+    evaluation: StockEvaluation,
+    *,
+    market_updated_at: datetime,
+    updated_at: datetime,
+) -> CatalogEntry:
+    """Met à jour l'évaluation IA en préservant des données marché concurrentes plus récentes."""
+    normalized = normalize_symbol(stock.symbol, field_name="symbol")
+    normalized_stock = (
+        stock if stock.symbol == normalized else stock.model_copy(update={"symbol": normalized})
+    )
+    candidate_market_ts = _to_utc(market_updated_at)
+    eval_updated_ts = _to_utc(updated_at)
+
+    selected_stock = normalized_stock
+    selected_market_ts = candidate_market_ts
+    if existing is not None:
+        existing_market_ts = _to_utc(existing.market_updated_at or existing.updated_at)
+        if existing_market_ts > candidate_market_ts:
+            selected_stock = existing.stock
+            selected_market_ts = existing_market_ts
+
+    return CatalogEntry(
+        symbol=normalized,
+        stock=selected_stock,
+        evaluation=evaluation,
+        updated_at=eval_updated_ts,
+        market_updated_at=selected_market_ts,
+        evaluation_updated_at=eval_updated_ts,
+    )
+
+
 class FirestoreCatalogStore(_BaseFirestoreStore, StockCatalogStore):
     """Stockage Firestore (collection `catalog`) implémentant `StockCatalogStore`."""
 
@@ -921,6 +956,58 @@ class FirestoreCatalogStore(_BaseFirestoreStore, StockCatalogStore):
         except Exception as exc:
             raise FirestoreStoreError(
                 f"Impossible de mettre à jour les données marché '{normalized}' : {exc}"
+            ) from exc
+
+    def update_evaluation(
+        self,
+        stock: StockData,
+        evaluation: StockEvaluation,
+        *,
+        market_updated_at: datetime | None = None,
+        updated_at: datetime | None = None,
+    ) -> CatalogEntry:
+        """Met à jour l'évaluation IA d'un titre dans une transaction Firestore.
+
+        Préserve `existing.stock` et `existing.market_updated_at` si une donnée marché
+        plus récente a été écrite concurremment depuis la lecture préalable.
+        """
+        normalized = normalize_symbol(stock.symbol, field_name="symbol")
+        now_utc = _to_utc(updated_at) if updated_at is not None else datetime.now(UTC)
+        candidate_market_ts = (
+            _to_utc(market_updated_at) if market_updated_at is not None else now_utc
+        )
+        client = self._get_client()
+        doc_ref = self._collection().document(normalized)
+
+        def _tx_update(transaction: Any) -> CatalogEntry:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            existing = (
+                _deserialize_catalog_entry(snapshot.to_dict(), symbol=normalized)
+                if getattr(snapshot, "exists", False)
+                else None
+            )
+            entry = merge_catalog_evaluation(
+                existing,
+                stock,
+                evaluation,
+                market_updated_at=candidate_market_ts,
+                updated_at=now_utc,
+            )
+            transaction.set(doc_ref, _serialize_catalog_entry(entry, symbol=normalized))
+            return entry
+
+        try:
+            result: CatalogEntry = _run_transaction(client, _tx_update)
+            return result
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur transactionnelle Firestore lors de la mise à jour d'évaluation '{normalized}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de mettre à jour l'évaluation '{normalized}' : {exc}"
             ) from exc
 
     def delete_entry(self, symbol: str) -> None:
@@ -1086,43 +1173,6 @@ class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
             ) from exc
 
 
-class PendingAlert(BaseModel):
-    """Alerte passive non lue persistée dans la boîte de réception d'un profil."""
-
-    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
-
-    id: str
-    symbol: str
-    kind: AlertKind
-    title: str
-    detail: str
-    created_at: datetime
-
-    @field_validator("id", "title", "detail", mode="before")
-    @classmethod
-    def _validate_non_empty_text(cls, value: Any) -> str:
-        if not isinstance(value, str):
-            raise ValueError("Ce champ doit être une chaîne non vide.")
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Ce champ ne peut pas être vide.")
-        return cleaned
-
-    @field_validator("symbol", mode="before")
-    @classmethod
-    def _normalize_alert_symbol(cls, value: Any) -> str:
-        return normalize_symbol(value, field_name="symbol")
-
-    @field_validator("created_at", mode="before")
-    @classmethod
-    def _normalize_created_at(cls, value: Any) -> datetime:
-        if isinstance(value, datetime):
-            return _to_utc(value)
-        if isinstance(value, str):
-            return _to_utc(datetime.fromisoformat(value))
-        raise ValueError("created_at doit être un horodatage ISO ou datetime.")
-
-
 class AlertInboxStore(Protocol):
     """Contrat de lecture/écriture des alertes non lues d'un profil."""
 
@@ -1186,8 +1236,27 @@ def _parse_alert_inbox_doc(
             raise FirestoreStoreError(
                 f"Entrée d'alerte invalide dans alert_inbox/{profile_id} : dictionnaire attendu."
             )
+        normalized_item = dict(item)
+        # contracts.PendingAlert définit une valeur par défaut pour created_at :
+        # on l'exige ici explicitement pour rejeter les documents Firestore incomplets.
+        raw_created_at = normalized_item.get("created_at")
+        if isinstance(raw_created_at, datetime):
+            normalized_item["created_at"] = _to_utc(raw_created_at)
+        elif isinstance(raw_created_at, str):
+            try:
+                normalized_item["created_at"] = _to_utc(datetime.fromisoformat(raw_created_at))
+            except ValueError as exc:
+                raise FirestoreStoreError(
+                    f"Alerte invalide dans alert_inbox/{profile_id} : "
+                    f"created_at ISO invalide ({exc})."
+                ) from exc
+        else:
+            raise FirestoreStoreError(
+                f"Alerte invalide dans alert_inbox/{profile_id} : "
+                "created_at doit être un horodatage ISO ou datetime."
+            )
         try:
-            parsed.append(PendingAlert.model_validate(dict(item)))
+            parsed.append(PendingAlert.model_validate(normalized_item))
         except ValidationError as exc:
             raise FirestoreStoreError(
                 f"Alerte invalide dans alert_inbox/{profile_id} : {exc}"

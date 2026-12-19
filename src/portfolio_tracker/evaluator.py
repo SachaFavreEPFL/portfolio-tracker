@@ -3,7 +3,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -173,6 +173,7 @@ _ADVISE_RESPONSE_SCHEMA: dict[str, Any] = {
                     "name": {"type": "STRING"},
                     "sector": {"type": "STRING"},
                     "allocation_pct": {"type": "NUMBER", "nullable": True},
+                    "target_weight_pct": {"type": "NUMBER", "nullable": True},
                     "rationale": {"type": "STRING"},
                 },
                 "required": ["action", "symbol", "name", "sector", "rationale"],
@@ -639,10 +640,16 @@ def _build_advise_prompt(
         "- Mode déploiement de budget : l'utilisateur souhaite investir un nouveau budget. "
         "Propose au moins une recommandation d'achat (`RENFORCER`, `INITIER` ou `DIVERSIFIER`). "
         "Chaque ligne d'achat doit recevoir un `allocation_pct` (> 0) dont la somme totale vaut "
-        "EXACTEMENT 100.0. Toute éventuelle ligne `ALLEGER` ou `VENDRE` doit avoir `allocation_pct` à 0 ou null.\n"
+        "EXACTEMENT 100.0. Toute éventuelle ligne `ALLEGER` ou `VENDRE` doit avoir `allocation_pct` à 0 ou null. "
+        "Mets `target_weight_pct` à null en mode budget.\n"
         if has_budget
         else "- Mode diagnostic global (sans nouveau budget à déployer) : mets `allocation_pct` à null "
-        "pour chaque recommandation.\n"
+        "pour chaque recommandation, et renseigne OBLIGATOIREMENT `target_weight_pct` (pourcentage cible du "
+        "portefeuille total entre 0 et 100) cohérent avec l'action :\n"
+        "  * `ALLEGER` : `target_weight_pct` strictement inférieur au poids actuel et strictement positif (> 0).\n"
+        "  * `VENDRE` : `target_weight_pct` égal à 0.0 (liquidation totale).\n"
+        "  * `RENFORCER` : `target_weight_pct` strictement supérieur au poids actuel.\n"
+        "  * `INITIER` / `DIVERSIFIER` : `target_weight_pct` strictement positif (> 0).\n"
     )
     etf_instructions = (
         "- Préférence ETF activée (`include_etfs=True`) : intègre les ETF existants dans le diagnostic "
@@ -680,7 +687,7 @@ def _build_advise_prompt(
         f"Titres suivis en watchlist (non détenus) :\n{watchlist_block}\n\n"
         "Contraintes impératives :\n"
         "- Réponds en français au format JSON strict conforme au schéma : "
-        '{"diagnosis": "...", "recommendations": [{"action", "symbol", "name", "sector", "allocation_pct", "rationale"}]}.\n'
+        '{"diagnosis": "...", "recommendations": [{"action", "symbol", "name", "sector", "allocation_pct", "target_weight_pct", "rationale"}]}.\n'
         f"- `diagnosis` : UNE seule brève phrase en français ({MAX_DIAGNOSIS_LENGTH} caractères maximum) "
         "expliquant directement ce qui déséquilibre le portefeuille ou ce qu'il faut améliorer.\n"
         "- `recommendations` : entre 3 et 5 recommandations distinctes (aucun symbole en doublon).\n"
@@ -1115,6 +1122,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
         watchlist_symbols: set[str],
         budget_amount: float | None,
         sources: list[str],
+        held_weights: Mapping[str, float | None] | None = None,
     ) -> PortfolioAdvice:
         """Valide le diagnostic et les recommandations contre le portefeuille, le budget et Yahoo Finance."""
         if not isinstance(parsed, dict):
@@ -1203,6 +1211,48 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
                     items[idx] = items[idx].model_copy(
                         update={"allocation_pct": normalized_pct}
                     )
+        else:
+            for item in items:
+                if item.target_weight_pct is None:
+                    raise ValueError(
+                        f"la recommandation '{item.symbol}' ({item.action}) doit renseigner "
+                        "target_weight_pct en mode sans budget"
+                    )
+                current_weight = held_weights.get(item.symbol) if held_weights is not None else None
+                if item.action == "VENDRE":
+                    if item.target_weight_pct != 0.0:
+                        raise ValueError(
+                            f"action VENDRE pour '{item.symbol}' doit avoir target_weight_pct égal à 0.0 "
+                            f"(reçu : {item.target_weight_pct})"
+                        )
+                elif item.action == "ALLEGER":
+                    if item.target_weight_pct <= 0.0:
+                        raise ValueError(
+                            f"action ALLEGER pour '{item.symbol}' doit avoir target_weight_pct "
+                            f"strictement positif (reçu : {item.target_weight_pct}) ; utiliser VENDRE pour 0.0"
+                        )
+                    if current_weight is not None and item.target_weight_pct >= current_weight:
+                        raise ValueError(
+                            f"action ALLEGER pour '{item.symbol}' doit avoir target_weight_pct "
+                            f"({item.target_weight_pct}%) strictement inférieur au poids actuel ({current_weight:.2f}%)"
+                        )
+                elif item.action == "RENFORCER":
+                    if item.target_weight_pct <= 0.0:
+                        raise ValueError(
+                            f"action RENFORCER pour '{item.symbol}' doit avoir target_weight_pct "
+                            "strictement positif"
+                        )
+                    if current_weight is not None and item.target_weight_pct <= current_weight:
+                        raise ValueError(
+                            f"action RENFORCER pour '{item.symbol}' doit avoir target_weight_pct "
+                            f"({item.target_weight_pct}%) strictement supérieur au poids actuel ({current_weight:.2f}%)"
+                        )
+                elif item.action in ("INITIER", "DIVERSIFIER"):
+                    if item.target_weight_pct <= 0.0:
+                        raise ValueError(
+                            f"action {item.action} pour '{item.symbol}' doit avoir target_weight_pct "
+                            "strictement positif"
+                        )
 
         if self._market_data is not None:
             known_symbols = held_symbols | watchlist_symbols
@@ -1252,10 +1302,11 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
                 )
             budget_amount = float(budget_amount)
 
-        held_symbols = {
-            normalize_symbol(position.symbol, field_name="symbol")
+        held_weights: dict[str, float | None] = {
+            normalize_symbol(position.symbol, field_name="symbol"): position.weight_pct
             for position in held_positions
         }
+        held_symbols = set(held_weights)
         watchlist_symbols = {
             normalize_symbol(position.symbol, field_name="symbol")
             for position in watchlist_positions
@@ -1280,7 +1331,11 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
                     " En mode budget, la somme des allocation_pct sur les lignes d'achat "
                     "(RENFORCER, INITIER, DIVERSIFIER) doit valoir 100.0 et ALLEGER/VENDRE doit valoir 0 ou null."
                     if budget_amount is not None
-                    else ""
+                    else (
+                        " En mode sans budget, chaque recommandation doit fournir target_weight_pct "
+                        "(0.0 pour VENDRE, 0 < cible < poids actuel pour ALLEGER, "
+                        "cible > poids actuel pour RENFORCER, cible > 0 pour INITIER/DIVERSIFIER)."
+                    )
                 )
                 prompt = (
                     f"{base_prompt}\n\n"
@@ -1324,6 +1379,7 @@ class GeminiStockEvaluator(StockEvaluator, StockSuggester, StockAdvisor):
                     watchlist_symbols=watchlist_symbols,
                     budget_amount=budget_amount,
                     sources=sources,
+                    held_weights=held_weights,
                 )
             except (ValidationError, ValueError) as exc:
                 if isinstance(exc, ValidationError):

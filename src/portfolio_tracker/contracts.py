@@ -8,6 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MAX_COMMENT_LENGTH = 200
 MAX_RATIONALE_LENGTH = 280
 MAX_DIAGNOSIS_LENGTH = 240
+MAX_COOLDOWN_HOURS = 8760
+MAX_BASE_CURRENCY_LENGTH = 10
+MAX_POSITION_SHARES = 1_000_000_000.0
+MAX_POSITION_AVG_COST = 1_000_000_000.0
+MAX_PORTFOLIO_CASH = 1_000_000_000.0
+MAX_PORTFOLIO_POSITIONS = 200
+MAX_CATALOG_ENTRIES = 500
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -226,8 +233,8 @@ class PortfolioPosition(BaseModel):
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     symbol: str
-    shares: float = Field(ge=0)
-    avg_cost: float | None = Field(default=None, gt=0)
+    shares: float = Field(ge=0, le=MAX_POSITION_SHARES)
+    avg_cost: float | None = Field(default=None, gt=0, le=MAX_POSITION_AVG_COST)
 
     @field_validator("symbol", mode="before")
     @classmethod
@@ -247,8 +254,11 @@ class PortfolioSnapshot(BaseModel):
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     updated_at: datetime
-    positions: list[PortfolioPosition] = Field(default_factory=list)
-    cash: float = Field(default=0.0, ge=0)
+    positions: list[PortfolioPosition] = Field(
+        default_factory=list,
+        max_length=MAX_PORTFOLIO_POSITIONS,
+    )
+    cash: float = Field(default=0.0, ge=0, le=MAX_PORTFOLIO_CASH)
 
     @field_validator("cash", mode="before")
     @classmethod
@@ -300,7 +310,7 @@ class AlertSettings(BaseModel):
     notify_rebalance: bool = True
     notify_watch: bool = True
     score_drop_threshold: int = Field(default=10, ge=1, le=100)
-    cooldown_hours: int = Field(default=168, ge=0)
+    cooldown_hours: int = Field(default=168, ge=0, le=MAX_COOLDOWN_HOURS)
 
     @model_validator(mode="before")
     @classmethod
@@ -509,7 +519,13 @@ class PortfolioProfile(BaseModel):
         if not isinstance(value, str):
             raise ValueError("base_currency doit être une chaîne de caractères ou None.")
         cleaned = value.strip().upper()
-        return cleaned or None
+        if not cleaned:
+            return None
+        if len(cleaned) > MAX_BASE_CURRENCY_LENGTH:
+            raise ValueError(
+                f"base_currency invalide : '{cleaned}' (longueur maximale : {MAX_BASE_CURRENCY_LENGTH})."
+            )
+        return cleaned
 
     @field_validator("max_position_pct", mode="before")
     @classmethod
@@ -743,6 +759,7 @@ class PortfolioAdviceItem(BaseModel):
     name: str
     sector: str
     allocation_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    target_weight_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     rationale: str
 
     @field_validator("symbol", mode="before")
@@ -760,6 +777,11 @@ class PortfolioAdviceItem(BaseModel):
     @classmethod
     def _reject_bool_allocation(cls, value: Any) -> Any:
         return _reject_bool_number(value, field_name="allocation_pct")
+
+    @field_validator("target_weight_pct", mode="before")
+    @classmethod
+    def _reject_bool_target_weight(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="target_weight_pct")
 
     @field_validator("rationale", mode="before")
     @classmethod

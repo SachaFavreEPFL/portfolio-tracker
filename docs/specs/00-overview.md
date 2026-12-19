@@ -37,6 +37,7 @@ Faire évoluer `02-portfolio-tracker` d'un outil CLI mono-utilisateur vers un as
 | **24. Refonte alertes DCA & Cherry Picking** | *(À venir)* Simplification à 2 signaux actionnables (`REBALANCE`, `WATCH`) affichés directement dans la PWA | [`23-alerts-refonte-dca.md`](23-alerts-refonte-dca.md) |
 | **25. Prise en compte des ETF** | *(À venir)* Détection `EQUITY`/`ETF`, paramètre `include_etfs` (défaut `True`) et adaptation des prompts Gemini (`eval`, `suggest`, `advise`) | [`24-etf-support.md`](24-etf-support.md) |
 | **26. Nettoyage infra GCP (env, secrets & GCS)** | *(À faire après #21)* Suppression des variables d'env, secrets Secret Manager (`TELEGRAM_*`) et accès/bucket GCS obsolètes | [`25-cleanup-gcp-env-and-secrets.md`](25-cleanup-gcp-env-and-secrets.md) |
+| **27. Cibles `%` et montants indicatifs sur `advise`** | Ajout de `target_weight_pct`, calcul serveur d'un montant indicatif arrondi (`estimated_amount_delta`, sans nombre d'actions ni exécution 1-clic) et correctif devise sur `GET /api/portfolio` | [`26-advise-targets-and-amounts.md`](26-advise-targets-and-amounts.md) |
 
 ## 3. Principes d'architecture conservés
 - **Contrats séparés** : tous les modèles Pydantic (`frozen=True`) et `Protocol` restent dans `src/portfolio_tracker/contracts.py`.

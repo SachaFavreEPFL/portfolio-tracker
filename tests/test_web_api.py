@@ -13,6 +13,9 @@ from google.oauth2 import id_token
 
 from portfolio_tracker.alerts import JsonAlertStateStore
 from portfolio_tracker.contracts import (
+    MAX_CATALOG_ENTRIES,
+    MAX_PORTFOLIO_POSITIONS,
+    MAX_POSITION_SHARES,
     AlertKind,
     CatalogEntry,
     DiversificationIdea,
@@ -41,11 +44,13 @@ from portfolio_tracker.gcs_store import GcsPreconditionError
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.web import (
     CONTENT_SECURITY_POLICY,
+    MAX_CATALOG_ENTRIES_ENV_VAR,
     MONTHLY_JOB_SECRET_HEADER,
     PWA_SESSION_COOKIE_NAME,
     _sign_session_token,
     _SlidingWindowRateLimiter,
     create_app,
+    resolve_max_catalog_entries,
 )
 
 
@@ -254,7 +259,7 @@ def _mock_google_id_token(
         _ = (request, audience)
         if token not in tokens:
             raise ValueError("Jeton Google invalide")
-        return tokens[token]
+        return {"iss": "https://accounts.google.com", **tokens[token]}
 
     monkeypatch.setattr(id_token, "verify_oauth2_token", _fake_verify)
 
@@ -1208,6 +1213,7 @@ def test_auth_rate_limiting_returns_429_with_retry_after(
     tmp_path: Path,
 ) -> None:
     """Vérifie le rate limiting (429 + Retry-After) sur /api/auth/google et /api/auth/register."""
+    monkeypatch.setenv("K_SERVICE", "portfolio-tracker")
     alice = _make_profile()
     store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
     _mock_google_id_token(
@@ -1265,6 +1271,8 @@ def test_auth_rate_limiting_ignores_spoofed_x_forwarded_for_prefix(
     tmp_path: Path,
 ) -> None:
     """Vérifie que seule l'IP de droite de X-Forwarded-For fait foi (anti-spoofing)."""
+    monkeypatch.setenv("K_SERVICE", "portfolio-tracker")
+    monkeypatch.setenv("PWA_INVITE_CODE", "test-invite")
     alice = _make_profile()
     store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
     _mock_google_id_token(
@@ -1293,7 +1301,12 @@ def test_auth_rate_limiting_ignores_spoofed_x_forwarded_for_prefix(
 
     resp_register = client.post(
         "/api/auth/register",
-        json={"id_token": "bob-token", "name": "Bob", "strategy": "Croissance"},
+        json={
+            "id_token": "bob-token",
+            "name": "Bob",
+            "strategy": "Croissance",
+            "invite_code": "test-invite",
+        },
         headers={"X-Forwarded-For": "10.0.0.2, 1.2.3.4"},
     )
     assert resp_register.status_code == 201
@@ -1309,7 +1322,12 @@ def test_auth_rate_limiting_ignores_spoofed_x_forwarded_for_prefix(
 
     limited_register = client.post(
         "/api/auth/register",
-        json={"id_token": "carol-token", "name": "Carol", "strategy": "Croissance"},
+        json={
+            "id_token": "carol-token",
+            "name": "Carol",
+            "strategy": "Croissance",
+            "invite_code": "test-invite",
+        },
         headers={"X-Forwarded-For": "10.0.0.4, 1.2.3.4"},
     )
     assert limited_register.status_code == 429
@@ -1325,7 +1343,12 @@ def test_auth_rate_limiting_ignores_spoofed_x_forwarded_for_prefix(
 
     other_register = client.post(
         "/api/auth/register",
-        json={"id_token": "carol-token", "name": "Carol", "strategy": "Croissance"},
+        json={
+            "id_token": "carol-token",
+            "name": "Carol",
+            "strategy": "Croissance",
+            "invite_code": "test-invite",
+        },
         headers={"X-Forwarded-For": "10.0.0.1, 5.6.7.8"},
     )
     assert other_register.status_code == 201
@@ -2905,3 +2928,814 @@ def test_api_http_exception_does_not_leak_internal_details(
     fs_detail = fs_resp.json()["detail"]
     assert fs_detail == "Stockage des préférences indisponible."
     assert "internal-firestore-secret" not in fs_detail
+
+
+def test_api_advise_enriches_items_with_targets_rounded_deltas_and_currency(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie target_weight_pct, estimated_amount_delta arrondi et currency sur POST /api/advise."""
+
+    class _CustomAdvisor:
+        def __init__(self, advice: PortfolioAdvice) -> None:
+            self._advice = advice
+
+        def advise_portfolio(
+            self,
+            *,
+            held_positions: Sequence[SuggestPositionContext],
+            watchlist_positions: Sequence[SuggestPositionContext],
+            strategy: str,
+            max_position_pct: float,
+            budget_amount: float | None = None,
+            include_etfs: bool = True,
+            account_type: str = "CTO_PEA",
+        ) -> PortfolioAdvice:
+            _ = (
+                held_positions,
+                watchlist_positions,
+                strategy,
+                max_position_pct,
+                budget_amount,
+                include_etfs,
+                account_type,
+            )
+            return self._advice
+
+    # Portefeuille total = 10*100 (AAPL) + 10*100 (MSFT) + 5*10 (MSTR) + 0 cash = 2050 EUR
+    # Cible AAPL 20% = 410 EUR -> delta = 410 - 1000 = -590 EUR (arrondi dizaine)
+    # Cible MSTR 0% (VENDRE) -> delta = -50 EUR (arrondi unité car < 100)
+    # Cible JNJ 15% = 307.5 EUR -> arrondi dizaine = 310 EUR
+    # Incohérence ALLEGER sur MSFT (cible 80% > 48.78%) -> delta = None
+    # Incohérence INITIER sur SAP.DE (target_weight_pct=None) -> delta = None
+    advice_no_budget = PortfolioAdvice(
+        diagnosis="Rééquilibrage cible en pourcentage.",
+        recommendations=[
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="AAPL",
+                name="Apple Inc.",
+                sector="Technologie",
+                target_weight_pct=20.0,
+                rationale="Ramener à 20%.",
+            ),
+            PortfolioAdviceItem(
+                action="VENDRE",
+                symbol="MSTR",
+                name="Strategy Inc.",
+                sector="Technologie",
+                target_weight_pct=0.0,
+                rationale="Sortir de la micro-ligne.",
+            ),
+            PortfolioAdviceItem(
+                action="INITIER",
+                symbol="JNJ",
+                name="Johnson & Johnson",
+                sector="Santé",
+                target_weight_pct=15.0,
+                rationale="Initier une ligne défensive.",
+            ),
+            PortfolioAdviceItem(
+                action="ALLEGER",
+                symbol="MSFT",
+                name="Microsoft Corp.",
+                sector="Technologie",
+                target_weight_pct=80.0,
+                rationale="Cas incohérent testé pour signe.",
+            ),
+            PortfolioAdviceItem(
+                action="DIVERSIFIER",
+                symbol="SAP.DE",
+                name="SAP SE",
+                sector="Logiciels",
+                target_weight_pct=None,
+                rationale="Cas sans cible testé pour None.",
+            ),
+        ],
+        model="gemini-test",
+    )
+
+    alice = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=10.0, avg_cost=90.0),
+            PortfolioPosition(symbol="MSFT", shares=10.0, avg_cost=95.0),
+            PortfolioPosition(symbol="MSTR", shares=5.0, avg_cost=12.0),
+        ],
+        cash=0.0,
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=100.0, currency="EUR"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft Corp.", price=100.0, currency="EUR"),
+            "MSTR": StockData(symbol="MSTR", name="Strategy Inc.", price=10.0, currency="EUR"),
+        }
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        advisor=_CustomAdvisor(advice_no_budget),
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.post("/api/advise")
+    assert resp.status_code == 200
+    items = {item["symbol"]: item for item in resp.json()["recommendations"]}
+
+    assert items["AAPL"]["target_weight_pct"] == 20.0
+    assert items["AAPL"]["estimated_amount_delta"] == -590.0
+    assert items["AAPL"]["currency"] == "EUR"
+
+    assert items["MSTR"]["target_weight_pct"] == 0.0
+    assert items["MSTR"]["estimated_amount_delta"] == -50.0
+    assert items["MSTR"]["currency"] == "EUR"
+
+    assert items["JNJ"]["target_weight_pct"] == 15.0
+    assert items["JNJ"]["estimated_amount_delta"] == 310.0
+    assert items["JNJ"]["currency"] == "EUR"
+
+    # Signe incohérent ou cible absente -> None
+    assert items["MSFT"]["estimated_amount_delta"] is None
+    assert items["SAP.DE"]["estimated_amount_delta"] is None
+
+    # Mode sans valorisation disponible (portefeuille vide) -> delta None, currency fallback
+    empty_alice = _make_profile(profile_id="bob", name="Bob", email="bob@example.com", positions=[], cash=0.0)
+    empty_app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[empty_alice])),
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog_empty"),
+        market_data=_FakeMarketDataProvider({}),
+        advisor=_CustomAdvisor(
+            PortfolioAdvice(
+                diagnosis="Portefeuille vide.",
+                recommendations=[
+                    PortfolioAdviceItem(
+                        action="INITIER",
+                        symbol="JNJ",
+                        name="Johnson & Johnson",
+                        sector="Santé",
+                        target_weight_pct=25.0,
+                        rationale="Première ligne.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="DIVERSIFIER",
+                        symbol="MC.PA",
+                        name="LVMH",
+                        sector="Luxe",
+                        target_weight_pct=20.0,
+                        rationale="Deuxième ligne.",
+                    ),
+                    PortfolioAdviceItem(
+                        action="DIVERSIFIER",
+                        symbol="SAP.DE",
+                        name="SAP SE",
+                        sector="Logiciels",
+                        target_weight_pct=15.0,
+                        rationale="Troisième ligne.",
+                    ),
+                ],
+                model="gemini-test",
+            )
+        ),
+        ai_cooldown_seconds=0.0,
+    )
+    _mock_google_id_token(
+        monkeypatch,
+        {"bob-token": {"email": "bob@example.com", "email_verified": True}},
+    )
+    empty_client = TestClient(empty_app, headers={"Origin": "http://testserver"})
+    assert empty_client.post("/api/auth/google", json={"id_token": "bob-token"}).status_code == 200
+    empty_resp = empty_client.post("/api/advise")
+    assert empty_resp.status_code == 200
+    for rec in empty_resp.json()["recommendations"]:
+        assert rec["estimated_amount_delta"] is None
+        assert rec["currency"] == "EUR"
+
+
+def test_api_advise_budget_mode_computes_estimated_amount_delta_from_allocation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """En mode budget, estimated_amount_delta repose sur budget_amount * allocation_pct / 100."""
+    alice = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=5.0, avg_cost=100.0)],
+        cash=0.0,
+    )
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="EUR")}
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        advisor=_FakeAdvisor(),
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # _FakeAdvisor retourne : ALLEGER AAPL (alloc 0), INITIER JNJ (60%), DIVERSIFIER MC.PA (40%)
+    resp = client.post("/api/advise", json={"budget_amount": 255.0})
+    assert resp.status_code == 200
+    items = {item["symbol"]: item for item in resp.json()["recommendations"]}
+
+    assert items["AAPL"]["estimated_amount_delta"] is None
+    assert items["AAPL"]["currency"] == "EUR"
+    # 255 * 0.60 = 153 -> arrondi dizaine = 150
+    assert items["JNJ"]["estimated_amount_delta"] == 150.0
+    assert items["JNJ"]["currency"] == "EUR"
+    # 255 * 0.40 = 102 -> arrondi dizaine = 100
+    assert items["MC.PA"]["estimated_amount_delta"] == 100.0
+    assert items["MC.PA"]["currency"] == "EUR"
+
+    # Petit budget (< 100 EUR par ligne) -> arrondi à l'unité
+    small_resp = client.post("/api/advise", json={"budget_amount": 105.0})
+    assert small_resp.status_code == 200
+    small_items = {item["symbol"]: item for item in small_resp.json()["recommendations"]}
+    # 105 * 0.60 = 63 -> arrondi unité = 63
+    assert small_items["JNJ"]["estimated_amount_delta"] == 63.0
+    # 105 * 0.40 = 42 -> arrondi unité = 42
+    assert small_items["MC.PA"]["estimated_amount_delta"] == 42.0
+
+
+def test_api_portfolio_returns_valuation_currency_for_converted_usd_positions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """GET /api/portfolio renvoie valuation.currency (EUR) lorsque les montants sont convertis depuis USD."""
+    alice = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=10.0, avg_cost=150.0)],
+        cash=0.0,
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(
+                symbol="AAPL",
+                name="Apple Inc.",
+                price=200.0,
+                currency="USD",
+                sector="Technologie",
+            ),
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.9),
+        }
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/portfolio")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["currency"] == "EUR"
+    assert len(body["positions"]) == 1
+    pos = body["positions"][0]
+    assert pos["symbol"] == "AAPL"
+    assert pos["currency"] == "EUR"
+    assert pos["price"] == pytest.approx(180.0)
+    assert pos["market_value"] == pytest.approx(1800.0)
+
+
+def test_api_eval_symbol_uses_update_evaluation_when_supported_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    stale_stock = StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD")
+    newer_stock = StockData(symbol="AAPL", name="Apple Inc.", price=225.0, currency="USD")
+    newer_market_dt = datetime(2026, 12, 19, 9, 5, tzinfo=UTC)
+    market_data = _FakeMarketDataProvider({"AAPL": stale_stock})
+
+    class _AtomicEvalCatalogStore:
+        def __init__(self) -> None:
+            self.update_eval_calls = 0
+            self.save_entry_calls = 0
+
+        def get_entry(self, symbol: str) -> CatalogEntry | None:
+            _ = symbol
+            return None
+
+        def save_entry(self, entry: CatalogEntry) -> None:
+            _ = entry
+            self.save_entry_calls += 1
+
+        def delete_entry(self, symbol: str) -> None:
+            _ = symbol
+
+        def list_symbols(self) -> set[str]:
+            return set()
+
+        def update_evaluation(
+            self,
+            stock: StockData,
+            evaluation: StockEvaluation,
+            *,
+            market_updated_at: datetime | None = None,
+            updated_at: datetime | None = None,
+        ) -> CatalogEntry:
+            _ = (stock, market_updated_at)
+            self.update_eval_calls += 1
+            resolved_ts = updated_at or datetime.now(UTC)
+            return CatalogEntry(
+                symbol="AAPL",
+                stock=newer_stock,
+                evaluation=evaluation,
+                updated_at=resolved_ts,
+                market_updated_at=newer_market_dt,
+                evaluation_updated_at=resolved_ts,
+            )
+
+    atomic_catalog = _AtomicEvalCatalogStore()
+    app_atomic = create_app(
+        store=store,
+        catalog_store=atomic_catalog,  # type: ignore[arg-type]
+        market_data=market_data,
+        evaluator=_FakeEvaluator(),
+    )
+    client_atomic = TestClient(app_atomic, headers={"Origin": "http://testserver"})
+    assert client_atomic.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    resp_atomic = client_atomic.post("/api/eval/AAPL")
+    assert resp_atomic.status_code == 200
+    assert atomic_catalog.update_eval_calls == 1
+    assert atomic_catalog.save_entry_calls == 0
+    assert resp_atomic.json()["stock"]["price"] == 225.0
+
+    # Store sans update_evaluation -> repli vers save_entry.
+    class _LegacyCatalogStore:
+        def __init__(self) -> None:
+            self.saved_entries: list[CatalogEntry] = []
+
+        def get_entry(self, symbol: str) -> CatalogEntry | None:
+            _ = symbol
+            return None
+
+        def save_entry(self, entry: CatalogEntry) -> None:
+            self.saved_entries.append(entry)
+
+        def delete_entry(self, symbol: str) -> None:
+            _ = symbol
+
+        def list_symbols(self) -> set[str]:
+            return set()
+
+    legacy_catalog = _LegacyCatalogStore()
+    app_legacy = create_app(
+        store=store,
+        catalog_store=legacy_catalog,  # type: ignore[arg-type]
+        market_data=market_data,
+        evaluator=_FakeEvaluator(),
+    )
+    client_legacy = TestClient(app_legacy, headers={"Origin": "http://testserver"})
+    assert client_legacy.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    resp_legacy = client_legacy.post("/api/eval/AAPL")
+    assert resp_legacy.status_code == 200
+    assert len(legacy_catalog.saved_entries) == 1
+    assert resp_legacy.json()["stock"]["price"] == 200.0
+    _ = tmp_path
+
+
+def test_session_cookie_secure_flag_ignores_forwarded_proto_outside_cloud_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider({}),
+    )
+
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    local_client = TestClient(
+        app,
+        base_url="http://localhost",
+        headers={"Origin": "http://localhost", "X-Forwarded-Proto": "https"},
+    )
+    resp_local = local_client.post("/api/auth/google", json={"id_token": "alice-token"})
+    assert resp_local.status_code == 200
+    assert "Secure" not in resp_local.headers.get("set-cookie", "")
+
+    monkeypatch.setenv("K_SERVICE", "portfolio-tracker")
+    cloud_client = TestClient(
+        app,
+        base_url="http://localhost",
+        headers={"Origin": "https://localhost", "X-Forwarded-Proto": "https"},
+    )
+    resp_cloud = cloud_client.post("/api/auth/google", json={"id_token": "alice-token"})
+    assert resp_cloud.status_code == 200
+    assert "Secure" in resp_cloud.headers.get("set-cookie", "")
+
+
+def test_google_id_token_rejects_missing_or_unauthorized_issuer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+
+    def _fake_verify(token: str, request: Any, audience: str | None = None) -> dict[str, Any]:
+        _ = (request, audience)
+        if token == "missing-iss":
+            return {"email": "alice@example.com", "email_verified": True}
+        if token == "wrong-iss":
+            return {
+                "iss": "https://evil.example.com",
+                "email": "alice@example.com",
+                "email_verified": True,
+            }
+        raise ValueError("unexpected token")
+
+    monkeypatch.setattr(id_token, "verify_oauth2_token", _fake_verify)
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider({}),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    resp_missing = client.post("/api/auth/google", json={"id_token": "missing-iss"})
+    assert resp_missing.status_code == 401
+
+    resp_wrong = client.post("/api/auth/google", json={"id_token": "wrong-iss"})
+    assert resp_wrong.status_code == 401
+
+
+def test_auth_rate_limiting_ignores_x_forwarded_for_outside_cloud_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Hors Cloud Run (K_SERVICE absent), X-Forwarded-For ne permet pas de contourner la limite."""
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        auth_rate_limit_max=2,
+        auth_rate_limit_window_seconds=60.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    for ip in ("1.1.1.1", "2.2.2.2"):
+        resp = client.post(
+            "/api/auth/google",
+            json={"id_token": "alice-token"},
+            headers={"X-Forwarded-For": ip},
+        )
+        assert resp.status_code == 200
+
+    blocked = client.post(
+        "/api/auth/google",
+        json={"id_token": "alice-token"},
+        headers={"X-Forwarded-For": "3.3.3.3"},
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+
+
+def test_api_input_bounds_return_422(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Vérifie les bornes Pydantic sur les endpoints d'inscription, profil, alertes et conseil."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {
+            "alice-token": {"email": "alice@example.com", "email_verified": True},
+            "bob-token": {"email": "bob@example.com", "email_verified": True},
+        },
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider({}),
+        alert_inbox_store=InMemoryAlertInboxStore(),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    # Inscription : bornes base_currency (>10) et invite_code (>128)
+    assert (
+        client.post(
+            "/api/auth/register",
+            json={
+                "id_token": "bob-token",
+                "name": "Bob",
+                "strategy": "Croissance",
+                "base_currency": "ABCDEFGHIJK",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/auth/register",
+            json={
+                "id_token": "bob-token",
+                "name": "Bob",
+                "strategy": "Croissance",
+                "invite_code": "x" * 129,
+            },
+        ).status_code
+        == 422
+    )
+
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Profil / alertes / conseil / ack
+    assert client.patch("/api/profile", json={"base_currency": "ABCDEFGHIJK"}).status_code == 422
+    assert client.patch("/api/profile/alerts", json={"cooldown_hours": 8761}).status_code == 422
+    assert client.post("/api/advise", json={"budget_amount": 1_000_000_001}).status_code == 422
+    assert (
+        client.post("/api/alerts/ack", json={"alert_ids": [f"a{i}" for i in range(101)]}).status_code
+        == 422
+    )
+
+
+def test_eval_symbol_respects_ai_cooldown_and_search_rate_limit_without_calling_yfinance(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Pendant le cooldown IA ou au-delà du rate-limit recherche, yfinance n'est pas appelé."""
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA Corp", price=120.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft Corp", price=420.0, currency="USD"),
+            "AAPL": StockData(symbol="AAPL", name="Apple Inc", price=220.0, currency="USD"),
+        }
+    )
+    evaluator = _FakeEvaluator()
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        evaluator=evaluator,
+        ai_cooldown_seconds=60.0,
+        search_rate_limit_max=1,
+        search_rate_limit_window_seconds=60.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # 1er appel sur symbole non caché : OK, 1 appel yfinance et 1 appel IA
+    resp_ok = client.post("/api/eval/NVDA")
+    assert resp_ok.status_code == 200
+    assert market_data.calls == [("NVDA", False)]
+    assert evaluator.calls == ["NVDA"]
+
+    # 2e appel pendant le cooldown IA : 429 sans nouvel appel yfinance
+    resp_cooldown = client.post("/api/eval/MSFT")
+    assert resp_cooldown.status_code == 429
+    assert market_data.calls == [("NVDA", False)]
+
+    # Sans cooldown IA, le rate-limit de recherche bloque avant yfinance
+    app_rate = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=market_data,
+        evaluator=evaluator,
+        ai_cooldown_seconds=0.0,
+        search_rate_limit_max=1,
+        search_rate_limit_window_seconds=60.0,
+    )
+    market_data.calls.clear()
+    evaluator.calls.clear()
+    client_rate = TestClient(app_rate, headers={"Origin": "http://testserver"})
+    assert client_rate.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    assert client_rate.post("/api/eval/AAPL").status_code == 200
+    assert market_data.calls == [("AAPL", False)]
+    resp_rate = client_rate.post("/api/eval/MSFT")
+    assert resp_rate.status_code == 429
+    assert market_data.calls == [("AAPL", False)]
+
+
+def test_api_portfolio_uses_list_entries_when_available(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """GET /api/portfolio effectue une lecture groupée via list_entries() sans boucle get_entry()."""
+    alice = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0, avg_cost=150.0),
+            PortfolioPosition(symbol="MSFT", shares=1.0, avg_cost=300.0),
+        ]
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+
+    class _SpyCatalogStore(JsonCatalogStore):
+        def __init__(self, directory: Path) -> None:
+            super().__init__(directory=directory)
+            self.list_entries_calls = 0
+            self.get_entry_calls = 0
+
+        def list_entries(self) -> list[CatalogEntry]:
+            self.list_entries_calls += 1
+            entries: list[CatalogEntry] = []
+            for symbol in sorted(self.list_symbols()):
+                entry = super().get_entry(symbol)
+                if entry is not None:
+                    entries.append(entry)
+            return entries
+
+        def get_entry(self, symbol: str) -> CatalogEntry | None:
+            self.get_entry_calls += 1
+            return super().get_entry(symbol)
+
+    catalog_store = _SpyCatalogStore(directory=tmp_path / "catalog")
+    for sym, price in (("AAPL", 200.0), ("MSFT", 400.0)):
+        catalog_store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=f"{sym} Corp", price=price, currency="USD"),
+                updated_at=datetime.now(UTC),
+            )
+        )
+
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider({}),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/portfolio")
+    assert resp.status_code == 200
+    assert catalog_store.list_entries_calls == 1
+    assert catalog_store.get_entry_calls == 0
+
+
+def test_api_positions_buy_and_sell_reject_quantity_above_max(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """POST /api/positions/buy et /sell rejettent (422) toute quantité > MAX_POSITION_SHARES."""
+    alice = _make_profile(positions=[PortfolioPosition(symbol="AAPL", shares=10.0, avg_cost=150.0)])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider({}),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    too_large = MAX_POSITION_SHARES + 1.0
+    assert client.post("/api/positions/buy", json={"symbol": "AAPL", "quantity": too_large}).status_code == 422
+    assert client.post("/api/positions/sell", json={"symbol": "AAPL", "quantity": too_large}).status_code == 422
+    assert store.save_calls == 0
+
+
+def test_api_positions_buy_and_watch_enforce_max_portfolio_positions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Au plafond MAX_PORTFOLIO_POSITIONS, les nouveaux symboles sont rejetés (400) mais un renforcement reste permis."""
+    full_positions = [PortfolioPosition(symbol=f"S{i}", shares=1.0) for i in range(MAX_PORTFOLIO_POSITIONS)]
+    alice = _make_profile(positions=full_positions)
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        market_data=_FakeMarketDataProvider({}),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    buy_new = client.post("/api/positions/buy", json={"symbol": "NEWCO", "quantity": 1.0})
+    assert buy_new.status_code == 400
+    assert str(MAX_PORTFOLIO_POSITIONS) in buy_new.json()["detail"]
+
+    watch_new = client.post("/api/positions/watch", json={"symbol": "NEWCO"})
+    assert watch_new.status_code == 400
+    assert str(MAX_PORTFOLIO_POSITIONS) in watch_new.json()["detail"]
+
+    # Un achat sur un symbole déjà présent ne crée pas de nouvelle ligne et reste autorisé
+    buy_existing = client.post("/api/positions/buy", json={"symbol": "S0", "quantity": 2.0})
+    assert buy_existing.status_code == 200
+    assert buy_existing.json()["position"]["shares"] == 3.0
+
+
+def test_api_search_stock_respects_max_catalog_entries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Au plafond PORTFOLIO_MAX_CATALOG_ENTRIES, un nouveau symbole est retourné sans persistance mais un existant est mis à jour."""
+    monkeypatch.setenv(MAX_CATALOG_ENTRIES_ENV_VAR, "2")
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    old_ts = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    for sym, price in (("AAPL", 150.0), ("MSFT", 300.0)):
+        catalog_store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=f"{sym} Corp", price=price, currency="USD"),
+                updated_at=old_ts,
+                market_updated_at=old_ts,
+            )
+        )
+
+    market_data = _FakeMarketDataProvider(
+        {
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA Corp", price=125.0, currency="USD"),
+            "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=210.0, currency="USD"),
+        }
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Nouveau symbole au plafond : retourné en 200 mais non persisté dans le catalogue
+    resp_new = client.post("/api/stocks/NVDA/search")
+    assert resp_new.status_code == 200
+    assert resp_new.json()["stock"]["symbol"] == "NVDA"
+    assert resp_new.json()["stock"]["price"] == 125.0
+    assert catalog_store.get_entry("NVDA") is None
+    assert set(catalog_store.list_symbols()) == {"AAPL", "MSFT"}
+
+    # Symbole déjà présent au plafond : mis à jour dans le catalogue
+    resp_existing = client.post("/api/stocks/AAPL/search")
+    assert resp_existing.status_code == 200
+    assert resp_existing.json()["stock"]["price"] == 210.0
+    refreshed = catalog_store.get_entry("AAPL")
+    assert refreshed is not None
+    assert refreshed.stock.price == 210.0
+
+
+def test_resolve_max_catalog_entries_default_valid_and_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vérifie le défaut, une valeur env valide et le rejet de 0, -1 et 'abc'."""
+    monkeypatch.delenv(MAX_CATALOG_ENTRIES_ENV_VAR, raising=False)
+    assert resolve_max_catalog_entries() == MAX_CATALOG_ENTRIES
+
+    monkeypatch.setenv(MAX_CATALOG_ENTRIES_ENV_VAR, "42")
+    assert resolve_max_catalog_entries() == 42
+
+    for bad_value in ("0", "-1", "abc"):
+        monkeypatch.setenv(MAX_CATALOG_ENTRIES_ENV_VAR, bad_value)
+        with pytest.raises(ValueError):
+            resolve_max_catalog_entries()

@@ -983,3 +983,97 @@ def test_gcs_catalog_store_save_entry_cas_conflict_retries_and_raises_preconditi
     with pytest.raises(GcsPreconditionError, match="Conflit de version"):
         exhausted_store.save_entry(_sample_entry("AAPL"))
     assert exhausted_blob.upload_generations == [20, 21, 22, 23, 24]
+
+
+def test_gcs_catalog_store_update_evaluation_preserves_newer_market_data_and_retries_cas() -> None:
+    old_market_dt = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    newer_market_dt = datetime(2026, 12, 18, 10, 5, tzinfo=UTC)
+    eval_dt = datetime(2026, 12, 18, 10, 6, tzinfo=UTC)
+
+    stale_stock = StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD")
+    newer_stock = StockData(symbol="AAPL", name="Apple Inc.", price=225.0, currency="USD")
+    initial_entry = CatalogEntry(
+        symbol="AAPL",
+        stock=stale_stock,
+        evaluation=None,
+        updated_at=old_market_dt,
+        market_updated_at=old_market_dt,
+        evaluation_updated_at=None,
+    )
+    concurrent_entry = CatalogEntry(
+        symbol="AAPL",
+        stock=newer_stock,
+        evaluation=None,
+        updated_at=newer_market_dt,
+        market_updated_at=newer_market_dt,
+        evaluation_updated_at=None,
+    )
+    new_eval = _sample_entry("AAPL").evaluation
+    assert new_eval is not None
+
+    class _EvalCasBlob:
+        def __init__(self) -> None:
+            self.generation = 10
+            self.payloads = [
+                initial_entry.model_dump_json(),
+                concurrent_entry.model_dump_json(),
+            ]
+            self.reload_calls = 0
+            self.upload_generations: list[int | None] = []
+            self.uploaded_payload: str | None = None
+
+        def reload(self) -> None:
+            self.generation = 10 + self.reload_calls
+            self.reload_calls += 1
+
+        def download_as_text(
+            self,
+            *,
+            encoding: str = "utf-8",
+            if_generation_match: int | None = None,
+        ) -> str:
+            _ = (encoding, if_generation_match)
+            idx = min(self.reload_calls - 1, len(self.payloads) - 1)
+            return self.payloads[idx]
+
+        def upload_from_string(
+            self,
+            data: str,
+            *,
+            content_type: str | None = None,
+            if_generation_match: int | None = None,
+        ) -> None:
+            _ = content_type
+            self.upload_generations.append(if_generation_match)
+            if len(self.upload_generations) == 1:
+                raise PreconditionFailed("412 generation mismatch")
+            self.uploaded_payload = data
+
+    class _EvalCasBucket:
+        def __init__(self, blob: _EvalCasBlob) -> None:
+            self._blob = blob
+
+        def blob(self, object_name: str) -> _EvalCasBlob:
+            assert object_name == "catalog/AAPL.json"
+            return self._blob
+
+    blob = _EvalCasBlob()
+    store = GcsCatalogStore("portfolio-bucket", client=_FakeClient(_EvalCasBucket(blob)))  # type: ignore[arg-type]
+
+    saved = store.update_evaluation(
+        stale_stock,
+        new_eval,
+        market_updated_at=old_market_dt,
+        updated_at=eval_dt,
+    )
+
+    assert blob.reload_calls == 2
+    assert blob.upload_generations == [10, 11]
+    assert saved.stock == newer_stock
+    assert saved.market_updated_at == newer_market_dt
+    assert saved.evaluation == new_eval
+    assert saved.evaluation_updated_at == eval_dt
+    assert saved.updated_at == eval_dt
+    assert blob.uploaded_payload is not None
+    persisted = CatalogEntry.model_validate_json(blob.uploaded_payload)
+    assert persisted == saved

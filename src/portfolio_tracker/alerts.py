@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -17,8 +18,10 @@ from portfolio_tracker.contracts import (
     AlertKind,
     AlertStateStore,
     CatalogEntry,
+    MarketDataProvider,
     PortfolioProfile,
     StockAlert,
+    StockData,
 )
 from portfolio_tracker.firestore_store import (
     FirestoreAlertStateStore,
@@ -35,9 +38,13 @@ from portfolio_tracker.gcs_store import (
     _require_non_empty_name,
 )
 from portfolio_tracker.json_store import JsonStoreError
-from portfolio_tracker.portfolio_math import normalize_price_and_currency
+from portfolio_tracker.portfolio_math import (
+    normalize_price_and_currency,
+    valuate_portfolio,
+)
 
-TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+logger = logging.getLogger(__name__)
+
 ALERTS_STATE_DIR_ENV_VAR = "PORTFOLIO_ALERTS_STATE_DIR"
 GCS_ALERTS_PREFIX_ENV_VAR = "PORTFOLIO_GCS_ALERTS_PREFIX"
 DEFAULT_GCS_ALERTS_PREFIX = "alerts/state"
@@ -87,11 +94,51 @@ def alert_cooldown_key(symbol: str, kind: AlertKind) -> str:
     return f"{symbol.strip().upper()}:{kind}"
 
 
+class _CatalogFallbackMarketDataProvider:
+    """Fournisseur adossé aux entrées catalogue courantes avec repli vers market_data (FX)."""
+
+    def __init__(
+        self,
+        current_entries: Mapping[str, CatalogEntry],
+        fallback: MarketDataProvider,
+    ) -> None:
+        self._current_entries = current_entries
+        self._fallback = fallback
+
+    def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+        entry = self._current_entries.get(symbol)
+        if entry is not None:
+            return entry.stock
+        return self._fallback.get(symbol, force_refresh=force_refresh)
+
+
 def compute_profile_weights(
     profile: PortfolioProfile,
     current_entries: Mapping[str, CatalogEntry],
+    market_data: MarketDataProvider | None = None,
 ) -> dict[str, float]:
     """Calcule de façon déterministe le poids (%) de chaque position détenue depuis le catalogue."""
+    has_held_positions = any(position.shares > 0 for position in profile.snapshot.positions)
+    if market_data is not None and has_held_positions:
+        provider = _CatalogFallbackMarketDataProvider(current_entries, market_data)
+        try:
+            valuation = valuate_portfolio(profile, provider)
+        except Exception as exc:
+            logger.warning(
+                "Impossible de valoriser le portefeuille '%s' avec conversion FX : %s. "
+                "Repli sur le calcul de poids sans conversion.",
+                profile.id,
+                exc,
+            )
+        else:
+            if valuation.total_value <= 0:
+                return {}
+            return {
+                line.symbol: line.weight_pct
+                for line in valuation.lines
+                if line.shares > 0
+            }
+
     market_values: dict[str, float] = {}
     for position in profile.snapshot.positions:
         if position.shares <= 0:
@@ -244,6 +291,7 @@ def evaluate_profile_alerts(
     previous_entries: Mapping[str, CatalogEntry | None],
     current_entries: Mapping[str, CatalogEntry],
     weights_by_symbol: Mapping[str, float] | None = None,
+    market_data: MarketDataProvider | None = None,
 ) -> list[StockAlert]:
     """Évalue les règles REBALANCE et WATCH pour un profil donné."""
     if not profile.alerts.enabled:
@@ -254,7 +302,7 @@ def evaluate_profile_alerts(
     resolved_weights = (
         weights_by_symbol
         if weights_by_symbol is not None
-        else compute_profile_weights(profile, current_entries)
+        else compute_profile_weights(profile, current_entries, market_data=market_data)
     )
 
     alerts: list[StockAlert] = []
@@ -315,52 +363,6 @@ def filter_alerts_by_cooldown(
         updated_state[key] = now_utc
 
     return triggered, updated_state
-
-
-def format_alerts_messages(
-    profile: PortfolioProfile,
-    alerts: Sequence[StockAlert],
-    *,
-    max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH,
-) -> list[str]:
-    """Formate les alertes d'un profil en un message synthétique (découpé si > max_length)."""
-    if max_length < 80:
-        raise ValueError("max_length doit être supérieur ou égal à 80.")
-    if not alerts:
-        return []
-
-    header = f"🔔 Alertes portefeuille — {profile.name}"
-    blocks = [f"• {alert.symbol} — {alert.title}\n  {alert.detail}" for alert in alerts]
-
-    messages: list[str] = []
-    current_parts: list[str] = [header]
-    current_len = len(header)
-
-    for block in blocks:
-        # Si un bloc isolé dépasse max_length, on le tronque proprement avec son en-tête.
-        if len(header) + 2 + len(block) > max_length:
-            if len(current_parts) > 1:
-                messages.append("\n\n".join(current_parts))
-                current_parts = [header]
-                current_len = len(header)
-            available = max_length - len(header) - 3
-            truncated_block = block[: max(1, available)].rstrip() + "…"
-            messages.append(f"{header}\n\n{truncated_block}")
-            continue
-
-        candidate_len = current_len + 2 + len(block)
-        if candidate_len <= max_length:
-            current_parts.append(block)
-            current_len = candidate_len
-        else:
-            messages.append("\n\n".join(current_parts))
-            current_parts = [header, block]
-            current_len = len(header) + 2 + len(block)
-
-    if len(current_parts) > 1:
-        messages.append("\n\n".join(current_parts))
-
-    return messages
 
 
 def _serialize_alert_state(

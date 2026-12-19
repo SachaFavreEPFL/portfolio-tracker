@@ -10,6 +10,10 @@ from pydantic import ValidationError
 
 from portfolio_tracker.contracts import (
     MAX_DIAGNOSIS_LENGTH,
+    MAX_PORTFOLIO_CASH,
+    MAX_PORTFOLIO_POSITIONS,
+    MAX_POSITION_AVG_COST,
+    MAX_POSITION_SHARES,
     MAX_RATIONALE_LENGTH,
     AdviseActionType,
     AlertKind,
@@ -21,7 +25,9 @@ from portfolio_tracker.contracts import (
     PendingAlert,
     PortfolioAdvice,
     PortfolioAdviceItem,
+    PortfolioPosition,
     PortfolioProfile,
+    PortfolioSnapshot,
     PreferencesConfig,
     StockAdvisor,
     StockAlert,
@@ -184,6 +190,7 @@ def _advice_item(
     *,
     action: AdviseActionType = "RENFORCER",
     allocation_pct: float | None = None,
+    target_weight_pct: float | None = None,
     sector: str = "Santé",
 ) -> PortfolioAdviceItem:
     return PortfolioAdviceItem(
@@ -192,6 +199,7 @@ def _advice_item(
         name=f"{symbol} Corp",
         sector=sector,
         allocation_pct=allocation_pct,
+        target_weight_pct=target_weight_pct,
         rationale="Action cohérente avec la stratégie du portefeuille.",
     )
 
@@ -242,6 +250,24 @@ def test_portfolio_advice_item_validates_action_symbol_allocation_and_rationale(
     # Bornes exactes 0 et 100 acceptées sur PortfolioAdviceItem
     assert _advice_item("NVDA", allocation_pct=0.0).allocation_pct == 0.0
     assert _advice_item("NVDA", allocation_pct=100.0).allocation_pct == 100.0
+
+
+def test_portfolio_advice_item_validates_target_weight_pct() -> None:
+    assert _advice_item("NVDA").target_weight_pct is None
+    assert _advice_item("NVDA", action="VENDRE", target_weight_pct=0.0).target_weight_pct == 0.0
+    assert _advice_item("NVDA", action="ALLEGER", target_weight_pct=15.5).target_weight_pct == 15.5
+    assert _advice_item("NVDA", action="RENFORCER", target_weight_pct=100.0).target_weight_pct == 100.0
+
+    for bad_target in (True, False, -0.1, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            PortfolioAdviceItem(
+                action="RENFORCER",
+                symbol="NVDA",
+                name="NVIDIA",
+                sector="Tech",
+                target_weight_pct=bad_target,
+                rationale="Renforcement.",
+            )
 
 
 def test_portfolio_advice_validates_diagnosis_count_and_unique_symbols() -> None:
@@ -733,3 +759,59 @@ def test_portfolio_profile_id_rejects_path_traversal_characters() -> None:
                 email="alice@example.com",
                 strategy="Croissance",
             )
+
+
+def test_alert_settings_cooldown_hours_bounds_and_base_currency_length() -> None:
+    assert AlertSettings(cooldown_hours=8760).cooldown_hours == 8760
+
+    with pytest.raises(ValidationError):
+        AlertSettings(cooldown_hours=8761)
+
+    with pytest.raises(ValidationError):
+        PortfolioProfile(
+            id="alice",
+            name="Alice",
+            email="alice@example.com",
+            strategy="Croissance",
+            base_currency="ABCDEFGHIJK",
+        )
+
+
+def test_portfolio_position_and_snapshot_upper_bounds() -> None:
+    """Vérifie le rejet au-delà des plafonds et l'acceptation exacte aux bornes."""
+    at_max_pos = PortfolioPosition(
+        symbol="AAPL",
+        shares=MAX_POSITION_SHARES,
+        avg_cost=MAX_POSITION_AVG_COST,
+    )
+    assert at_max_pos.shares == MAX_POSITION_SHARES
+    assert at_max_pos.avg_cost == MAX_POSITION_AVG_COST
+
+    with pytest.raises(ValidationError):
+        PortfolioPosition(symbol="AAPL", shares=MAX_POSITION_SHARES + 1.0)
+
+    with pytest.raises(ValidationError):
+        PortfolioPosition(symbol="AAPL", shares=1.0, avg_cost=MAX_POSITION_AVG_COST + 1.0)
+
+    max_positions = [PortfolioPosition(symbol=f"S{i}", shares=1.0) for i in range(MAX_PORTFOLIO_POSITIONS)]
+    at_max_snapshot = PortfolioSnapshot(
+        updated_at=datetime(2026, 12, 19, 10, 0, tzinfo=UTC),
+        positions=max_positions,
+        cash=MAX_PORTFOLIO_CASH,
+    )
+    assert len(at_max_snapshot.positions) == MAX_PORTFOLIO_POSITIONS
+    assert at_max_snapshot.cash == MAX_PORTFOLIO_CASH
+
+    with pytest.raises(ValidationError):
+        PortfolioSnapshot(
+            updated_at=datetime(2026, 12, 19, 10, 0, tzinfo=UTC),
+            positions=[],
+            cash=MAX_PORTFOLIO_CASH + 1.0,
+        )
+
+    with pytest.raises(ValidationError):
+        PortfolioSnapshot(
+            updated_at=datetime(2026, 12, 19, 10, 0, tzinfo=UTC),
+            positions=[*max_positions, PortfolioPosition(symbol="EXTRA", shares=1.0)],
+            cash=0.0,
+        )

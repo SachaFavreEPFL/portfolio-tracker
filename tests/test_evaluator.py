@@ -2394,6 +2394,7 @@ def _valid_advise_payload(
                 "name": "NVIDIA",
                 "sector": "Technology",
                 "allocation_pct": None,
+                "target_weight_pct": 20.0,
                 "rationale": "Poids supérieur au seuil maximal cible.",
             },
             {
@@ -2402,6 +2403,7 @@ def _valid_advise_payload(
                 "name": "Apple",
                 "sector": "Technology",
                 "allocation_pct": None,
+                "target_weight_pct": 10.0,
                 "rationale": "Titre suivi en watchlist avec un meilleur profil défensif.",
             },
             {
@@ -2410,6 +2412,7 @@ def _valid_advise_payload(
                 "name": "Johnson & Johnson",
                 "sector": "Healthcare",
                 "allocation_pct": None,
+                "target_weight_pct": 8.0,
                 "rationale": "Apporte une exposition défensive hors Tech.",
             },
         ]
@@ -2482,6 +2485,7 @@ def test_advise_portfolio_without_budget_and_prompt_privacy() -> None:
     assert isinstance(result, PortfolioAdvice)
     assert result.budget_amount is None
     assert [item.symbol for item in result.recommendations] == ["NVDA", "AAPL", "JNJ"]
+    assert [item.target_weight_pct for item in result.recommendations] == [20.0, 10.0, 8.0]
     assert result.sources == ["Yahoo Finance (https://finance.yahoo.com)"]
 
     sent_payload = captured["payload"]
@@ -2491,14 +2495,27 @@ def test_advise_portfolio_without_budget_and_prompt_privacy() -> None:
     schema = gen_config["responseSchema"]
     assert schema["properties"]["recommendations"]["minItems"] == 3
     assert schema["properties"]["recommendations"]["maxItems"] == 5
+    rec_props = schema["properties"]["recommendations"]["items"]["properties"]
+    assert rec_props["target_weight_pct"]["type"] == "NUMBER"
+    assert rec_props["target_weight_pct"]["nullable"] is True
 
     prompt_text = sent_payload["contents"][0]["parts"][0]["text"]
     assert "NVDA" in prompt_text
     assert "42.5%" in prompt_text
     assert "exceeds_max_weight" in prompt_text
     assert "AAPL" in prompt_text
-    # Confidentialité stricte : aucune donnée absolue dans le prompt
-    for forbidden in ("shares", "avg_cost", "cash", "EUR", "Principal", "12345"):
+    assert "target_weight_pct" in prompt_text
+    # Confidentialité stricte : aucune donnée absolue ni nombre d'actions dans le prompt
+    for forbidden in (
+        "shares",
+        "avg_cost",
+        "cash",
+        "EUR",
+        "Principal",
+        "12345",
+        "estimated_amount_delta",
+        "nombre d'actions",
+    ):
         assert forbidden not in prompt_text
 
 
@@ -2570,6 +2587,7 @@ def test_advise_portfolio_with_budget_normalizes_allocations_and_hides_budget_fr
     )
 
     assert result.budget_amount == 2345.67
+    assert all(r.target_weight_pct is None for r in result.recommendations)
     assert sum(r.allocation_pct or 0.0 for r in result.recommendations if r.action != "ALLEGER") == 100.0
     prompt_text = captured["payload"]["contents"][0]["parts"][0]["text"]
     assert "2345.67" not in prompt_text
@@ -2728,16 +2746,16 @@ def test_advise_portfolio_market_data_validation_and_graceful_degradation() -> N
 
     bad_ticker_payload = _valid_advise_payload(
         [
-            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
-            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
-            {"action": "DIVERSIFIER", "symbol": "FAKE99", "name": "Fake", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 20.0, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "FAKE99", "name": "Fake", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
         ]
     )
     degraded_payload = _valid_advise_payload(
         [
-            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "rationale": "R1."},
-            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "rationale": "R2."},
-            {"action": "DIVERSIFIER", "symbol": "ERRMKT", "name": "Err Corp", "sector": "Health", "allocation_pct": None, "rationale": "R3."},
+            {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 20.0, "rationale": "R1."},
+            {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+            {"action": "DIVERSIFIER", "symbol": "ERRMKT", "name": "Err Corp", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
         ]
     )
 
@@ -2969,6 +2987,7 @@ def test_advise_portfolio_prompt_respects_include_etfs_and_quote_type() -> None:
                             "name": "iShares Core MSCI World",
                             "sector": "ETF Monde",
                             "allocation_pct": None,
+                            "target_weight_pct": 55.0,
                             "rationale": "Renforcer le cœur ETF diversifié.",
                         },
                         {
@@ -2977,6 +2996,7 @@ def test_advise_portfolio_prompt_respects_include_etfs_and_quote_type() -> None:
                             "name": "NVIDIA",
                             "sector": "Technology",
                             "allocation_pct": None,
+                            "target_weight_pct": 25.0,
                             "rationale": "Ramener sous le plafond cible.",
                         },
                         {
@@ -2985,6 +3005,7 @@ def test_advise_portfolio_prompt_respects_include_etfs_and_quote_type() -> None:
                             "name": "Johnson & Johnson",
                             "sector": "Healthcare",
                             "allocation_pct": None,
+                            "target_weight_pct": 10.0,
                             "rationale": "Ajouter un satellite défensif.",
                         },
                     ]
@@ -3075,6 +3096,7 @@ def test_advise_portfolio_prompt_signals_account_type_and_vendre_action() -> Non
                             "name": "L'Oréal",
                             "sector": "Consumer Defensive",
                             "allocation_pct": None,
+                            "target_weight_pct": 12.0,
                             "rationale": "Ramener vers 12% pour diluer le Top 3.",
                         },
                         {
@@ -3083,6 +3105,7 @@ def test_advise_portfolio_prompt_signals_account_type_and_vendre_action() -> Non
                             "name": "Strategy Inc.",
                             "sector": "Technology",
                             "allocation_pct": None,
+                            "target_weight_pct": 0.0,
                             "rationale": "Liquider cette micro-ligne incompatible qualité.",
                         },
                         {
@@ -3091,6 +3114,7 @@ def test_advise_portfolio_prompt_signals_account_type_and_vendre_action() -> Non
                             "name": "iShares MSCI World PEA",
                             "sector": "ETF Diversifié",
                             "allocation_pct": None,
+                            "target_weight_pct": 15.0,
                             "rationale": "Muscler le cœur ETF.",
                         },
                     ],
@@ -3173,3 +3197,99 @@ def test_advise_portfolio_prompt_signals_account_type_and_vendre_action() -> Non
     assert "Note chevauchement ETF" in prompt_pea
     assert "Enveloppe fiscale : PEA uniquement" in prompt_pea
     assert "Enveloppe fiscale : CTO (Compte-Titres Ordinaire) uniquement" in prompt_cto
+
+
+@pytest.mark.parametrize(
+    ("bad_recommendations", "expected_fragment"),
+    [
+        # target_weight_pct manquant en mode sans budget
+        (
+            [
+                {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": None, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
+            ],
+            "target_weight_pct",
+        ),
+        # ALLEGER >= poids actuel (40.0%)
+        (
+            [
+                {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 45.0, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
+            ],
+            "inférieur au poids actuel",
+        ),
+        # ALLEGER <= 0%
+        (
+            [
+                {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 0.0, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
+            ],
+            "ALLEGER",
+        ),
+        # VENDRE != 0%
+        (
+            [
+                {"action": "VENDRE", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 5.0, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
+            ],
+            "0.0",
+        ),
+        # RENFORCER <= poids actuel (10.0%)
+        (
+            [
+                {"action": "RENFORCER", "symbol": "ASML.AS", "name": "ASML", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
+            ],
+            "supérieur au poids actuel",
+        ),
+        # INITIER == 0%
+        (
+            [
+                {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 20.0, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 0.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 8.0, "rationale": "R3."},
+            ],
+            "strictement positif",
+        ),
+        # DIVERSIFIER == 0%
+        (
+            [
+                {"action": "ALLEGER", "symbol": "NVDA", "name": "NVIDIA", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 20.0, "rationale": "R1."},
+                {"action": "INITIER", "symbol": "AAPL", "name": "Apple", "sector": "Tech", "allocation_pct": None, "target_weight_pct": 10.0, "rationale": "R2."},
+                {"action": "DIVERSIFIER", "symbol": "JNJ", "name": "JNJ", "sector": "Health", "allocation_pct": None, "target_weight_pct": 0.0, "rationale": "R3."},
+            ],
+            "strictement positif",
+        ),
+    ],
+)
+def test_advise_portfolio_validates_target_weight_pct_coherence(
+    bad_recommendations: list[dict[str, Any]],
+    expected_fragment: str,
+) -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    evaluator = GeminiStockEvaluator(
+        api_key="test-key",
+        http_client=lambda *_args, **_kwargs: _gemini_response_from_text(
+            json.dumps(_valid_advise_payload(bad_recommendations))
+        ),
+        max_validation_retries=0,
+    )
+
+    with pytest.raises(EvaluationError) as exc_info:
+        evaluator.advise_portfolio(
+            held_positions=[
+                SuggestPositionContext(symbol="NVDA", weight_pct=40.0),
+                SuggestPositionContext(symbol="ASML.AS", weight_pct=10.0),
+            ],
+            watchlist_positions=[SuggestPositionContext(symbol="AAPL")],
+            strategy="Croissance",
+            max_position_pct=25.0,
+        )
+
+    assert expected_fragment in str(exc_info.value)

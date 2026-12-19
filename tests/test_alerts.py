@@ -11,10 +11,10 @@ from portfolio_tracker.alerts import (
     GcsAlertStateStore,
     JsonAlertStateStore,
     alert_cooldown_key,
+    compute_profile_weights,
     create_alert_state_store,
     evaluate_profile_alerts,
     filter_alerts_by_cooldown,
-    format_alerts_messages,
 )
 from portfolio_tracker.contracts import (
     AlertSettings,
@@ -332,26 +332,6 @@ def test_filter_alerts_by_cooldown_prevents_duplicates_until_expiry() -> None:
     assert third_batch == [alert]
 
 
-def test_format_alerts_messages_groups_and_splits_over_4096() -> None:
-    profile = _make_profile(positions=[])
-    assert format_alerts_messages(profile, []) == []
-
-    alerts = [
-        StockAlert(
-            symbol=f"SYM{i}",
-            kind="REBALANCE",
-            title="Position surpondérée (32.0%)",
-            detail="Poids de 32.0% supérieur à la limite de 25.0%. " + ("x" * 120),
-        )
-        for i in range(40)
-    ]
-    messages = format_alerts_messages(profile, alerts)
-    assert len(messages) >= 2
-    for msg in messages:
-        assert msg.startswith("🔔 Alertes portefeuille — Sacha")
-        assert len(msg) <= 4096
-
-
 def test_json_alert_state_store_roundtrip_and_security(tmp_path: Path) -> None:
     store = JsonAlertStateStore(directory=tmp_path)
     assert store.load_state("p1") == {}
@@ -420,3 +400,122 @@ def test_gcs_alert_state_store_roundtrip_and_factory(
     monkeypatch.setenv("PORTFOLIO_GCS_BUCKET", "prod-bucket")
     gcs_store = create_alert_state_store(client=client)
     assert isinstance(gcs_store, GcsAlertStateStore)
+
+
+class _StaticMarketDataProvider:
+    def __init__(self, items: dict[str, StockData | Exception]) -> None:
+        self._items = items
+        self.calls: list[str] = []
+
+    def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+        _ = force_refresh
+        self.calls.append(symbol)
+        if symbol not in self._items:
+            raise RuntimeError(f"Donnée absente pour {symbol}")
+        value = self._items[symbol]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def test_compute_profile_weights_converts_usd_eur_via_market_data() -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+        cash=0.0,
+    )
+    current_entries = {
+        "AAPL": _make_entry("AAPL", price=200.0, currency="USD"),
+        "MC.PA": _make_entry("MC.PA", price=180.0, currency="EUR"),
+    }
+    provider = _StaticMarketDataProvider(
+        {
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.9, currency="EUR"),
+        }
+    )
+
+    weights = compute_profile_weights(profile, current_entries, market_data=provider)
+
+    # 200 USD * 0.9 = 180 EUR, donc égalité parfaite 50% / 50% avec MC.PA (180 EUR).
+    assert weights["AAPL"] == pytest.approx(50.0)
+    assert weights["MC.PA"] == pytest.approx(50.0)
+    assert "USDEUR=X" in provider.calls
+
+
+def test_evaluate_profile_alerts_uses_fx_converted_weights() -> None:
+    # Avec un taux USDEUR=X = 0.5 : AAPL (200 USD -> 100 EUR) pèse 50% (<= 55%),
+    # alors que sans conversion FX il pèserait 200 / 300 = 66.7% (> 55%).
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+        cash=0.0,
+        max_position_pct=55.0,
+    )
+    prev_entries = {
+        "AAPL": _make_entry("AAPL", price=190.0, currency="USD", score=60, verdict="CONSERVER"),
+        "MC.PA": _make_entry("MC.PA", price=100.0, currency="EUR", score=60, verdict="CONSERVER"),
+    }
+    curr_entries = {
+        "AAPL": _make_entry("AAPL", price=200.0, currency="USD", score=60, verdict="CONSERVER"),
+        "MC.PA": _make_entry("MC.PA", price=100.0, currency="EUR", score=60, verdict="CONSERVER"),
+    }
+    provider = _StaticMarketDataProvider(
+        {
+            "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.5, currency="EUR"),
+        }
+    )
+
+    alerts_converted = evaluate_profile_alerts(
+        profile,
+        previous_entries=prev_entries,
+        current_entries=curr_entries,
+        market_data=provider,
+    )
+    assert alerts_converted == []
+
+    # Sans market_data, repli sur le calcul historique sans conversion FX -> alerte REBALANCE.
+    alerts_legacy = evaluate_profile_alerts(
+        profile,
+        previous_entries=prev_entries,
+        current_entries=curr_entries,
+    )
+    assert len(alerts_legacy) == 1
+    assert alerts_legacy[0].symbol == "AAPL"
+    assert alerts_legacy[0].kind == "REBALANCE"
+
+
+def test_compute_profile_weights_falls_back_when_valuate_portfolio_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+        ],
+        cash=0.0,
+    )
+    current_entries = {
+        "AAPL": _make_entry("AAPL", price=200.0, currency="USD"),
+        "MC.PA": _make_entry("MC.PA", price=200.0, currency="EUR"),
+    }
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("FX provider indisponible")
+
+    monkeypatch.setattr("portfolio_tracker.alerts.valuate_portfolio", _boom)
+
+    with caplog.at_level("WARNING"):
+        weights = compute_profile_weights(
+            profile,
+            current_entries,
+            market_data=_StaticMarketDataProvider({}),
+        )
+
+    assert weights["AAPL"] == pytest.approx(50.0)
+    assert weights["MC.PA"] == pytest.approx(50.0)
+    assert "FX provider indisponible" in caplog.text

@@ -36,7 +36,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
           setClientId(runtimeClientId);
         } else {
           setGsiError(
-            "GOOGLE_OAUTH_CLIENT_ID n'est pas configuré sur le serveur.",
+            "La connexion Google n'est pas configurée sur le serveur.",
           );
         }
       })

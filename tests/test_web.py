@@ -895,7 +895,11 @@ def test_lazy_singletons_are_initialized_once_under_concurrent_requests(
     monkeypatch.setattr(
         id_token,
         "verify_oauth2_token",
-        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+        lambda *_args, **_kwargs: {
+            "iss": "https://accounts.google.com",
+            "email": "alice@example.com",
+            "email_verified": True,
+        },
     )
 
     app = create_app(
@@ -2388,7 +2392,11 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
     monkeypatch.setattr(
         id_token,
         "verify_oauth2_token",
-        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+        lambda *_args, **_kwargs: {
+            "iss": "https://accounts.google.com",
+            "email": "alice@example.com",
+            "email_verified": True,
+        },
     )
 
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
@@ -2486,7 +2494,11 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
     monkeypatch.setattr(
         id_token,
         "verify_oauth2_token",
-        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+        lambda *_args, **_kwargs: {
+            "iss": "https://accounts.google.com",
+            "email": "alice@example.com",
+            "email_verified": True,
+        },
     )
 
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))
@@ -2595,7 +2607,11 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
     monkeypatch.setattr(
         id_token,
         "verify_oauth2_token",
-        lambda *_args, **_kwargs: {"email": "alice@example.com", "email_verified": True},
+        lambda *_args, **_kwargs: {
+            "iss": "https://accounts.google.com",
+            "email": "alice@example.com",
+            "email_verified": True,
+        },
     )
 
     store = _FakePortfolioStore(PreferencesConfig(profiles=[_sample_profile()]))

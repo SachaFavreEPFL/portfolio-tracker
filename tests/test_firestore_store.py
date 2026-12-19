@@ -1438,3 +1438,54 @@ def test_firestore_profile_persists_include_etfs_and_handles_legacy_docs() -> No
     assert by_id["legacy"].include_etfs is True
     assert by_id[created_no_etf.id].include_etfs is True
     assert by_id[created_default.id].include_etfs is True
+
+
+def test_catalog_store_update_evaluation_preserves_newer_concurrent_market_data() -> None:
+    """Vérifie qu'un stock/market_updated_at plus récent écrit concurremment est préservé."""
+    old_market_dt = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
+    newer_market_dt = datetime(2026, 12, 18, 10, 5, tzinfo=UTC)
+    eval_dt = datetime(2026, 12, 18, 10, 6, tzinfo=UTC)
+
+    newer_stock = StockData(symbol="AAPL", name="Apple Inc.", price=225.0, currency="USD")
+    stale_stock = StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD")
+    existing_doc = {
+        "symbol": "AAPL",
+        "stock": newer_stock.model_dump(mode="json"),
+        "evaluation": None,
+        "updated_at": newer_market_dt,
+        "market_updated_at": newer_market_dt,
+        "evaluation_updated_at": None,
+    }
+    client = _FakeFirestoreClient({DEFAULT_CATALOG_COLLECTION: {"AAPL": existing_doc}})
+    store = FirestoreCatalogStore(client=client)
+    evaluation = _sample_catalog_entry("AAPL", price=200.0, score=82, updated_at=eval_dt).evaluation
+    assert evaluation is not None
+
+    saved = store.update_evaluation(
+        stale_stock,
+        evaluation,
+        market_updated_at=old_market_dt,
+        updated_at=eval_dt,
+    )
+
+    assert len(client.transactions) == 1
+    assert saved.stock == newer_stock
+    assert saved.market_updated_at == newer_market_dt
+    assert saved.evaluation == evaluation
+    assert saved.evaluation_updated_at == eval_dt
+    assert saved.updated_at == eval_dt
+    assert store.get_entry("AAPL") == saved
+
+    # Si candidate_market_ts est plus récent, le stock est remplacé.
+    fresher_market_dt = datetime(2026, 12, 18, 10, 10, tzinfo=UTC)
+    fresher_eval_dt = datetime(2026, 12, 18, 10, 11, tzinfo=UTC)
+    fresher_stock = StockData(symbol="AAPL", name="Apple Inc.", price=230.0, currency="USD")
+    saved_fresher = store.update_evaluation(
+        fresher_stock,
+        evaluation,
+        market_updated_at=fresher_market_dt,
+        updated_at=fresher_eval_dt,
+    )
+    assert saved_fresher.stock == fresher_stock
+    assert saved_fresher.market_updated_at == fresher_market_dt
+    assert saved_fresher.evaluation_updated_at == fresher_eval_dt

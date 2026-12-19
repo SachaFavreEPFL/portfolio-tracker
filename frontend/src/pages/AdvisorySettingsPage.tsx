@@ -6,6 +6,7 @@ import type {
   AlertSettings,
   DiversificationSuggestions,
   PortfolioAdvice,
+  PortfolioAdviceItem,
   ProfileOut,
 } from '../types/api';
 
@@ -30,6 +31,64 @@ const ACTION_BADGE: Record<string, string> = {
   ALLEGER: 'bg-[#EF4444]/15 text-[#EF4444]',
   VENDRE: 'bg-[#EF4444]/15 text-[#EF4444]',
 };
+
+function formatPctFr(value: number): string {
+  return new Intl.NumberFormat('fr-FR', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 1,
+  }).format(value);
+}
+
+function formatAmountDelta(amount: number, currency: string | null | undefined): string {
+  const sign = amount > 0 ? '+' : '';
+  const code = currency?.trim() || 'EUR';
+  try {
+    const formatted = new Intl.NumberFormat('fr-FR', {
+      style: 'currency',
+      currency: code,
+      maximumFractionDigits: 0,
+    }).format(amount);
+    return `≈ ${sign}${formatted}`;
+  } catch {
+    const formatted = new Intl.NumberFormat('fr-FR', {
+      maximumFractionDigits: 0,
+    }).format(amount);
+    return `≈ ${sign}${formatted} ${code}`;
+  }
+}
+
+function formatAdviceTarget(
+  rec: PortfolioAdviceItem,
+  fallbackCurrency: string | null | undefined,
+): string | null {
+  const deltaText =
+    rec.estimated_amount_delta != null &&
+    Number.isFinite(rec.estimated_amount_delta) &&
+    rec.estimated_amount_delta !== 0
+      ? formatAmountDelta(rec.estimated_amount_delta, rec.currency ?? fallbackCurrency)
+      : null;
+
+  if (rec.allocation_pct != null && Number.isFinite(rec.allocation_pct)) {
+    const base = `${formatPctFr(rec.allocation_pct)} % du budget`;
+    return deltaText ? `${base} · ${deltaText}` : base;
+  }
+
+  if (rec.target_weight_pct != null && Number.isFinite(rec.target_weight_pct)) {
+    if (rec.target_weight_pct === 0 || rec.action === 'VENDRE') {
+      const base = `Cible ${formatPctFr(rec.target_weight_pct)} % · tout vendre`;
+      return deltaText ? `${base} (${deltaText})` : base;
+    }
+    const base = `Cible ${formatPctFr(rec.target_weight_pct)} %`;
+    return deltaText ? `${base} · ${deltaText}` : base;
+  }
+
+  if (rec.action === 'VENDRE') {
+    const base = 'Cible 0 % · tout vendre';
+    return deltaText ? `${base} (${deltaText})` : base;
+  }
+
+  return deltaText;
+}
 
 export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   profile,
@@ -298,7 +357,9 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               <p className="text-sm leading-relaxed">{advice.diagnosis}</p>
             </div>
             <div className="space-y-2.5">
-              {advice.recommendations.map((rec) => (
+              {advice.recommendations.map((rec) => {
+                const targetSummary = formatAdviceTarget(rec, profile.base_currency);
+                return (
                 <div
                   key={rec.symbol}
                   role="button"
@@ -321,17 +382,17 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                       >
                         {rec.action}
                       </span>
+                      {targetSummary && (
+                        <span className="text-xs font-medium tabular-nums text-slate-600 dark:text-[#CBD5E1]">
+                          {targetSummary}
+                        </span>
+                      )}
                       <span className="font-bold text-sm">{rec.symbol}</span>
                       <span className="text-xs text-slate-500 dark:text-[#94A3B8]">
                         {rec.name} · {rec.sector}
                       </span>
                     </div>
                     <div className="flex items-center gap-2.5">
-                      {rec.allocation_pct != null && (
-                        <span className="text-xs font-semibold tabular-nums text-[#6366F1]">
-                          {rec.allocation_pct.toFixed(1)} % du budget
-                        </span>
-                      )}
                       {rec.action === 'ALLEGER' || rec.action === 'VENDRE' ? (
                         <button
                           type="button"
@@ -363,7 +424,8 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                     {rec.rationale}
                   </p>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}

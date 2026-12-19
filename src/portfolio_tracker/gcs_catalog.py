@@ -13,11 +13,13 @@ from portfolio_tracker.contracts import (
     CatalogEntry,
     StockCatalogStore,
     StockData,
+    StockEvaluation,
     merge_catalog_market_data,
     normalize_symbol,
 )
 from portfolio_tracker.firestore_store import (
     FirestoreCatalogStore,
+    merge_catalog_evaluation,
     resolve_firestore_project_id,
 )
 from portfolio_tracker.gcs_store import (
@@ -465,6 +467,92 @@ class GcsCatalogStore(StockCatalogStore):
                 raise GcsStoreError(f"Impossible de lire {uri} : {exc}") from exc
 
             entry = merge_catalog_market_data(existing, stock, updated_at=now_utc)
+            payload = _serialize_entry(entry, error_cls=GcsStoreError)
+            upload_kwargs: dict[str, Any] = {"content_type": "application/json"}
+            if generation is not None:
+                upload_kwargs["if_generation_match"] = generation
+            try:
+                _call_gcs_with_timeout(blob.upload_from_string, payload, **upload_kwargs)
+                return entry
+            except PreconditionFailed as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise GcsPreconditionError(
+                    f"Conflit de version (HTTP 412) lors de l'écriture de {uri} : {exc}"
+                ) from exc
+            except GcsStoreError:
+                raise
+            except GoogleAPIError as exc:
+                raise GcsStoreError(
+                    f"Erreur Google Cloud Storage lors de l'écriture de {uri} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise GcsStoreError(f"Impossible d'enregistrer {uri} : {exc}") from exc
+
+        raise GcsPreconditionError(f"Conflit de version persistant sur {uri}.")
+
+    def update_evaluation(
+        self,
+        stock: StockData,
+        evaluation: StockEvaluation,
+        *,
+        market_updated_at: datetime | None = None,
+        updated_at: datetime | None = None,
+    ) -> CatalogEntry:
+        """Met à jour l'évaluation IA via CAS optimiste (if_generation_match) sur GCS."""
+        normalized = _validate_catalog_symbol(stock.symbol)
+        now_utc = _to_utc(updated_at) if updated_at is not None else datetime.now(UTC)
+        candidate_market_ts = (
+            _to_utc(market_updated_at) if market_updated_at is not None else now_utc
+        )
+        object_name = self._object_name(normalized)
+        uri = self._uri(object_name)
+        max_attempts = 5
+
+        for attempt in range(max_attempts):
+            blob = self._get_blob(object_name)
+            generation: int | None = None
+            existing: CatalogEntry | None = None
+            try:
+                if hasattr(blob, "reload"):
+                    _call_gcs_with_timeout(blob.reload)
+                    raw_gen = getattr(blob, "generation", None)
+                    if (
+                        isinstance(raw_gen, int)
+                        and not isinstance(raw_gen, bool)
+                        and raw_gen >= 0
+                    ):
+                        generation = raw_gen
+                download_kwargs: dict[str, Any] = {"encoding": "utf-8"}
+                if generation is not None:
+                    download_kwargs["if_generation_match"] = generation
+                raw = _call_gcs_with_timeout(blob.download_as_text, **download_kwargs)
+                existing = _deserialize_entry(raw, source=uri, error_cls=GcsStoreError)
+            except NotFound:
+                generation = 0
+                existing = None
+            except PreconditionFailed as exc:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise GcsPreconditionError(
+                    f"Conflit de version (HTTP 412) lors de la lecture de {uri} : {exc}"
+                ) from exc
+            except GcsStoreError:
+                raise
+            except GoogleAPIError as exc:
+                raise GcsStoreError(
+                    f"Erreur Google Cloud Storage lors de la lecture de {uri} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise GcsStoreError(f"Impossible de lire {uri} : {exc}") from exc
+
+            entry = merge_catalog_evaluation(
+                existing,
+                stock,
+                evaluation,
+                market_updated_at=candidate_market_ts,
+                updated_at=now_utc,
+            )
             payload = _serialize_entry(entry, error_cls=GcsStoreError)
             upload_kwargs: dict[str, Any] = {"content_type": "application/json"}
             if generation is not None:

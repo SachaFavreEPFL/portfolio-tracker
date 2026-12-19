@@ -209,6 +209,9 @@ export interface PortfolioAdviceItem {
   name: string;
   sector: string;
   allocation_pct: number | null;
+  target_weight_pct?: number | null;
+  estimated_amount_delta?: number | null;
+  currency?: string | null;
   rationale: string;
 }
 
