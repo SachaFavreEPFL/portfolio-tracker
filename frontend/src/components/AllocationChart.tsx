@@ -49,6 +49,52 @@ function formatCountLabel(count: number, singular: string, plural: string): stri
 }
 
 const LEGEND_TOGGLE_THRESHOLD = 5;
+const ALLOCATION_NAV_STORAGE_KEY = 'pt_allocation_nav_v1';
+
+interface PersistedAllocationNav {
+  dimension: AllocationDimension;
+  viewMode: AllocationViewMode;
+  expandedKey: string | null;
+  showAllGroups: boolean;
+}
+
+const VALID_DIMENSIONS = new Set<AllocationDimension>(
+  ALLOCATION_DIMENSIONS.map((item) => item.id)
+);
+
+function loadPersistedAllocationNav(): PersistedAllocationNav {
+  const defaults: PersistedAllocationNav = {
+    dimension: 'symbol',
+    viewMode: 'donut',
+    expandedKey: null,
+    showAllGroups: false,
+  };
+  try {
+    const raw = window.sessionStorage.getItem(ALLOCATION_NAV_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    const candidate = parsed as Partial<PersistedAllocationNav>;
+    return {
+      dimension:
+        typeof candidate.dimension === 'string' &&
+        VALID_DIMENSIONS.has(candidate.dimension as AllocationDimension)
+          ? (candidate.dimension as AllocationDimension)
+          : defaults.dimension,
+      viewMode:
+        candidate.viewMode === 'donut' || candidate.viewMode === 'treemap'
+          ? candidate.viewMode
+          : defaults.viewMode,
+      expandedKey:
+        typeof candidate.expandedKey === 'string' && candidate.expandedKey.length > 0
+          ? candidate.expandedKey
+          : null,
+      showAllGroups: Boolean(candidate.showAllGroups),
+    };
+  } catch {
+    return defaults;
+  }
+}
 
 export const AllocationChart: React.FC<AllocationChartProps> = ({
   lines,
@@ -58,11 +104,34 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   currency,
   onSelectSymbol,
 }) => {
-  const [dimension, setDimension] = useState<AllocationDimension>('symbol');
-  const [viewMode, setViewMode] = useState<AllocationViewMode>('donut');
+  const [dimension, setDimension] = useState<AllocationDimension>(
+    () => loadPersistedAllocationNav().dimension
+  );
+  const [viewMode, setViewMode] = useState<AllocationViewMode>(
+    () => loadPersistedAllocationNav().viewMode
+  );
   const [activeKey, setActiveKey] = useState<string | null>(null);
-  const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [showAllGroups, setShowAllGroups] = useState<boolean>(false);
+  const [expandedKey, setExpandedKey] = useState<string | null>(
+    () => loadPersistedAllocationNav().expandedKey
+  );
+  const [showAllGroups, setShowAllGroups] = useState<boolean>(
+    () => loadPersistedAllocationNav().showAllGroups
+  );
+
+  // Conserve l'état de navigation du graphique entre les changements d'onglet principal.
+  useEffect(() => {
+    try {
+      const payload: PersistedAllocationNav = {
+        dimension,
+        viewMode,
+        expandedKey,
+        showAllGroups,
+      };
+      window.sessionStorage.setItem(ALLOCATION_NAV_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Stockage de session indisponible (WebView restreinte ou quota dépassé)
+    }
+  }, [dimension, viewMode, expandedKey, showAllGroups]);
 
   const treemapRef = useRef<HTMLDivElement | null>(null);
   const legendItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
