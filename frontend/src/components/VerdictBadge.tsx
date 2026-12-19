@@ -21,8 +21,8 @@ export const VerdictBadge: React.FC<VerdictBadgeProps> = ({
 }) => {
   if (!verdict && score == null) {
     return (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-200/70 dark:bg-white/[0.06] text-slate-500 dark:text-[#94A3B8]">
-        Non évalué
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-200/70 dark:bg-white/[0.06] text-slate-500 dark:text-[#94A3B8] whitespace-nowrap">
+        En cours d&apos;évaluation
       </span>
     );
   }
