@@ -8,6 +8,10 @@ import type {
   DeletePositionResponse,
   DiversificationSuggestions,
   EvalResponse,
+  ImportCommitRequest,
+  ImportCommitResponse,
+  ImportPreviewRequest,
+  ImportPreviewResponse,
   LogoutResponse,
   PortfolioAdvice,
   PortfolioResponse,
@@ -101,6 +105,22 @@ export const api = {
   getMe: (): Promise<ProfileOut> => request('/api/me'),
 
   getPortfolio: (): Promise<PortfolioResponse> => request('/api/portfolio'),
+
+  previewPortfolioImport: (
+    payload: ImportPreviewRequest,
+  ): Promise<ImportPreviewResponse> =>
+    request('/api/portfolio/import/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  commitPortfolioImport: (
+    payload: ImportCommitRequest,
+  ): Promise<ImportCommitResponse> =>
+    request('/api/portfolio/import/commit', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   buyPosition: (payload: TradeRequest): Promise<PositionMutationResponse> =>
     request('/api/positions/buy', {

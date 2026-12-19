@@ -7,9 +7,11 @@ import {
   Eye,
   RefreshCw,
   TrendingUp,
+  Upload,
 } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import { AllocationChart } from '../components/AllocationChart';
+import { ImportPortfolioModal } from '../components/ImportPortfolioModal';
 import { VerdictBadge } from '../components/VerdictBadge';
 import type { PortfolioResponse, ProfileOut, UnreadAlert } from '../types/api';
 
@@ -54,6 +56,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [ackingAll, setAckingAll] = useState(false);
   const [ackingId, setAckingId] = useState<string | null>(null);
   const [alertsError, setAlertsError] = useState<string | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   const loadAlerts = useCallback(async () => {
     try {
@@ -117,15 +120,25 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               : 'Valorisation en temps réel'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] hover:border-[#6366F1]/50 transition-colors disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Actualiser
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setImportModalOpen(true)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] hover:border-[#6366F1]/50 transition-colors"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Importer
+          </button>
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] hover:border-[#6366F1]/50 transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Actualiser
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -272,6 +285,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         <AllocationChart
           lines={portfolio.positions.map((p) => ({
             symbol: p.symbol,
+            name: p.name,
+            quote_type: p.quote_type,
+            sector: p.sector,
+            country: p.country,
+            currency: p.currency,
+            native_currency: p.native_currency,
             market_value: p.market_value ?? 0,
             weight_pct: p.weight_pct ?? 0,
             exceeds_max_weight: p.exceeds_max_weight,
@@ -422,6 +441,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           </div>
         )}
       </section>
+      <ImportPortfolioModal
+        open={importModalOpen}
+        existingPositions={portfolio?.positions ?? []}
+        onClose={() => setImportModalOpen(false)}
+        onImported={onRefresh}
+      />
     </div>
   );
 };

@@ -1,8 +1,23 @@
-import React from 'react';
-import { AlertTriangle } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ChevronDown, LayoutGrid, PieChart } from 'lucide-react';
+import type { QuoteType } from '../types/api';
+import {
+  ALLOCATION_DIMENSIONS,
+  buildAllocationGroups,
+  computeTreemapRects,
+  type AllocationDimension,
+  type AllocationGroup,
+  type AllocationViewMode,
+} from '../utils/allocation';
 
 export interface AllocationSlice {
   symbol: string;
+  name?: string | null;
+  quote_type?: QuoteType | null;
+  sector?: string | null;
+  country?: string | null;
+  currency?: string | null;
+  native_currency?: string | null;
   market_value: number;
   weight_pct: number;
   exceeds_max_weight: boolean;
@@ -17,16 +32,6 @@ interface AllocationChartProps {
   onSelectSymbol?: (symbol: string) => void;
 }
 
-const SLICE_COLORS = [
-  '#6366F1', // Indigo
-  '#3B82F6', // Blue
-  '#10B981', // Emerald
-  '#8B5CF6', // Violet
-  '#06B6D4', // Cyan
-  '#F59E0B', // Amber
-  '#EC4899', // Pink
-];
-
 function formatMoney(value: number, currency: string): string {
   try {
     return new Intl.NumberFormat('fr-FR', {
@@ -39,6 +44,10 @@ function formatMoney(value: number, currency: string): string {
   }
 }
 
+function formatCountLabel(count: number, singular: string, plural: string): string {
+  return `${count} ${count > 1 ? plural : singular}`;
+}
+
 export const AllocationChart: React.FC<AllocationChartProps> = ({
   lines,
   cash,
@@ -47,167 +56,502 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   currency,
   onSelectSymbol,
 }) => {
-  const sorted = [...lines].sort((a, b) => b.weight_pct - a.weight_pct);
-  const cashPct = totalValue > 0 ? (cash / totalValue) * 100 : 0;
+  const [dimension, setDimension] = useState<AllocationDimension>('symbol');
+  const [viewMode, setViewMode] = useState<AllocationViewMode>('donut');
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
 
-  // Build SVG donut segments
-  const radius = 56;
-  const circumference = 2 * Math.PI * radius;
-  let cumulativePct = 0;
+  const treemapRef = useRef<HTMLDivElement | null>(null);
+  const [treemapWidth, setTreemapWidth] = useState<number>(560);
 
-  const segments = sorted.map((line, idx) => {
-    const pct = Math.max(0, Math.min(100, line.weight_pct));
-    const dashLength = (pct / 100) * circumference;
-    const dashOffset = -((cumulativePct / 100) * circumference);
-    cumulativePct += pct;
-    const isOverweight = line.exceeds_max_weight || line.weight_pct > maxPositionPct;
-    const color = isOverweight ? '#EF4444' : SLICE_COLORS[idx % SLICE_COLORS.length];
-    return {
-      key: line.symbol,
-      color,
-      dashLength,
-      dashOffset,
-      isOverweight,
+  const groups = useMemo(
+    () => buildAllocationGroups(lines, dimension, maxPositionPct, cash),
+    [lines, dimension, maxPositionPct, cash]
+  );
+
+  const effectiveTotal = useMemo(() => {
+    const computed = groups.reduce((sum, g) => sum + g.market_value, 0);
+    return computed > 0 ? computed : totalValue;
+  }, [groups, totalValue]);
+
+  const activeGroup = useMemo(
+    () => (activeKey ? groups.find((g) => g.key === activeKey) ?? null : null),
+    [activeKey, groups]
+  );
+
+  const isSymbolView = dimension === 'symbol';
+
+  // Réinitialise l'état interactif lors d'un changement d'axe d'analyse.
+  const handleDimensionChange = (next: AllocationDimension) => {
+    if (next === dimension) return;
+    setDimension(next);
+    setActiveKey(null);
+    setExpandedKey(null);
+  };
+
+  const handleGroupClick = (group: AllocationGroup) => {
+    if (group.key === 'CASH') return;
+    if (isSymbolView) {
+      onSelectSymbol?.(group.key);
+      return;
+    }
+    if (group.members.length === 0) return;
+    setExpandedKey((prev) => (prev === group.key ? null : group.key));
+  };
+
+  // Suit la largeur réelle du conteneur treemap pour conserver des proportions justes.
+  useEffect(() => {
+    if (viewMode !== 'treemap') return;
+    const node = treemapRef.current;
+    if (!node) return;
+
+    const updateWidth = () => {
+      const next = Math.round(node.getBoundingClientRect().width);
+      if (next > 0) setTreemapWidth(next);
     };
-  });
 
-  if (cashPct > 0.1) {
-    const dashLength = (Math.min(100, cashPct) / 100) * circumference;
-    const dashOffset = -((cumulativePct / 100) * circumference);
-    segments.push({
-      key: 'CASH',
-      color: '#475569',
-      dashLength,
-      dashOffset,
-      isOverweight: false,
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [viewMode, groups.length]);
+
+  const treemapHeight = 240;
+  const treemapRects = useMemo(
+    () => computeTreemapRects(groups, treemapWidth, treemapHeight),
+    [groups, treemapWidth]
+  );
+
+  const groupByKey = useMemo(() => {
+    const map = new Map<string, AllocationGroup>();
+    for (const g of groups) map.set(g.key, g);
+    return map;
+  }, [groups]);
+
+  // Paramètres SVG du donut
+  const radius = 64;
+  const circumference = 2 * Math.PI * radius;
+  const gapPx = groups.length > 1 ? 2.4 : 0;
+
+  const donutSegments = useMemo(() => {
+    let cumulativePct = 0;
+    return groups.map((group) => {
+      const pct = Math.max(0, Math.min(100, group.weight_pct));
+      const rawLength = (pct / 100) * circumference;
+      const dashLength = rawLength > gapPx ? rawLength - gapPx : Math.max(rawLength, 0);
+      const dashOffset = -((cumulativePct / 100) * circumference + gapPx / 2);
+      cumulativePct += pct;
+      return {
+        group,
+        dashLength,
+        dashOffset,
+      };
     });
-  }
+  }, [groups, circumference, gapPx]);
+
+  const positionCount = lines.length;
+  const centerTitle = activeGroup ? activeGroup.label : 'Total';
+  const centerPrimary = activeGroup
+    ? `${activeGroup.weight_pct.toFixed(1)} %`
+    : formatMoney(effectiveTotal, currency);
+  const centerSecondary = activeGroup
+    ? formatMoney(activeGroup.market_value, currency)
+    : isSymbolView
+      ? formatCountLabel(positionCount, 'position', 'positions')
+      : formatCountLabel(groups.length, 'groupe', 'groupes');
+  const centerTertiary =
+    activeGroup && !isSymbolView && activeGroup.members.length > 0
+      ? formatCountLabel(activeGroup.members.length, 'position', 'positions')
+      : null;
 
   return (
     <div className="card-surface p-5">
-      <div className="flex items-center justify-between mb-4">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-          Répartition du portefeuille
-        </h2>
-        <span className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
-          Plafond pos. {maxPositionPct.toFixed(0)} %
-        </span>
+      {/* En-tête : titre + badge plafond + toggle Donut / Treemap */}
+      <div className="flex items-center justify-between gap-3 mb-3">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+            Répartition du portefeuille
+          </h2>
+          {isSymbolView && (
+            <span className="inline-flex items-center rounded-full bg-slate-100 dark:bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-slate-500 dark:text-[#94A3B8] tabular-nums">
+              Plafond pos. {maxPositionPct.toFixed(0)} %
+            </span>
+          )}
+        </div>
+
+        <div
+          className="inline-flex shrink-0 items-center rounded-xl bg-slate-100 dark:bg-white/[0.05] p-0.5 border border-slate-200/70 dark:border-white/[0.06]"
+          role="group"
+          aria-label="Mode de visualisation"
+        >
+          <button
+            type="button"
+            onClick={() => setViewMode('donut')}
+            aria-label="Vue donut"
+            aria-pressed={viewMode === 'donut'}
+            title="Vue donut"
+            className={`inline-flex items-center justify-center rounded-lg p-1.5 transition-all duration-200 ${
+              viewMode === 'donut'
+                ? 'bg-white dark:bg-[#1E293B] text-[#6366F1] shadow-sm'
+                : 'text-slate-500 dark:text-[#94A3B8] hover:text-slate-800 dark:hover:text-[#F8FAFC]'
+            }`}
+          >
+            <PieChart className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('treemap')}
+            aria-label="Vue treemap"
+            aria-pressed={viewMode === 'treemap'}
+            title="Vue treemap"
+            className={`inline-flex items-center justify-center rounded-lg p-1.5 transition-all duration-200 ${
+              viewMode === 'treemap'
+                ? 'bg-white dark:bg-[#1E293B] text-[#6366F1] shadow-sm'
+                : 'text-slate-500 dark:text-[#94A3B8] hover:text-slate-800 dark:hover:text-[#F8FAFC]'
+            }`}
+          >
+            <LayoutGrid className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
-      {totalValue <= 0 ? (
+      {/* Sélecteur d'axe d'analyse (pills en 1 clic) */}
+      <div
+        className="flex items-center gap-1.5 overflow-x-auto pb-1 mb-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        role="tablist"
+        aria-label="Axe de répartition"
+      >
+        {ALLOCATION_DIMENSIONS.map((item) => {
+          const isSelected = item.id === dimension;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={isSelected}
+              onClick={() => handleDimensionChange(item.id)}
+              className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-all duration-200 border ${
+                isSelected
+                  ? 'bg-[#6366F1] border-[#6366F1] text-white shadow-sm shadow-[#6366F1]/25'
+                  : 'bg-slate-100/80 dark:bg-white/[0.04] border-transparent text-slate-600 dark:text-[#94A3B8] hover:bg-slate-200/70 dark:hover:bg-white/[0.08] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {effectiveTotal <= 0 || groups.length === 0 ? (
         <p className="text-sm text-slate-500 dark:text-[#94A3B8] py-6 text-center">
           Aucune valorisation disponible pour le moment.
         </p>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-[160px_1fr] gap-6 items-center">
-          {/* Donut SVG */}
-          <div className="relative mx-auto w-40 h-40 flex items-center justify-center">
-            <svg viewBox="0 0 144 144" className="w-40 h-40 -rotate-90">
-              <circle
-                cx="72"
-                cy="72"
-                r={radius}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="18"
-                className="text-slate-200 dark:text-white/[0.06]"
-              />
-              {segments.map((seg) => (
+        <div
+          className={
+            viewMode === 'donut'
+              ? 'grid grid-cols-1 md:grid-cols-[196px_1fr] gap-6 items-start'
+              : 'flex flex-col gap-5'
+          }
+        >
+          {/* Visualisation principale : Donut SVG ou Treemap proportionnelle */}
+          {viewMode === 'donut' ? (
+            <div className="relative mx-auto w-48 h-48 flex items-center justify-center md:sticky md:top-4">
+              <svg viewBox="0 0 180 180" className="w-48 h-48 -rotate-90 overflow-visible">
                 <circle
-                  key={seg.key}
-                  cx="72"
-                  cy="72"
+                  cx="90"
+                  cy="90"
                   r={radius}
                   fill="none"
-                  stroke={seg.color}
+                  stroke="currentColor"
                   strokeWidth="18"
-                  strokeDasharray={`${seg.dashLength} ${circumference}`}
-                  strokeDashoffset={seg.dashOffset}
-                  strokeLinecap="butt"
+                  className="text-slate-200/80 dark:text-white/[0.06]"
                 />
-              ))}
-            </svg>
-            <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
-              <span className="text-[11px] uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-                Total
-              </span>
-              <span className="text-sm font-bold tabular-nums">
-                {formatMoney(totalValue, currency)}
-              </span>
-            </div>
-          </div>
-
-          {/* Barres horizontales */}
-          <div className="space-y-2.5">
-            {sorted.map((line, idx) => {
-              const isOverweight = line.exceeds_max_weight || line.weight_pct > maxPositionPct;
-              const color = isOverweight ? '#EF4444' : SLICE_COLORS[idx % SLICE_COLORS.length];
-              return (
-                <button
-                  key={line.symbol}
-                  type="button"
-                  onClick={() => onSelectSymbol?.(line.symbol)}
-                  className="w-full text-left group rounded-lg p-1.5 -mx-1.5 hover:bg-slate-100 dark:hover:bg-white/[0.04] transition-colors"
-                >
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="flex items-center gap-1.5 font-semibold">
-                      <span
-                        className="inline-block w-2.5 h-2.5 rounded-full"
-                        style={{ backgroundColor: color }}
-                      />
-                      <span>{line.symbol}</span>
-                      {isOverweight && (
-                        <span
-                          title={`Dépasse le seuil max (${maxPositionPct}%)`}
-                          className="inline-flex items-center gap-0.5 text-[#EF4444] font-medium"
-                        >
-                          <AlertTriangle className="w-3.5 h-3.5" />
-                          Surpondéré
-                        </span>
-                      )}
-                    </span>
-                    <span className="tabular-nums text-slate-600 dark:text-[#94A3B8]">
-                      <strong className={isOverweight ? 'text-[#EF4444]' : 'text-slate-900 dark:text-[#F8FAFC]'}>
-                        {line.weight_pct.toFixed(1)} %
-                      </strong>{' '}
-                      · {formatMoney(line.market_value, currency)}
-                    </span>
-                  </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.06] overflow-hidden">
-                    <div
-                      className="h-full rounded-full transition-all duration-300"
+                {donutSegments.map(({ group, dashLength, dashOffset }) => {
+                  const isActive = activeKey === group.key;
+                  const isDimmed = activeKey !== null && !isActive;
+                  const isInteractive = group.key !== 'CASH';
+                  return (
+                    <circle
+                      key={group.key}
+                      cx="90"
+                      cy="90"
+                      r={radius}
+                      fill="none"
+                      stroke={group.color}
+                      strokeWidth={isActive ? 23 : 18}
+                      strokeDasharray={`${dashLength} ${circumference}`}
+                      strokeDashoffset={dashOffset}
+                      strokeLinecap="butt"
+                      tabIndex={isInteractive ? 0 : -1}
+                      role={isInteractive ? 'button' : undefined}
+                      aria-label={`${group.label} : ${group.weight_pct.toFixed(1)} %`}
+                      onMouseEnter={() => setActiveKey(group.key)}
+                      onMouseLeave={() => setActiveKey(null)}
+                      onFocus={() => setActiveKey(group.key)}
+                      onBlur={() => setActiveKey(null)}
+                      onClick={() => handleGroupClick(group)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleGroupClick(group);
+                        }
+                      }}
+                      className={`transition-all duration-300 ease-out outline-none ${
+                        isInteractive ? 'cursor-pointer' : 'cursor-default'
+                      } ${isDimmed ? 'opacity-40' : 'opacity-100'}`}
                       style={{
-                        width: `${Math.min(100, Math.max(2, line.weight_pct))}%`,
-                        backgroundColor: color,
+                        filter: isActive ? `drop-shadow(0 0 8px ${group.color}88)` : undefined,
                       }}
                     />
-                  </div>
-                </button>
+                  );
+                })}
+              </svg>
+
+              {/* Centre dynamique du donut */}
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6 pointer-events-none">
+                <span className="max-w-full truncate text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                  {centerTitle}
+                </span>
+                <span
+                  className={`font-bold tabular-nums leading-tight mt-0.5 ${
+                    activeGroup
+                      ? 'text-lg text-slate-900 dark:text-[#F8FAFC]'
+                      : 'text-base text-slate-900 dark:text-[#F8FAFC]'
+                  }`}
+                  style={activeGroup ? { color: activeGroup.color } : undefined}
+                >
+                  {centerPrimary}
+                </span>
+                <span className="text-[11px] font-medium tabular-nums text-slate-500 dark:text-[#94A3B8] mt-0.5">
+                  {centerSecondary}
+                </span>
+                {centerTertiary && (
+                  <span className="text-[10px] text-slate-400 dark:text-[#94A3B8]/80">
+                    {centerTertiary}
+                  </span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div
+              ref={treemapRef}
+              className="relative w-full rounded-xl overflow-hidden bg-slate-100/70 dark:bg-white/[0.03]"
+              style={{ height: `${treemapHeight}px` }}
+              onMouseLeave={() => setActiveKey(null)}
+            >
+              {treemapRects.map((rect) => {
+                const group = groupByKey.get(rect.key);
+                if (!group) return null;
+
+                const isActive = activeKey === group.key;
+                const isDimmed = activeKey !== null && !isActive;
+                const isInteractive = group.key !== 'CASH';
+                const inset = 2;
+                const innerW = Math.max(0, rect.width - inset * 2);
+                const innerH = Math.max(0, rect.height - inset * 2);
+
+                const showFull = innerW >= 105 && innerH >= 74;
+                const showMedium = !showFull && innerW >= 68 && innerH >= 44;
+                const showCompact = !showFull && !showMedium && innerW >= 36 && innerH >= 24;
+
+                return (
+                  <button
+                    key={rect.key}
+                    type="button"
+                    disabled={!isInteractive}
+                    title={`${group.label} — ${group.weight_pct.toFixed(1)} % · ${formatMoney(group.market_value, currency)}`}
+                    onMouseEnter={() => setActiveKey(group.key)}
+                    onFocus={() => setActiveKey(group.key)}
+                    onBlur={() => setActiveKey(null)}
+                    onClick={() => handleGroupClick(group)}
+                    style={{
+                      left: `${rect.x + inset}px`,
+                      top: `${rect.y + inset}px`,
+                      width: `${innerW}px`,
+                      height: `${innerH}px`,
+                      backgroundColor: group.color,
+                    }}
+                    className={`absolute rounded-lg text-left text-white overflow-hidden transition-all duration-300 ease-out flex flex-col justify-between p-2 outline-none ${
+                      isInteractive ? 'cursor-pointer' : 'cursor-default'
+                    } ${isDimmed ? 'opacity-45' : 'opacity-100'} ${
+                      isActive ? 'ring-2 ring-white/90 shadow-lg z-10 brightness-110' : ''
+                    }`}
+                  >
+                    {showFull && (
+                      <>
+                        <div className="flex items-start justify-between gap-1.5 min-w-0">
+                          <span className="text-xs font-semibold leading-tight truncate drop-shadow-sm">
+                            {group.label}
+                          </span>
+                          {!isSymbolView && group.members.length > 0 && (
+                            <span className="shrink-0 rounded-full bg-black/20 px-1.5 py-0.5 text-[10px] font-medium tabular-nums">
+                              {group.members.length}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-col">
+                          <span className="text-base font-bold tabular-nums leading-tight drop-shadow-sm">
+                            {group.weight_pct.toFixed(1)} %
+                          </span>
+                          <span className="text-[11px] text-white/85 tabular-nums truncate">
+                            {formatMoney(group.market_value, currency)}
+                          </span>
+                        </div>
+                      </>
+                    )}
+
+                    {showMedium && (
+                      <div className="flex flex-col justify-between h-full min-w-0">
+                        <span className="text-[11px] font-semibold leading-tight truncate drop-shadow-sm">
+                          {group.label}
+                        </span>
+                        <span className="text-xs font-bold tabular-nums drop-shadow-sm">
+                          {group.weight_pct.toFixed(1)} %
+                        </span>
+                      </div>
+                    )}
+
+                    {showCompact && (
+                      <span className="text-[10px] font-semibold leading-tight truncate drop-shadow-sm">
+                        {group.label}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Légende interactive & barres horizontales avec dépliage inline */}
+          <div className="space-y-1.5">
+            {groups.map((group) => {
+              const isCash = group.key === 'CASH';
+              const isActive = activeKey === group.key;
+              const isExpanded = !isSymbolView && expandedKey === group.key;
+              const canExpand = !isSymbolView && !isCash && group.members.length > 0;
+              const isOverweightRow = isSymbolView && group.isOverweight;
+
+              return (
+                <div
+                  key={group.key}
+                  className={`rounded-xl transition-colors duration-200 ${
+                    isActive
+                      ? 'bg-slate-100/90 dark:bg-white/[0.06]'
+                      : 'hover:bg-slate-100/70 dark:hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    disabled={isCash}
+                    aria-expanded={canExpand ? isExpanded : undefined}
+                    onMouseEnter={() => setActiveKey(group.key)}
+                    onMouseLeave={() => setActiveKey(null)}
+                    onFocus={() => setActiveKey(group.key)}
+                    onBlur={() => setActiveKey(null)}
+                    onClick={() => handleGroupClick(group)}
+                    className={`w-full text-left px-2.5 py-2 rounded-xl transition-colors ${
+                      isCash ? 'cursor-default' : 'cursor-pointer'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
+                      <span className="flex items-center gap-2 font-semibold min-w-0">
+                        <span
+                          className={`inline-block shrink-0 w-2.5 h-2.5 rounded-full transition-transform duration-200 ${
+                            isActive ? 'scale-125' : ''
+                          }`}
+                          style={{ backgroundColor: group.color }}
+                        />
+                        <span className="truncate text-slate-800 dark:text-[#F8FAFC]">
+                          {group.label}
+                        </span>
+                        {!isSymbolView && !isCash && group.members.length > 0 && (
+                          <span className="shrink-0 rounded-full bg-slate-200/80 dark:bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:text-[#94A3B8] tabular-nums">
+                            {group.members.length}
+                          </span>
+                        )}
+                        {isOverweightRow && (
+                          <span
+                            title={`Dépasse le seuil max (${maxPositionPct}%)`}
+                            className="shrink-0 inline-flex items-center gap-0.5 text-[#EF4444] font-medium"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            <span className="hidden sm:inline">Surpondéré</span>
+                          </span>
+                        )}
+                      </span>
+
+                      <span className="shrink-0 flex items-center gap-1.5 tabular-nums text-slate-500 dark:text-[#94A3B8]">
+                        <span>
+                          <strong
+                            className={
+                              isOverweightRow
+                                ? 'text-[#EF4444]'
+                                : 'text-slate-900 dark:text-[#F8FAFC]'
+                            }
+                          >
+                            {group.weight_pct.toFixed(1)} %
+                          </strong>{' '}
+                          · {formatMoney(group.market_value, currency)}
+                        </span>
+                        {canExpand && (
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-200 ${
+                              isExpanded ? 'rotate-180 text-[#6366F1]' : ''
+                            }`}
+                          />
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="h-1.5 w-full rounded-full bg-slate-200/90 dark:bg-white/[0.06] overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300 ease-out"
+                        style={{
+                          width: `${Math.min(100, Math.max(1.5, group.weight_pct))}%`,
+                          backgroundColor: group.color,
+                          opacity: activeKey !== null && !isActive ? 0.45 : 1,
+                        }}
+                      />
+                    </div>
+                  </button>
+
+                  {/* Dépliage inline des positions membres (vues groupées) */}
+                  {canExpand && isExpanded && (
+                    <div className="px-2.5 pb-2.5 pt-0.5 space-y-1">
+                      <div className="ml-4 pl-2.5 border-l border-slate-200 dark:border-white/[0.08] space-y-1">
+                        {group.members.map((member) => (
+                          <button
+                            key={member.symbol}
+                            type="button"
+                            onClick={() => onSelectSymbol?.(member.symbol)}
+                            className="w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-slate-200/60 dark:hover:bg-white/[0.06] transition-colors text-left"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-semibold text-slate-800 dark:text-[#F8FAFC] shrink-0">
+                                {member.symbol}
+                              </span>
+                              {member.name && (
+                                <span className="truncate text-slate-500 dark:text-[#94A3B8]">
+                                  {member.name}
+                                </span>
+                              )}
+                            </span>
+                            <span className="shrink-0 tabular-nums text-slate-500 dark:text-[#94A3B8]">
+                              <strong className="text-slate-700 dark:text-[#E2E8F0]">
+                                {member.weight_pct.toFixed(1)} %
+                              </strong>{' '}
+                              · {formatMoney(member.market_value, currency)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               );
             })}
-
-            {cash > 0 && (
-              <div className="pt-1">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="flex items-center gap-1.5 font-medium text-slate-600 dark:text-[#94A3B8]">
-                    <span className="inline-block w-2.5 h-2.5 rounded-full bg-[#475569]" />
-                    Liquidités
-                  </span>
-                  <span className="tabular-nums text-slate-600 dark:text-[#94A3B8]">
-                    <strong className="text-slate-900 dark:text-[#F8FAFC]">
-                      {cashPct.toFixed(1)} %
-                    </strong>{' '}
-                    · {formatMoney(cash, currency)}
-                  </span>
-                </div>
-                <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.06] overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#475569]"
-                    style={{ width: `${Math.min(100, Math.max(2, cashPct))}%` }}
-                  />
-                </div>
-              </div>
-            )}
           </div>
         </div>
       )}

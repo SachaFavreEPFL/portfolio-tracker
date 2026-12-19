@@ -90,6 +90,8 @@ export interface PortfolioPositionItem {
   weight_pct: number | null;
   exceeds_max_weight: boolean;
   sector: string | null;
+  country?: string | null;
+  native_currency?: string | null;
   evaluation: PortfolioEvalSummary | null;
 }
 
@@ -248,4 +250,80 @@ export interface TickerIndexEntry {
   n: string;
   e: string;
   t: string;
+}
+
+export type ImportMode = 'merge' | 'replace';
+export type ImportRowStatus = 'matched' | 'ambiguous' | 'not_found';
+export type ImportDiffAction =
+  | 'add'
+  | 'update'
+  | 'sum_duplicate'
+  | 'unchanged'
+  | 'remove'
+  | 'skip';
+export type ImportResolutionSource = 'deterministic' | 'gemini_fallback' | 'none';
+export type ImportMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
+export type ImportEvaluationStatus =
+  | 'already_evaluated'
+  | 'evaluated'
+  | 'pending'
+  | 'failed';
+
+export interface ImportPreviewRequest {
+  image_base64: string;
+  mime_type: ImportMimeType;
+  mode?: ImportMode;
+}
+
+export interface ImportPreviewRow {
+  row_id: string;
+  raw_name: string;
+  raw_symbol: string | null;
+  raw_isin: string | null;
+  status: ImportRowStatus;
+  matched_symbol: string | null;
+  matched_name: string | null;
+  resolution_source: ImportResolutionSource;
+  shares: number;
+  existing_shares: number | null;
+  resulting_shares: number | null;
+  duplicate_count: number;
+  included: boolean;
+  diff_action: ImportDiffAction;
+  note?: string | null;
+}
+
+export interface ImportPreviewResponse {
+  mode: ImportMode;
+  rows: ImportPreviewRow[];
+  existing_count: number;
+  projected_count: number;
+  exceeds_max_positions: boolean;
+  max_positions: number;
+  removed_symbols: string[];
+}
+
+export interface ImportCommitItem {
+  symbol: string;
+  shares: number;
+}
+
+export interface ImportCommitRequest {
+  mode: ImportMode;
+  positions: ImportCommitItem[];
+}
+
+export interface ImportSymbolResult {
+  symbol: string;
+  status: ImportEvaluationStatus;
+  error?: string | null;
+}
+
+export interface ImportCommitResponse {
+  status: 'ok';
+  mode: ImportMode;
+  applied_count: number;
+  total_positions: number;
+  results: ImportSymbolResult[];
+  updated_at: string;
 }

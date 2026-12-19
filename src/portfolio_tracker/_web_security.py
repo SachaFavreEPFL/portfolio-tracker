@@ -51,6 +51,10 @@ PORTFOLIO_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_READ_RATE_LIMIT_MAX"
 PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = "PORTFOLIO_READ_RATE_LIMIT_WINDOW_SECONDS"
 DEFAULT_PORTFOLIO_RATE_LIMIT_MAX = 30
 DEFAULT_PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS = 60.0
+IMPORT_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_IMPORT_RATE_LIMIT_MAX"
+IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = "PORTFOLIO_IMPORT_RATE_LIMIT_WINDOW_SECONDS"
+DEFAULT_IMPORT_RATE_LIMIT_MAX = 5
+DEFAULT_IMPORT_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 GOOGLE_OAUTH_CLIENT_ID_ENV_VAR = "GOOGLE_OAUTH_CLIENT_ID"
 PWA_SESSION_SECRET_ENV_VAR = "PWA_SESSION_SECRET"
 MIN_PWA_SESSION_SECRET_LENGTH = 32
@@ -256,6 +260,24 @@ def resolve_portfolio_rate_limit_window_seconds(window_seconds: float | None = N
         window_seconds,
         env_var=PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
         default=DEFAULT_PORTFOLIO_RATE_LIMIT_WINDOW_SECONDS,
+    )
+
+
+def resolve_import_rate_limit_max(max_requests: int | None = None) -> int:
+    """Résout le nombre maximal d'imports par capture par fenêtre et par profil."""
+    return _resolve_non_negative_int(
+        max_requests,
+        env_var=IMPORT_RATE_LIMIT_MAX_ENV_VAR,
+        default=DEFAULT_IMPORT_RATE_LIMIT_MAX,
+    )
+
+
+def resolve_import_rate_limit_window_seconds(window_seconds: float | None = None) -> float:
+    """Résout la durée (en secondes) de la fenêtre glissante pour l'import par capture."""
+    return _resolve_non_negative_float(
+        window_seconds,
+        env_var=IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
+        default=DEFAULT_IMPORT_RATE_LIMIT_WINDOW_SECONDS,
     )
 
 

@@ -954,3 +954,195 @@ class ApiUsageStore(Protocol):
     """Contrat d'interface pour la journalisation des appels API externes."""
 
     def record_call(self, log: ApiUsageLog) -> None: ...
+
+
+ImportMode = Literal["merge", "replace"]
+ImportRowStatus = Literal["matched", "ambiguous", "not_found"]
+ImportDiffAction = Literal["add", "update", "sum_duplicate", "unchanged", "remove", "skip"]
+ImportResolutionSource = Literal["deterministic", "gemini_fallback", "none"]
+ImportMimeType = Literal["image/png", "image/jpeg", "image/webp"]
+ImportEvaluationStatus = Literal["already_evaluated", "evaluated", "pending", "failed"]
+
+
+class RawExtractedPosition(BaseModel):
+    """Ligne brute extraite d'une capture d'écran de portefeuille avant résolution."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    raw_name: str
+    raw_symbol: str | None = None
+    raw_isin: str | None = None
+    shares: float = Field(ge=0, le=MAX_POSITION_SHARES)
+
+    @field_validator("raw_name", mode="before")
+    @classmethod
+    def _validate_raw_name(cls, value: Any) -> str:
+        return _require_non_empty_str(value, field_name="raw_name")
+
+    @field_validator("raw_symbol", mode="before")
+    @classmethod
+    def _normalize_optional_raw_symbol(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("raw_symbol doit être une chaîne de caractères ou None.")
+        cleaned = value.strip().upper()
+        return cleaned or None
+
+    @field_validator("raw_isin", mode="before")
+    @classmethod
+    def _normalize_optional_raw_isin(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("raw_isin doit être une chaîne de caractères ou None.")
+        cleaned = value.strip().upper()
+        return cleaned or None
+
+    @field_validator("shares", mode="before")
+    @classmethod
+    def _reject_bool_shares(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="shares")
+
+
+class ImportPreviewRow(BaseModel):
+    """Ligne prévisualisée d'un import de portefeuille avec statut de résolution et diff."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    row_id: str
+    raw_name: str
+    raw_symbol: str | None = None
+    raw_isin: str | None = None
+    status: ImportRowStatus
+    matched_symbol: str | None = None
+    matched_name: str | None = None
+    resolution_source: ImportResolutionSource = "none"
+    shares: float = Field(ge=0, le=MAX_POSITION_SHARES)
+    existing_shares: float | None = Field(default=None, ge=0, le=MAX_POSITION_SHARES)
+    resulting_shares: float | None = Field(default=None, ge=0, le=MAX_POSITION_SHARES)
+    duplicate_count: int = Field(default=1, ge=1)
+    included: bool
+    diff_action: ImportDiffAction
+    note: str | None = None
+
+    @field_validator("row_id", "raw_name", mode="before")
+    @classmethod
+    def _validate_required_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("matched_symbol", mode="before")
+    @classmethod
+    def _normalize_optional_matched_symbol(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("matched_symbol doit être une chaîne de caractères ou None.")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return normalize_symbol(cleaned, field_name="matched_symbol")
+
+    @field_validator("shares", "existing_shares", "resulting_shares", mode="before")
+    @classmethod
+    def _reject_bool_quantities(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="La quantité")
+
+    @field_validator("duplicate_count", mode="before")
+    @classmethod
+    def _reject_bool_duplicate_count(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="duplicate_count")
+
+
+class ImportPreviewRequest(BaseModel):
+    """Requête d'aperçu d'import par capture d'écran encodée en base64."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    image_base64: str
+    mime_type: ImportMimeType
+    mode: ImportMode = "merge"
+
+    @field_validator("image_base64", mode="before")
+    @classmethod
+    def _validate_image_base64(cls, value: Any) -> str:
+        return _require_non_empty_str(value, field_name="image_base64")
+
+
+class ImportPreviewResponse(BaseModel):
+    """Résultat de l'aperçu d'import avec diff et contrôle du plafond de positions."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    mode: ImportMode
+    rows: list[ImportPreviewRow]
+    existing_count: int = Field(ge=0)
+    projected_count: int = Field(ge=0)
+    exceeds_max_positions: bool
+    max_positions: int = Field(default=MAX_PORTFOLIO_POSITIONS, ge=1)
+    removed_symbols: list[str] = Field(default_factory=list)
+
+
+class ImportCommitItem(BaseModel):
+    """Position validée par l'utilisateur pour l'application d'un import."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    shares: float = Field(ge=0, le=MAX_POSITION_SHARES)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_item_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("shares", mode="before")
+    @classmethod
+    def _reject_bool_shares(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="shares")
+
+
+class ImportCommitRequest(BaseModel):
+    """Requête de validation finale d'un import de portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    mode: ImportMode
+    positions: list[ImportCommitItem]
+
+    @model_validator(mode="after")
+    def _validate_unique_symbols(self) -> Self:
+        seen: set[str] = set()
+        for item in self.positions:
+            if item.symbol in seen:
+                raise ValueError(f"Symbole en doublon dans l'import : '{item.symbol}'.")
+            seen.add(item.symbol)
+        return self
+
+
+class ImportSymbolResult(BaseModel):
+    """Statut d'évaluation automatique d'une nouvelle position importée."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str
+    status: ImportEvaluationStatus
+    error: str | None = None
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_result_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+
+class ImportCommitResponse(BaseModel):
+    """Réponse finale d'un commit d'import de portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    status: Literal["ok"] = "ok"
+    mode: ImportMode
+    applied_count: int = Field(ge=0)
+    total_positions: int = Field(ge=0)
+    results: list[ImportSymbolResult] = Field(default_factory=list)
+    updated_at: datetime

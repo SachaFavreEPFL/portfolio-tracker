@@ -53,8 +53,10 @@ from portfolio_tracker.web import (
     MONTHLY_RUN_IN_PROGRESS_MESSAGE,
     OIDC_CERTS_MAX_CACHE_ENTRIES,
     PROFILE_PROCESSING_ERROR_MESSAGE,
+    PWA_SESSION_COOKIE_NAME,
     SYMBOL_EVALUATION_ERROR_MESSAGE,
     _CachedGoogleAuthRequest,
+    _sign_session_token,
     _verify_google_oidc_token,
     _WebStreamHandler,
     configure_web_logging,
@@ -3387,4 +3389,64 @@ def test_refresh_catalog_include_gemini_true_respects_market_cooldown(
     assert entry.stock.price == 190.0
     assert entry.market_updated_at == fresh_market_ts
     assert entry.evaluation_updated_at is not None and entry.evaluation_updated_at > expired_eval_ts
+
+
+def test_api_portfolio_exposes_country_and_native_currency(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    aapl_stock = StockData(
+        symbol="AAPL",
+        name="Apple Inc.",
+        price=200.0,
+        currency="USD",
+        sector="Technology",
+        country="United States",
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=aapl_stock,
+            updated_at=now,
+            market_updated_at=now,
+        )
+    )
+    profile = PortfolioProfile(
+        id="alice",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance",
+        base_currency="EUR",
+        snapshot=PortfolioSnapshot(
+            positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+            cash=100.0,
+            updated_at=now,
+        ),
+    )
+
+    class _FxMarketData:
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            if symbol == "USDEUR=X":
+                return StockData(symbol="USDEUR=X", name="USD/EUR", price=0.9)
+            return aapl_stock
+
+    session_secret = "test-session-secret-0123456789abcdef-very-strong"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=_FxMarketData(),
+        pwa_session_secret=session_secret,
+    )
+    client = TestClient(app)
+    client.cookies.set(PWA_SESSION_COOKIE_NAME, _sign_session_token(profile.id, session_secret))
+
+    resp = client.get("/api/portfolio")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["positions"]) == 1
+    pos = body["positions"][0]
+    assert pos["symbol"] == "AAPL"
+    assert pos["country"] == "United States"
+    assert pos["native_currency"] == "USD"
+    assert pos["currency"] == "EUR"
+
 

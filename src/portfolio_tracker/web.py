@@ -95,6 +95,12 @@ from portfolio_tracker._web_security import (
     GOOGLE_OAUTH_CLIENT_ID_ENV_VAR as GOOGLE_OAUTH_CLIENT_ID_ENV_VAR,
 )
 from portfolio_tracker._web_security import (
+    IMPORT_RATE_LIMIT_MAX_ENV_VAR as IMPORT_RATE_LIMIT_MAX_ENV_VAR,
+)
+from portfolio_tracker._web_security import (
+    IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR as IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
+)
+from portfolio_tracker._web_security import (
     LOG_LEVEL_ENV_VAR as LOG_LEVEL_ENV_VAR,
 )
 from portfolio_tracker._web_security import (
@@ -227,6 +233,12 @@ from portfolio_tracker._web_security import (
     resolve_auth_rate_limit_window_seconds as resolve_auth_rate_limit_window_seconds,
 )
 from portfolio_tracker._web_security import (
+    resolve_import_rate_limit_max as resolve_import_rate_limit_max,
+)
+from portfolio_tracker._web_security import (
+    resolve_import_rate_limit_window_seconds as resolve_import_rate_limit_window_seconds,
+)
+from portfolio_tracker._web_security import (
     resolve_portfolio_rate_limit_max as resolve_portfolio_rate_limit_max,
 )
 from portfolio_tracker._web_security import (
@@ -260,6 +272,11 @@ from portfolio_tracker.contracts import (
     ApiUsageStatus,
     ApiUsageStore,
     CatalogEntry,
+    ImportCommitRequest,
+    ImportCommitResponse,
+    ImportPreviewRequest,
+    ImportPreviewResponse,
+    ImportSymbolResult,
     MarketDataProvider,
     PortfolioAdviceItem,
     PortfolioPosition,
@@ -268,6 +285,7 @@ from portfolio_tracker.contracts import (
     PortfolioStore,
     PortfolioValuation,
     PreferencesConfig,
+    RawExtractedPosition,
     StockAdvisor,
     StockCatalogStore,
     StockData,
@@ -307,7 +325,19 @@ from portfolio_tracker.market_data import (
     StockNotFoundError,
     YFinanceMarketDataProvider,
 )
+from portfolio_tracker.portfolio_import import (
+    GeminiScreenshotExtractor,
+    PortfolioImportError,
+    PortfolioScreenshotExtractor,
+    apply_import_commit,
+    build_import_preview,
+    candidate_resolution_key,
+    resolve_ticker_deterministic,
+    validate_and_decode_image,
+)
 from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
+
+MAX_SYNC_EVAL_PER_IMPORT = 10
 
 logger = logging.getLogger(__name__)
 
@@ -911,6 +941,7 @@ def create_app(
     evaluator: StockEvaluator | None = None,
     suggester: StockSuggester | None = None,
     advisor: StockAdvisor | None = None,
+    screenshot_extractor: PortfolioScreenshotExtractor | None = None,
     monthly_job_secret: str | None = None,
     monthly_job_oidc_audience: str | None = None,
     catalog_refresh_oidc_audience: str | None = None,
@@ -929,6 +960,8 @@ def create_app(
     search_rate_limit_window_seconds: float | None = None,
     portfolio_rate_limit_max: int | None = None,
     portfolio_rate_limit_window_seconds: float | None = None,
+    import_rate_limit_max: int | None = None,
+    import_rate_limit_window_seconds: float | None = None,
     frontend_dir: str | Path | None = None,
 ) -> FastAPI:
     """Fabrique l'application FastAPI avec instanciation paresseuse et injection de dépendances."""
@@ -982,6 +1015,7 @@ def create_app(
     cached_evaluator: StockEvaluator | None = evaluator
     cached_suggester: StockSuggester | None = suggester
     cached_advisor: StockAdvisor | None = advisor
+    cached_screenshot_extractor: PortfolioScreenshotExtractor | None = screenshot_extractor
     cached_gemini_fallback: Any = None
     deps_lock = threading.RLock()
     monthly_run_lock = threading.Lock()
@@ -1221,6 +1255,19 @@ def create_app(
 
     def _get_portfolio_rate_limit_window_seconds() -> float:
         return resolve_portfolio_rate_limit_window_seconds(portfolio_rate_limit_window_seconds)
+
+    def _get_import_rate_limit_max() -> int:
+        return resolve_import_rate_limit_max(import_rate_limit_max)
+
+    def _get_import_rate_limit_window_seconds() -> float:
+        return resolve_import_rate_limit_window_seconds(import_rate_limit_window_seconds)
+
+    def _get_screenshot_extractor() -> PortfolioScreenshotExtractor:
+        nonlocal cached_screenshot_extractor
+        with deps_lock:
+            if cached_screenshot_extractor is None:
+                cached_screenshot_extractor = GeminiScreenshotExtractor()
+            return cached_screenshot_extractor
 
     def _make_job_auth_dependency(
         audience_getter: Callable[[], str],
@@ -2068,6 +2115,10 @@ def create_app(
         _get_portfolio_rate_limit_max,
         _get_portfolio_rate_limit_window_seconds,
     )
+    import_rate_limiter = _SlidingWindowRateLimiter(
+        _get_import_rate_limit_max,
+        _get_import_rate_limit_window_seconds,
+    )
 
     def _enforce_rate_limit(
         limiter: _SlidingWindowRateLimiter,
@@ -2102,6 +2153,13 @@ def create_app(
             portfolio_rate_limiter,
             profile.id,
             "Trop de rafraîchissements du portefeuille.",
+        )
+
+    def _enforce_import_rate_limit(profile: PortfolioProfile) -> None:
+        _enforce_rate_limit(
+            import_rate_limiter,
+            profile.id,
+            "Trop d'imports de portefeuille.",
         )
 
     def _get_google_oauth_client_id() -> str:
@@ -2910,6 +2968,8 @@ def create_app(
                     "weight_pct": line.weight_pct if line is not None else None,
                     "exceeds_max_weight": line.exceeds_max_weight if line is not None else False,
                     "sector": pos_stock.sector if pos_stock is not None else None,
+                    "country": pos_stock.country if pos_stock is not None else None,
+                    "native_currency": pos_stock.currency if pos_stock is not None else None,
                     "evaluation": _serialize_catalog_eval_summary(entry),
                 }
             )
@@ -2944,6 +3004,270 @@ def create_app(
             "positions": positions_out,
             "watchlist": watchlist_out,
         }
+
+    def _evaluate_imported_symbol(
+        symbol: str,
+        *,
+        actor_id: str,
+        existing_entry: CatalogEntry | None = None,
+    ) -> ImportSymbolResult:
+        """Évalue un symbole nouvellement importé et persiste son entrée catalogue."""
+        resolved_catalog_store = _get_catalog_store()
+        if existing_entry is None:
+            try:
+                existing_entry = resolved_catalog_store.get_entry(symbol)
+            except Exception as exc:
+                logger.warning(
+                    "Impossible de consulter le catalogue pour %s lors de l'import (%s) : %s",
+                    symbol,
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+        if existing_entry is not None and existing_entry.evaluation is not None:
+            return ImportSymbolResult(symbol=symbol, status="already_evaluated")
+
+        now = datetime.now(UTC)
+        try:
+            market_provider = _track_market_data(
+                operation="portfolio_import",
+                actor_type="user",
+                actor_id=actor_id,
+            )
+            stock = market_provider.get(symbol)
+            resolved_evaluator = _get_evaluator()
+            evaluation = _call_with_usage_tracking(
+                provider="gemini",
+                operation="portfolio_import",
+                actor_type="user",
+                actor_id=actor_id,
+                symbols=[symbol],
+                fn=lambda: resolved_evaluator.evaluate(stock),
+            )
+            entry = CatalogEntry(
+                symbol=symbol,
+                stock=stock,
+                evaluation=evaluation,
+                updated_at=now,
+                market_updated_at=now,
+                evaluation_updated_at=now,
+            )
+            resolved_catalog_store.save_entry(entry)
+            return ImportSymbolResult(symbol=symbol, status="evaluated")
+        except Exception as exc:
+            safe_error = (
+                sanitize_usage_error_message(str(exc), max_length=200)
+                or format_safe_symbol_error(exc)
+            )
+            logger.warning(
+                "Échec d'évaluation automatique pour %s lors de l'import (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                safe_error,
+            )
+            return ImportSymbolResult(
+                symbol=symbol,
+                status="failed",
+                error=safe_error,
+            )
+
+    @application.post(
+        "/api/portfolio/import/preview",
+        response_model=ImportPreviewResponse,
+    )
+    def api_portfolio_import_preview(
+        payload: ImportPreviewRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> ImportPreviewResponse:
+        """Extrait et prévisualise les positions d'une capture d'écran sans écriture DB."""
+        _enforce_import_rate_limit(profile)
+
+        try:
+            image_bytes = validate_and_decode_image(payload.image_base64, payload.mime_type)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        extractor = _get_screenshot_extractor()
+        try:
+            extracted_rows: list[RawExtractedPosition] = _call_with_usage_tracking(
+                provider="gemini",
+                operation="portfolio_import_extract",
+                actor_type="user",
+                actor_id=profile.id,
+                symbols=[],
+                fn=lambda: extractor.extract_positions(image_bytes, payload.mime_type),
+            )
+        except PortfolioImportError as exc:
+            safe_detail = (
+                sanitize_usage_error_message(str(exc), max_length=300)
+                or "Service d'extraction indisponible."
+            )
+            lowered = safe_detail.lower()
+            http_status = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if any(
+                    marker in lowered
+                    for marker in ("clé api", "api_key", "configur", "indisponible", "absent")
+                )
+                else status.HTTP_502_BAD_GATEWAY
+            )
+            logger.warning(
+                "Échec d'extraction de capture pour %s (%s) : %s",
+                profile.id,
+                type(exc).__name__,
+                safe_detail,
+            )
+            raise HTTPException(status_code=http_status, detail=safe_detail) from exc
+        except Exception as exc:
+            safe_detail = (
+                sanitize_usage_error_message(str(exc), max_length=300)
+                or "Erreur lors de l'analyse de l'image."
+            )
+            logger.warning(
+                "Erreur inattendue d'extraction de capture pour %s (%s) : %s",
+                profile.id,
+                type(exc).__name__,
+                safe_detail,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=safe_detail,
+            ) from exc
+
+        index_entries = [
+            {"symbol": item.get("s", ""), "name": item.get("n", "")}
+            for item in _get_merged_ticker_index()
+            if item.get("s")
+        ]
+        candidates: list[RawExtractedPosition] = []
+        for row in extracted_rows:
+            _sym, _name, row_status = resolve_ticker_deterministic(
+                row.raw_symbol,
+                row.raw_name,
+                index_entries,
+            )
+            if row_status != "matched":
+                candidates.append(row)
+
+        fallback_resolutions: dict[str, str | None] = {}
+        if candidates:
+            try:
+                raw_fallback = _call_with_usage_tracking(
+                    provider="gemini",
+                    operation="portfolio_import_resolve",
+                    actor_type="user",
+                    actor_id=profile.id,
+                    symbols=[],
+                    fn=lambda: extractor.resolve_ambiguous_symbols(candidates),
+                )
+                if isinstance(raw_fallback, Mapping):
+                    for candidate in candidates:
+                        key = candidate_resolution_key(candidate)
+                        if key in raw_fallback:
+                            fallback_resolutions[key] = raw_fallback[key]
+            except Exception as exc:
+                logger.warning(
+                    "Échec du repli Gemini pour la résolution de tickers (%s, %s) : %s",
+                    profile.id,
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+
+        return build_import_preview(
+            extracted_rows,
+            profile.snapshot,
+            index_entries,
+            payload.mode,
+            fallback_resolutions=fallback_resolutions or None,
+        )
+
+    @application.post(
+        "/api/portfolio/import/commit",
+        response_model=ImportCommitResponse,
+    )
+    def api_portfolio_import_commit(
+        payload: ImportCommitRequest,
+        background_tasks: BackgroundTasks,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> ImportCommitResponse:
+        """Persiste atomiquement les positions importées puis évalue les nouveaux titres."""
+        now = datetime.now(UTC)
+        new_symbols: list[str] = []
+        updated_snapshot: PortfolioSnapshot | None = None
+
+        def _apply(current: PortfolioProfile, _cfg: PreferencesConfig) -> PortfolioProfile:
+            nonlocal new_symbols, updated_snapshot
+            try:
+                snapshot, added = apply_import_commit(
+                    current.snapshot,
+                    payload.positions,
+                    payload.mode,
+                    now=now,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+            updated_snapshot = snapshot
+            new_symbols = added
+            return current.model_copy(update={"snapshot": snapshot})
+
+        _mutate_authenticated_profile(
+            profile.id,
+            _apply,
+            action_label="api_portfolio_import_commit",
+        )
+        assert updated_snapshot is not None
+
+        resolved_catalog_store = _get_catalog_store()
+        results: list[ImportSymbolResult] = []
+        sync_eval_count = 0
+
+        for symbol in new_symbols:
+            existing_entry: CatalogEntry | None = None
+            try:
+                existing_entry = resolved_catalog_store.get_entry(symbol)
+            except Exception as exc:
+                logger.warning(
+                    "Impossible de lire l'entrée catalogue pour %s (%s) : %s",
+                    symbol,
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+
+            if existing_entry is not None and existing_entry.evaluation is not None:
+                results.append(ImportSymbolResult(symbol=symbol, status="already_evaluated"))
+                continue
+
+            if sync_eval_count < MAX_SYNC_EVAL_PER_IMPORT:
+                sync_eval_count += 1
+                results.append(
+                    _evaluate_imported_symbol(
+                        symbol,
+                        actor_id=profile.id,
+                        existing_entry=existing_entry,
+                    )
+                )
+            else:
+                background_tasks.add_task(
+                    _evaluate_imported_symbol,
+                    symbol,
+                    actor_id=profile.id,
+                    existing_entry=existing_entry,
+                )
+                results.append(ImportSymbolResult(symbol=symbol, status="pending"))
+
+        return ImportCommitResponse(
+            status="ok",
+            mode=payload.mode,
+            applied_count=len(payload.positions),
+            total_positions=len(updated_snapshot.positions),
+            results=results,
+            updated_at=updated_snapshot.updated_at,
+        )
 
     def _schedule_position_refresh(
         background_tasks: BackgroundTasks,
