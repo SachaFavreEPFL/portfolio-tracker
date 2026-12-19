@@ -136,6 +136,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   const treemapRef = useRef<HTMLDivElement | null>(null);
   const legendScrollRef = useRef<HTMLDivElement | null>(null);
   const legendItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingScrollKeyRef = useRef<string | null>(null);
   const [treemapWidth, setTreemapWidth] = useState<number>(560);
 
   const groups = useMemo(
@@ -166,46 +167,47 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     setShowAllGroups(false);
   };
 
-  const scrollLegendItemToTop = (key: string) => {
-    window.requestAnimationFrame(() => {
-      const item = legendItemRefs.current.get(key);
-      if (!item) return;
-      const container = legendScrollRef.current;
-      if (container && container.scrollHeight > container.clientHeight) {
-        const containerRect = container.getBoundingClientRect();
-        const itemRect = item.getBoundingClientRect();
-        const nextTop = container.scrollTop + (itemRect.top - containerRect.top);
-        container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
-      } else {
-        item.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+  // Scroll la ligne sélectionnée en haut de la liste après le commit React
+  // (évite les mesures de hauteur obsolètes lorsqu'un autre secteur se replie).
+  useEffect(() => {
+    const targetKey = pendingScrollKeyRef.current;
+    if (!targetKey || expandedKey !== targetKey) return;
+    pendingScrollKeyRef.current = null;
+
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const item = legendItemRefs.current.get(targetKey);
+        if (!item) return;
+        const container = legendScrollRef.current;
+        if (container && container.scrollHeight > container.clientHeight) {
+          const containerRect = container.getBoundingClientRect();
+          const itemRect = item.getBoundingClientRect();
+          const nextTop = container.scrollTop + (itemRect.top - containerRect.top);
+          container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+        } else {
+          item.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
     });
-  };
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, [expandedKey, dimension, viewMode, showAllGroups]);
 
   const handleGroupClick = (group: AllocationGroup, source: 'chart' | 'legend' = 'legend') => {
     if (group.key === 'CASH') return;
-    if (isSymbolView) {
-      if (source === 'legend' && expandedKey === group.key) {
-        onSelectSymbol?.(group.key);
-        return;
-      }
-      setExpandedKey((prev) => {
-        const next = prev === group.key ? null : group.key;
-        if (next && source === 'chart') {
-          scrollLegendItemToTop(next);
-        }
-        return next;
-      });
+    if (isSymbolView && source === 'legend' && expandedKey === group.key) {
+      onSelectSymbol?.(group.key);
       return;
     }
-    if (group.members.length === 0) return;
-    setExpandedKey((prev) => {
-      const next = prev === group.key ? null : group.key;
-      if (next && source === 'chart') {
-        scrollLegendItemToTop(next);
-      }
-      return next;
-    });
+    if (!isSymbolView && group.members.length === 0) return;
+
+    const nextKey = expandedKey === group.key ? null : group.key;
+    pendingScrollKeyRef.current = nextKey && source === 'chart' ? nextKey : null;
+    setExpandedKey(nextKey);
   };
 
   // Suit la largeur réelle du conteneur treemap pour conserver des proportions justes.
