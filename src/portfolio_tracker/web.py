@@ -245,6 +245,12 @@ from portfolio_tracker._web_security import (
     resolve_portfolio_rate_limit_window_seconds as resolve_portfolio_rate_limit_window_seconds,
 )
 from portfolio_tracker._web_security import (
+    resolve_position_eval_rate_limit_max as resolve_position_eval_rate_limit_max,
+)
+from portfolio_tracker._web_security import (
+    resolve_position_eval_rate_limit_window_seconds as resolve_position_eval_rate_limit_window_seconds,
+)
+from portfolio_tracker._web_security import (
     resolve_pwa_max_profiles as resolve_pwa_max_profiles,
 )
 from portfolio_tracker._web_security import (
@@ -338,6 +344,7 @@ from portfolio_tracker.portfolio_import import (
 from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
 
 MAX_SYNC_EVAL_PER_IMPORT = 10
+MAX_BACKGROUND_EVAL_PER_IMPORT = 10
 
 logger = logging.getLogger(__name__)
 
@@ -1262,6 +1269,12 @@ def create_app(
     def _get_import_rate_limit_window_seconds() -> float:
         return resolve_import_rate_limit_window_seconds(import_rate_limit_window_seconds)
 
+    def _get_position_eval_rate_limit_max() -> int:
+        return resolve_position_eval_rate_limit_max()
+
+    def _get_position_eval_rate_limit_window_seconds() -> float:
+        return resolve_position_eval_rate_limit_window_seconds()
+
     def _get_screenshot_extractor() -> PortfolioScreenshotExtractor:
         nonlocal cached_screenshot_extractor
         with deps_lock:
@@ -1806,7 +1819,15 @@ def create_app(
                         market_updated_at=market_ts,
                         evaluation_updated_at=now,
                     )
-                    resolved_catalog_store.save_entry(entry)
+                    if isinstance(resolved_catalog_store, _SupportsEvaluationUpdate):
+                        entry = resolved_catalog_store.update_evaluation(
+                            fresh_stock,
+                            evaluation,
+                            market_updated_at=market_ts,
+                            updated_at=now,
+                        )
+                    else:
+                        resolved_catalog_store.save_entry(entry)
                     updated.append(symbol)
                     if market_was_refreshed:
                         market_updated.append(symbol)
@@ -2029,7 +2050,16 @@ def create_app(
                         )
                         run_entries[symbol] = new_entry
                         try:
-                            resolved_catalog_store.save_entry(new_entry)
+                            if isinstance(resolved_catalog_store, _SupportsEvaluationUpdate):
+                                new_entry = resolved_catalog_store.update_evaluation(
+                                    stock,
+                                    evaluation,
+                                    market_updated_at=eval_now,
+                                    updated_at=eval_now,
+                                )
+                                run_entries[symbol] = new_entry
+                            else:
+                                resolved_catalog_store.save_entry(new_entry)
                         except Exception as save_exc:
                             logger.warning(
                                 "Impossible d'enregistrer %s dans le catalogue (%s) : %s",
@@ -2119,6 +2149,14 @@ def create_app(
         _get_import_rate_limit_max,
         _get_import_rate_limit_window_seconds,
     )
+    import_commit_rate_limiter = _SlidingWindowRateLimiter(
+        _get_import_rate_limit_max,
+        _get_import_rate_limit_window_seconds,
+    )
+    position_eval_rate_limiter = _SlidingWindowRateLimiter(
+        _get_position_eval_rate_limit_max,
+        _get_position_eval_rate_limit_window_seconds,
+    )
 
     def _enforce_rate_limit(
         limiter: _SlidingWindowRateLimiter,
@@ -2158,6 +2196,13 @@ def create_app(
     def _enforce_import_rate_limit(profile: PortfolioProfile) -> None:
         _enforce_rate_limit(
             import_rate_limiter,
+            profile.id,
+            "Trop d'imports de portefeuille.",
+        )
+
+    def _enforce_import_commit_rate_limit(profile: PortfolioProfile) -> None:
+        _enforce_rate_limit(
+            import_commit_rate_limiter,
             profile.id,
             "Trop d'imports de portefeuille.",
         )
@@ -3026,6 +3071,40 @@ def create_app(
         if existing_entry is not None and existing_entry.evaluation is not None:
             return ImportSymbolResult(symbol=symbol, status="already_evaluated")
 
+        if existing_entry is None:
+            try:
+                existing_symbols = {
+                    item.strip().upper() for item in resolved_catalog_store.list_symbols()
+                }
+                try:
+                    max_catalog_entries = resolve_max_catalog_entries()
+                except ValueError as cfg_exc:
+                    logger.warning(
+                        "Configuration %s invalide, défaut appliqué : %s",
+                        MAX_CATALOG_ENTRIES_ENV_VAR,
+                        cfg_exc,
+                    )
+                    max_catalog_entries = MAX_CATALOG_ENTRIES
+                if symbol not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
+                    logger.warning(
+                        "Plafond du catalogue atteint (%d/%d) : import de %s non évalué.",
+                        len(existing_symbols),
+                        max_catalog_entries,
+                        symbol,
+                    )
+                    return ImportSymbolResult(
+                        symbol=symbol,
+                        status="failed",
+                        error=f"Plafond du catalogue atteint ({max_catalog_entries}).",
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Impossible de vérifier le plafond du catalogue pour %s (%s) : %s",
+                    symbol,
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+
         now = datetime.now(UTC)
         try:
             market_provider = _track_market_data(
@@ -3051,7 +3130,15 @@ def create_app(
                 market_updated_at=now,
                 evaluation_updated_at=now,
             )
-            resolved_catalog_store.save_entry(entry)
+            if isinstance(resolved_catalog_store, _SupportsEvaluationUpdate):
+                resolved_catalog_store.update_evaluation(
+                    stock,
+                    evaluation,
+                    market_updated_at=now,
+                    updated_at=now,
+                )
+            else:
+                resolved_catalog_store.save_entry(entry)
             return ImportSymbolResult(symbol=symbol, status="evaluated")
         except Exception as exc:
             safe_error = (
@@ -3193,6 +3280,7 @@ def create_app(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> ImportCommitResponse:
         """Persiste atomiquement les positions importées puis évalue les nouveaux titres."""
+        _enforce_import_commit_rate_limit(profile)
         now = datetime.now(UTC)
         new_symbols: list[str] = []
         updated_snapshot: PortfolioSnapshot | None = None
@@ -3225,6 +3313,7 @@ def create_app(
         resolved_catalog_store = _get_catalog_store()
         results: list[ImportSymbolResult] = []
         sync_eval_count = 0
+        background_eval_count = 0
 
         for symbol in new_symbols:
             existing_entry: CatalogEntry | None = None
@@ -3242,6 +3331,16 @@ def create_app(
                 results.append(ImportSymbolResult(symbol=symbol, status="already_evaluated"))
                 continue
 
+            wait_seconds = position_eval_rate_limiter.check_and_record(profile.id)
+            if wait_seconds is not None:
+                logger.info(
+                    "Évaluation différée pour %s lors de l'import : quota IA partagé atteint (retry dans %ds).",
+                    symbol,
+                    max(1, math.ceil(wait_seconds)),
+                )
+                results.append(ImportSymbolResult(symbol=symbol, status="pending"))
+                continue
+
             if sync_eval_count < MAX_SYNC_EVAL_PER_IMPORT:
                 sync_eval_count += 1
                 results.append(
@@ -3251,12 +3350,21 @@ def create_app(
                         existing_entry=existing_entry,
                     )
                 )
-            else:
+            elif background_eval_count < MAX_BACKGROUND_EVAL_PER_IMPORT:
+                background_eval_count += 1
                 background_tasks.add_task(
                     _evaluate_imported_symbol,
                     symbol,
                     actor_id=profile.id,
                     existing_entry=existing_entry,
+                )
+                results.append(ImportSymbolResult(symbol=symbol, status="pending"))
+            else:
+                logger.info(
+                    "Évaluation différée pour %s : plafond par import atteint (%d sync + %d bg).",
+                    symbol,
+                    MAX_SYNC_EVAL_PER_IMPORT,
+                    MAX_BACKGROUND_EVAL_PER_IMPORT,
                 )
                 results.append(ImportSymbolResult(symbol=symbol, status="pending"))
 
@@ -3285,6 +3393,17 @@ def create_app(
             cooldown_seconds=cooldown_seconds,
         )
         evaluation_queued = existing is None or existing.evaluation is None
+        if evaluation_queued:
+            wait_seconds = position_eval_rate_limiter.check_and_record(actor_id)
+            if wait_seconds is not None:
+                logger.warning(
+                    "Évaluation initiale ignorée pour %s (%s, %s) : limite atteinte (retry dans %ds).",
+                    symbol,
+                    operation,
+                    actor_id,
+                    max(1, math.ceil(wait_seconds)),
+                )
+                evaluation_queued = False
         if not market_refresh_queued and not evaluation_queued:
             return False, False
 

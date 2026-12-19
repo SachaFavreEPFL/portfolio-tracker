@@ -148,7 +148,7 @@ def valuate_snapshot(
                 f"Cours indisponible ou invalide pour le symbole {position.symbol} : {raw_price!r}."
             )
         price, currency = normalize_price_and_currency(raw_price, stock.currency)
-        if currency is not None:
+        if position.shares > 0 and currency is not None:
             position_currencies.add(currency)
         fetched_positions.append((position.symbol, position.shares, price, currency))
 
@@ -163,7 +163,12 @@ def valuate_snapshot(
 
     for symbol, shares, price, currency in fetched_positions:
         converted_price = price
-        if target_currency is not None and currency is not None and currency != target_currency:
+        if (
+            shares > 0
+            and target_currency is not None
+            and currency is not None
+            and currency != target_currency
+        ):
             rate = _resolve_fx_rate(
                 currency,
                 target_currency,

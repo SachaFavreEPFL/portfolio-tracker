@@ -169,13 +169,23 @@ def compute_profile_weights(
             currencies.add(normalized_currency.upper())
         market_values[position.symbol] = position.shares * normalized_price
 
-    # Sans conversion FX, refuser de mélanger plusieurs devises pour éviter
-    # de fausses alertes REBALANCE (ex. JPY écrasant EUR/USD).
+    # Sans conversion FX, refuser de mélanger plusieurs devises (positions entre elles
+    # ou positions vs cash en base_currency) pour éviter de fausses alertes REBALANCE.
     if len(currencies) > 1:
         logger.warning(
             "Calcul de poids sans conversion FX ignoré pour '%s' : devises mixtes (%s).",
             profile.id,
             ", ".join(sorted(currencies)),
+        )
+        return {}
+    normalized_base = profile.base_currency.strip().upper() if profile.base_currency else None
+    if profile.snapshot.cash > 0 and normalized_base and currencies and currencies != {normalized_base}:
+        logger.warning(
+            "Calcul de poids sans conversion FX ignoré pour '%s' : "
+            "devise des positions (%s) incompatible avec cash en %s.",
+            profile.id,
+            ", ".join(sorted(currencies)),
+            normalized_base,
         )
         return {}
 
@@ -269,10 +279,11 @@ def _evaluate_watch_alert(
     if is_holder:
         downgraded_to_hold = prev_eval.verdict == "ACHAT" and curr_eval.verdict == "CONSERVER"
         score_drop = prev_eval.score - curr_eval.score
-        # Évite le doublon lorsqu'un passage à VENDRE déclenche déjà REBALANCE.
         became_sell = prev_eval.verdict != "VENDRE" and curr_eval.verdict == "VENDRE"
+        # Évite le doublon uniquement si REBALANCE est réellement activée.
+        suppressed_by_rebalance = became_sell and settings.notify_rebalance
         significant_score_drop = (
-            score_drop >= settings.score_drop_threshold and not became_sell
+            score_drop >= settings.score_drop_threshold and not suppressed_by_rebalance
         )
 
         if downgraded_to_hold and significant_score_drop:

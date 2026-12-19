@@ -2422,6 +2422,7 @@ def test_api_alerts_list_ack_and_refresh_catalog_inbox(
             {
                 "AAPL": StockData(symbol="AAPL", name="Apple", price=170.0, currency="USD"),
                 "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
+                "USDEUR=X": StockData(symbol="USDEUR=X", name="USD/EUR", price=0.92, currency="EUR"),
             }
         ),
         evaluator=_UpgradingEvaluator(),
@@ -4007,6 +4008,67 @@ def test_api_positions_buy_and_watch_are_best_effort_on_yfinance_and_gemini_erro
     assert saved is not None
     assert saved.stock.price == 150.0
     assert saved.evaluation is None
+
+
+def test_api_positions_watch_enforces_initial_eval_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+    monkeypatch.setenv("PWA_SESSION_SECRET", "s" * 40)
+    monkeypatch.setenv("PORTFOLIO_POSITION_EVAL_RATE_LIMIT_MAX", "1")
+    monkeypatch.setenv("PORTFOLIO_POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS", "3600")
+
+    market_data = _FakeMarketDataProvider(
+        {
+            "FIRST": StockData(symbol="FIRST", name="First", price=100.0, currency="USD"),
+            "SECOND": StockData(symbol="SECOND", name="Second", price=100.0, currency="USD"),
+        }
+    )
+
+    class _CountingEvaluator:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            self.calls.append(stock.symbol)
+            return StockEvaluation(
+                symbol=stock.symbol,
+                verdict="ACHAT",
+                score=80,
+                comment="OK",
+                summary="Synthèse",
+                strengths=["Forces"],
+                risks=["Risques"],
+                model="gemini-test",
+            )
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com", positions=[])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-rate-limit")
+    evaluator = _CountingEvaluator()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    first = client.post("/api/positions/watch", json={"symbol": "FIRST"})
+    assert first.status_code == 200
+    assert first.json()["evaluation_queued"] is True
+    assert evaluator.calls == ["FIRST"]
+
+    second = client.post("/api/positions/watch", json={"symbol": "SECOND"})
+    assert second.status_code == 200
+    assert second.json()["evaluation_queued"] is False
+    assert evaluator.calls == ["FIRST"]
 
 
 def test_api_search_stock_respects_30min_market_cooldown(

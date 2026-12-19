@@ -180,6 +180,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const quantityInputRef = useRef<HTMLInputElement | null>(null);
   const searchRequestSeqRef = useRef(0);
   const evalRequestSeqRef = useRef(0);
+  const tradeRequestSeqRef = useRef(0);
 
   const activeSymbol = (searchData?.symbol ?? selectedSymbol ?? '').toUpperCase();
 
@@ -194,10 +195,12 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
     const reqId = ++searchRequestSeqRef.current;
-    // Toute nouvelle recherche invalide une évaluation IA encore en vol sur l'ancien titre.
+    // Toute nouvelle recherche invalide une évaluation IA ou un trade encore en vol sur l'ancien titre.
     evalRequestSeqRef.current += 1;
+    tradeRequestSeqRef.current += 1;
     setSearchLoading(true);
     setEvalLoading(false);
+    setTradeLoading(false);
     setSearchError(null);
     setEvalError(null);
     setEvalCached(null);
@@ -379,6 +382,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const handleTrade = async (action: 'buy' | 'sell' | 'watch' | 'remove') => {
     const sym = activeSymbol.trim().toUpperCase();
     if (!sym) return;
+    const reqId = ++tradeRequestSeqRef.current;
     setTradeLoading(true);
     setTradeMessage(null);
 
@@ -386,34 +390,45 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       if (action === 'buy') {
         const qty = Number(quantity);
         if (!Number.isFinite(qty) || qty <= 0) {
-          setTradeMessage({ type: 'err', text: 'Quantité invalide.' });
+          if (reqId === tradeRequestSeqRef.current) {
+            setTradeMessage({ type: 'err', text: 'Quantité invalide.' });
+          }
           return;
         }
         const res = await api.buyPosition({ symbol: sym, quantity: qty });
+        if (reqId !== tradeRequestSeqRef.current) return;
         setTradeMessage({ type: 'ok', text: res.message });
       } else if (action === 'sell') {
         const qty = Number(quantity);
         if (!Number.isFinite(qty) || qty <= 0) {
-          setTradeMessage({ type: 'err', text: 'Quantité invalide.' });
+          if (reqId === tradeRequestSeqRef.current) {
+            setTradeMessage({ type: 'err', text: 'Quantité invalide.' });
+          }
           return;
         }
         const res = await api.sellPosition({ symbol: sym, quantity: qty });
+        if (reqId !== tradeRequestSeqRef.current) return;
         setTradeMessage({ type: 'ok', text: res.message });
       } else if (action === 'watch') {
         const res = await api.watchSymbol({ symbol: sym });
+        if (reqId !== tradeRequestSeqRef.current) return;
         setTradeMessage({ type: 'ok', text: res.message });
       } else {
         const res = await api.removeSymbol(sym);
+        if (reqId !== tradeRequestSeqRef.current) return;
         setTradeMessage({ type: 'ok', text: res.message });
       }
       onPortfolioChanged();
     } catch (err) {
+      if (reqId !== tradeRequestSeqRef.current) return;
       setTradeMessage({
         type: 'err',
         text: err instanceof ApiError ? err.message : "Échec de l'opération.",
       });
     } finally {
-      setTradeLoading(false);
+      if (reqId === tradeRequestSeqRef.current) {
+        setTradeLoading(false);
+      }
     }
   };
 
@@ -562,7 +577,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading}
+            disabled={tradeLoading || searchLoading || !activeSymbol}
             onClick={() => handleTrade('buy')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white text-sm font-semibold transition-colors disabled:opacity-50"
           >
@@ -572,7 +587,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading}
+            disabled={tradeLoading || searchLoading || !activeSymbol}
             onClick={() => handleTrade('sell')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#EF4444]/15 hover:bg-[#EF4444]/25 text-[#EF4444] border border-[#EF4444]/30 text-sm font-semibold transition-colors disabled:opacity-50"
           >
@@ -582,7 +597,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading}
+            disabled={tradeLoading || searchLoading || !activeSymbol}
             onClick={() => handleTrade('watch')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#3B82F6]/15 hover:bg-[#3B82F6]/25 text-[#3B82F6] border border-[#3B82F6]/30 text-sm font-semibold transition-colors disabled:opacity-50"
           >
@@ -592,7 +607,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading}
+            disabled={tradeLoading || searchLoading || !activeSymbol}
             onClick={() => handleTrade('remove')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 dark:border-white/[0.1] text-slate-600 dark:text-[#94A3B8] hover:text-[#EF4444] text-sm font-medium transition-colors disabled:opacity-50"
           >

@@ -1054,12 +1054,15 @@ class ImportPreviewRow(BaseModel):
         return _reject_bool_number(value, field_name="duplicate_count")
 
 
+MAX_IMPORT_BASE64_REQUEST_LENGTH = 8_000_000
+
+
 class ImportPreviewRequest(BaseModel):
     """Requête d'aperçu d'import par capture d'écran encodée en base64."""
 
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
-    image_base64: str
+    image_base64: str = Field(max_length=MAX_IMPORT_BASE64_REQUEST_LENGTH)
     mime_type: ImportMimeType
     mode: ImportMode = "merge"
 

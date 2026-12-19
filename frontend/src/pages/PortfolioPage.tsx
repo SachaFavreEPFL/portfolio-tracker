@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -57,52 +57,85 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [ackingId, setAckingId] = useState<string | null>(null);
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const alertsRequestSeqRef = useRef(0);
+  const activeProfileIdRef = useRef(profile.id);
+
+  useEffect(() => {
+    activeProfileIdRef.current = profile.id;
+    alertsRequestSeqRef.current += 1;
+    setAlerts([]);
+    setAlertsError(null);
+  }, [profile.id]);
 
   const loadAlerts = useCallback(async () => {
+    const reqId = ++alertsRequestSeqRef.current;
+    const reqProfileId = profile.id;
     try {
       const res = await api.getAlerts();
+      if (
+        reqId !== alertsRequestSeqRef.current ||
+        activeProfileIdRef.current !== reqProfileId
+      ) {
+        return;
+      }
       setAlerts(res.alerts);
       setAlertsError(null);
     } catch {
       // Ne pas bloquer l'affichage du portefeuille si /api/alerts échoue
     }
-  }, []);
+  }, [profile.id]);
 
   useEffect(() => {
     void loadAlerts();
   }, [profile.id, portfolio?.updated_at, loadAlerts]);
 
   const handleAckAll = async () => {
+    // Invalide tout GET /api/alerts déjà en vol pour éviter de réafficher des alertes acquittées.
+    alertsRequestSeqRef.current += 1;
+    const reqProfileId = profile.id;
     setAckingAll(true);
     setAlertsError(null);
     try {
       await api.ackAlerts();
+      if (activeProfileIdRef.current !== reqProfileId) return;
+      alertsRequestSeqRef.current += 1;
       setAlerts([]);
     } catch (err) {
+      if (activeProfileIdRef.current !== reqProfileId) return;
       setAlertsError(
         err instanceof ApiError
           ? err.message
           : 'Impossible de marquer les alertes comme lues.',
       );
     } finally {
-      setAckingAll(false);
+      if (activeProfileIdRef.current === reqProfileId) {
+        setAckingAll(false);
+      }
     }
   };
 
   const handleAckOne = async (alertId: string) => {
+    // Invalide tout GET /api/alerts déjà en vol pour éviter de réafficher l'alerte acquittée.
+    alertsRequestSeqRef.current += 1;
+    const reqProfileId = profile.id;
     setAckingId(alertId);
     setAlertsError(null);
     try {
       await api.ackAlerts([alertId]);
+      if (activeProfileIdRef.current !== reqProfileId) return;
+      alertsRequestSeqRef.current += 1;
       setAlerts((prev) => prev.filter((item) => item.id !== alertId));
     } catch (err) {
+      if (activeProfileIdRef.current !== reqProfileId) return;
       setAlertsError(
         err instanceof ApiError
           ? err.message
           : 'Impossible de marquer cette alerte comme lue.',
       );
     } finally {
-      setAckingId(null);
+      if (activeProfileIdRef.current === reqProfileId) {
+        setAckingId(null);
+      }
     }
   };
 
@@ -443,7 +476,16 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
       </section>
       <ImportPortfolioModal
         open={importModalOpen}
-        existingPositions={portfolio?.positions ?? []}
+        existingPositions={[
+          ...(portfolio?.positions ?? []).map((p) => ({
+            symbol: p.symbol,
+            shares: p.shares,
+          })),
+          ...(portfolio?.watchlist ?? []).map((w) => ({
+            symbol: w.symbol,
+            shares: 0,
+          })),
+        ]}
         onClose={() => setImportModalOpen(false)}
         onImported={onRefresh}
       />

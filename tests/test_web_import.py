@@ -449,3 +449,106 @@ def test_commit_marks_symbols_beyond_sync_limit_as_pending(tmp_path: Path) -> No
     pending_items = [item for item in results if item["status"] == "pending"]
     assert len(evaluated_items) == MAX_SYNC_EVAL_PER_IMPORT
     assert len(pending_items) == 3
+
+
+def test_commit_enforces_rate_limit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("PORTFOLIO_IMPORT_RATE_LIMIT_MAX", "2")
+    monkeypatch.setenv("PORTFOLIO_IMPORT_RATE_LIMIT_WINDOW_SECONDS", "3600")
+    client, _store, _cat, _usage = _auth_client(
+        tmp_path,
+        market_data=_FakeMarketData(),
+        evaluator=_FakeEvaluator(),
+    )
+    for idx in range(2):
+        resp = client.post(
+            "/api/portfolio/import/commit",
+            json={"mode": "replace", "positions": [{"symbol": f"RL{idx}", "shares": 1.0}]},
+        )
+        assert resp.status_code == 200
+
+    blocked = client.post(
+        "/api/portfolio/import/commit",
+        json={"mode": "replace", "positions": [{"symbol": "RL2", "shares": 1.0}]},
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+
+
+def test_commit_caps_background_evals_and_catalog_entries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("PORTFOLIO_MAX_CATALOG_ENTRIES", "15")
+    total_new = 25
+    positions = [{"symbol": f"B{i:02d}", "shares": 1.0} for i in range(total_new)]
+    market_data = _FakeMarketData()
+    evaluator = _FakeEvaluator()
+    client, _store, catalog_store, _usage = _auth_client(
+        tmp_path,
+        market_data=market_data,
+        evaluator=evaluator,
+    )
+
+    resp = client.post(
+        "/api/portfolio/import/commit",
+        json={"mode": "merge", "positions": positions},
+    )
+    assert resp.status_code == 200
+    assert len(evaluator.calls) <= 15
+    assert len(catalog_store.list_symbols()) <= 15
+    results = resp.json()["results"]
+    assert len(results) == total_new
+    # Au-delà de MAX_SYNC_EVAL_PER_IMPORT (10) + MAX_BACKGROUND_EVAL_PER_IMPORT (10), les entrées restent pending.
+    assert sum(1 for item in results if item["status"] == "evaluated") == MAX_SYNC_EVAL_PER_IMPORT
+    assert sum(1 for item in results if item["status"] == "pending") == total_new - MAX_SYNC_EVAL_PER_IMPORT
+
+
+def test_commit_shares_position_eval_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("PORTFOLIO_POSITION_EVAL_RATE_LIMIT_MAX", "2")
+    monkeypatch.setenv("PORTFOLIO_POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS", "3600")
+    evaluator = _FakeEvaluator()
+    client, _store, _cat, _usage = _auth_client(
+        tmp_path,
+        market_data=_FakeMarketData(),
+        evaluator=evaluator,
+    )
+
+    resp = client.post(
+        "/api/portfolio/import/commit",
+        json={
+            "mode": "replace",
+            "positions": [
+                {"symbol": "Q01", "shares": 1.0},
+                {"symbol": "Q02", "shares": 1.0},
+                {"symbol": "Q03", "shares": 1.0},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    by_sym = {item["symbol"]: item["status"] for item in resp.json()["results"]}
+    assert by_sym == {"Q01": "evaluated", "Q02": "evaluated", "Q03": "pending"}
+    assert len(evaluator.calls) == 2
+
+    # Un ajout manuel suivant doit partager le même quota épuisé.
+    watch = client.post("/api/positions/watch", json={"symbol": "Q04"})
+    assert watch.status_code == 200
+    assert watch.json()["evaluation_queued"] is False
+    assert len(evaluator.calls) == 2
+
+
+def test_preview_request_enforces_pydantic_base64_max_length() -> None:
+    from pydantic import ValidationError
+
+    from portfolio_tracker.contracts import (
+        MAX_IMPORT_BASE64_REQUEST_LENGTH,
+        ImportPreviewRequest,
+    )
+
+    with pytest.raises(ValidationError):
+        ImportPreviewRequest(
+            image_base64="a" * (MAX_IMPORT_BASE64_REQUEST_LENGTH + 1),
+            mime_type="image/png",
+        )

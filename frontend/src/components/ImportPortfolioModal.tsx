@@ -20,7 +20,6 @@ import type {
   ImportMode,
   ImportPreviewResponse,
   ImportPreviewRow,
-  PortfolioPositionItem,
   TickerIndexEntry,
 } from '../types/api';
 
@@ -41,7 +40,7 @@ interface EditableRow extends ImportPreviewRow {
 
 interface ImportPortfolioModalProps {
   open: boolean;
-  existingPositions: PortfolioPositionItem[];
+  existingPositions: Array<{ symbol: string; shares: number }>;
   onClose: () => void;
   onImported: () => void;
 }
@@ -164,6 +163,13 @@ function parseShares(raw: string): number {
   return val;
 }
 
+function isValidSharesInput(raw: string): boolean {
+  const normalized = raw.replace(',', '.').trim();
+  if (!normalized) return false;
+  const val = Number(normalized);
+  return Number.isFinite(val) && val >= 0;
+}
+
 function formatShares(val: number): string {
   if (Number.isInteger(val)) return String(val);
   return val.toFixed(6).replace(/\.?0+$/, '');
@@ -249,12 +255,17 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && step !== 'analyzing' && !committing) {
-        onClose();
+        if (step === 'result') {
+          onImported();
+          onClose();
+        } else {
+          onClose();
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, step, committing, onClose]);
+  }, [open, step, committing, onClose, onImported]);
 
   const existingSharesBySymbol = useMemo(() => {
     const map = new Map<string, number>();
@@ -457,6 +468,16 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
       return;
     }
 
+    const invalidRow = rows.find(
+      (row) => row.included && row.matched_symbol && !isValidSharesInput(row.sharesInput),
+    );
+    if (invalidRow) {
+      setError(
+        `Quantité invalide pour ${invalidRow.matched_symbol} : saisissez un nombre positif ou 0 (watchlist).`,
+      );
+      return;
+    }
+
     const positions: ImportCommitItem[] = Array.from(
       diffSummary.aggregated.entries(),
     ).map(([symbol, shares]) => ({ symbol, shares }));
@@ -520,7 +541,7 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
           {canClose && (
             <button
               type="button"
-              onClick={onClose}
+              onClick={step === 'result' ? handleFinish : onClose}
               aria-label="Fermer"
               className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-[#94A3B8] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.08] transition-colors"
             >

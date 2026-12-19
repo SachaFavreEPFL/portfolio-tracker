@@ -55,6 +55,12 @@ IMPORT_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_IMPORT_RATE_LIMIT_MAX"
 IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = "PORTFOLIO_IMPORT_RATE_LIMIT_WINDOW_SECONDS"
 DEFAULT_IMPORT_RATE_LIMIT_MAX = 5
 DEFAULT_IMPORT_RATE_LIMIT_WINDOW_SECONDS = 3600.0
+POSITION_EVAL_RATE_LIMIT_MAX_ENV_VAR = "PORTFOLIO_POSITION_EVAL_RATE_LIMIT_MAX"
+POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR = (
+    "PORTFOLIO_POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS"
+)
+DEFAULT_POSITION_EVAL_RATE_LIMIT_MAX = 10
+DEFAULT_POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS = 3600.0
 GOOGLE_OAUTH_CLIENT_ID_ENV_VAR = "GOOGLE_OAUTH_CLIENT_ID"
 PWA_SESSION_SECRET_ENV_VAR = "PWA_SESSION_SECRET"
 MIN_PWA_SESSION_SECRET_LENGTH = 32
@@ -278,6 +284,24 @@ def resolve_import_rate_limit_window_seconds(window_seconds: float | None = None
         window_seconds,
         env_var=IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
         default=DEFAULT_IMPORT_RATE_LIMIT_WINDOW_SECONDS,
+    )
+
+
+def resolve_position_eval_rate_limit_max(max_requests: int | None = None) -> int:
+    """Résout le nombre maximal d'évaluations IA initiales déclenchées via achat/watchlist."""
+    return _resolve_non_negative_int(
+        max_requests,
+        env_var=POSITION_EVAL_RATE_LIMIT_MAX_ENV_VAR,
+        default=DEFAULT_POSITION_EVAL_RATE_LIMIT_MAX,
+    )
+
+
+def resolve_position_eval_rate_limit_window_seconds(window_seconds: float | None = None) -> float:
+    """Résout la durée (en secondes) de la fenêtre glissante des évaluations achat/watchlist."""
+    return _resolve_non_negative_float(
+        window_seconds,
+        env_var=POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR,
+        default=DEFAULT_POSITION_EVAL_RATE_LIMIT_WINDOW_SECONDS,
     )
 
 

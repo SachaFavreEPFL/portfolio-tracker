@@ -1185,3 +1185,45 @@ def test_stock_evaluation_breakdown_coherence() -> None:
         model="gemini-4-hydrogen",
     )
     assert evaluation_without_breakdown.breakdown is None
+
+
+def test_valuate_snapshot_ignores_watchlist_currency_and_fx() -> None:
+    class _SingleCurrencyProvider:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            self.calls.append(symbol)
+            if symbol == "AAPL":
+                return StockData(symbol="AAPL", name="Apple", price=100.0, currency="USD")
+            if symbol == "MC.PA":
+                return StockData(symbol="MC.PA", name="LVMH", price=700.0, currency="EUR")
+            raise AssertionError(f"Requête FX inattendue : {symbol}")
+
+        def search(self, query: str) -> StockData:
+            return self.get(query)
+
+    snapshot = PortfolioSnapshot(
+        updated_at=datetime(2026, 12, 19, 10, 0, tzinfo=UTC),
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="MC.PA", shares=0.0),
+        ],
+        cash=50.0,
+    )
+    provider = _SingleCurrencyProvider()
+    valuation = valuate_snapshot(
+        snapshot,
+        provider,
+        profile_id="alice",
+        base_currency=None,
+    )
+
+    assert valuation.currency == "USD"
+    assert valuation.total_equity_value == 200.0
+    assert valuation.total_value == 250.0
+    assert provider.calls == ["AAPL", "MC.PA"]
+    by_symbol = {line.symbol: line for line in valuation.lines}
+    assert by_symbol["AAPL"].market_value == 200.0
+    assert by_symbol["MC.PA"].market_value == 0.0
+

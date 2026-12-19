@@ -295,6 +295,48 @@ def test_evaluate_alerts_respects_enabled_and_category_flags() -> None:
     assert [(a.symbol, a.kind) for a in rebalance_only_alerts] == [("NVDA", "REBALANCE")]
 
 
+def test_evaluate_alerts_emits_watch_on_sell_score_drop_when_rebalance_disabled() -> None:
+    profile_watch_only = _make_profile(
+        positions=[PortfolioPosition(symbol="NVDA", shares=2)],
+        cash=1000.0,
+        max_position_pct=100.0,
+        alerts=AlertSettings(
+            notify_rebalance=False,
+            notify_watch=True,
+            score_drop_threshold=10,
+        ),
+    )
+    prev_nvda = _make_entry("NVDA", price=100.0, score=75, verdict="ACHAT")
+    curr_nvda = _make_entry("NVDA", price=100.0, score=35, verdict="VENDRE")
+
+    alerts_watch_only = evaluate_profile_alerts(
+        profile_watch_only,
+        previous_entries={"NVDA": prev_nvda},
+        current_entries={"NVDA": curr_nvda},
+    )
+    assert [(a.symbol, a.kind) for a in alerts_watch_only] == [("NVDA", "WATCH")]
+    assert "-40 pts" in alerts_watch_only[0].title
+
+    profile_both = profile_watch_only.model_copy(
+        update={"alerts": AlertSettings(notify_rebalance=True, notify_watch=True, score_drop_threshold=10)}
+    )
+    alerts_both = evaluate_profile_alerts(
+        profile_both,
+        previous_entries={"NVDA": prev_nvda},
+        current_entries={"NVDA": curr_nvda},
+    )
+    assert [(a.symbol, a.kind) for a in alerts_both] == [("NVDA", "REBALANCE")]
+
+
+def test_compute_profile_weights_returns_empty_when_cash_currency_mismatches_without_fx() -> None:
+    profile = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=10.0)],
+        cash=10000.0,
+    ).model_copy(update={"base_currency": "EUR"})
+    entries = {"AAPL": _make_entry("AAPL", price=100.0, score=75, verdict="ACHAT", currency="USD")}
+    assert compute_profile_weights(profile, entries, market_data=None) == {}
+
+
 def test_filter_alerts_by_cooldown_prevents_duplicates_until_expiry() -> None:
     t0 = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
     alert = StockAlert(
