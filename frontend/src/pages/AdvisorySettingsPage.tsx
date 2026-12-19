@@ -363,19 +363,13 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             {suggestions.ideas.map((idea) => (
               <div
                 key={idea.symbol}
-                role="button"
-                tabIndex={0}
-                onClick={() => onSelectSymbol(idea.symbol)}
-                onKeyDown={(e) => {
-                  if (e.target !== e.currentTarget) return;
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onSelectSymbol(idea.symbol);
-                  }
-                }}
-                className="flex flex-col justify-between text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-3 cursor-pointer"
+                className="flex flex-col justify-between text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-3"
               >
-                <div className="space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => onSelectSymbol(idea.symbol)}
+                  className="text-left space-y-1.5 w-full rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1]"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-sm">{idea.symbol}</span>
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6366F1]/15 text-[#6366F1] truncate">
@@ -388,14 +382,11 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                   <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
                     {idea.rationale}
                   </p>
-                </div>
+                </button>
                 <div className="pt-1 flex justify-end">
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onSelectSymbol(idea.symbol, { intent: 'buy' });
-                    }}
+                    onClick={() => onSelectSymbol(idea.symbol, { intent: 'buy' })}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
                   >
                     <ShoppingCart className="w-3.5 h-3.5" />
@@ -460,20 +451,14 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                 return (
                 <div
                   key={rec.symbol}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectSymbol(rec.symbol)}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectSymbol(rec.symbol);
-                    }
-                  }}
-                  className="w-full text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-2 cursor-pointer"
+                  className="w-full text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-2"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSelectSymbol(rec.symbol)}
+                      className="flex flex-wrap items-center gap-2 text-left rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1]"
+                    >
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${getActionBadgeClass(
                           rec.action,
@@ -491,15 +476,12 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                       <span className="text-xs text-slate-500 dark:text-[#94A3B8]">
                         {rec.name} · {rec.sector}
                       </span>
-                    </div>
+                    </button>
                     <div className="flex items-center gap-2.5">
                       {rec.action === 'ALLEGER' || rec.action === 'VENDRE' ? (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectSymbol(rec.symbol);
-                          }}
+                          onClick={() => onSelectSymbol(rec.symbol)}
                           className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                             criticalSell
                               ? 'bg-[#EF4444] hover:bg-[#DC2626] text-white'
@@ -509,13 +491,18 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                           <TrendingDown className="w-3.5 h-3.5" />
                           {rec.action === 'VENDRE' ? 'Vendre' : 'Alléger'}
                         </button>
+                      ) : rec.action === 'CONSERVER' ? (
+                        <button
+                          type="button"
+                          onClick={() => onSelectSymbol(rec.symbol)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-slate-800 dark:text-[#F8FAFC] text-xs font-semibold transition-colors"
+                        >
+                          Voir
+                        </button>
                       ) : (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectSymbol(rec.symbol, { intent: 'buy' });
-                          }}
+                          onClick={() => onSelectSymbol(rec.symbol, { intent: 'buy' })}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
                         >
                           <ShoppingCart className="w-3.5 h-3.5" />

@@ -4,6 +4,7 @@ import type { QuoteType } from '../types/api';
 import {
   ALLOCATION_DIMENSIONS,
   buildAllocationGroups,
+  CASH_GROUP_KEY,
   computeTreemapRects,
   type AllocationDimension,
   type AllocationGroup,
@@ -198,7 +199,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   }, [expandedKey, dimension, viewMode, showAllGroups]);
 
   const handleGroupClick = (group: AllocationGroup, source: 'chart' | 'legend' = 'legend') => {
-    if (group.key === 'CASH') return;
+    if (group.key === CASH_GROUP_KEY) return;
     if (isSymbolView && source === 'legend' && expandedKey === group.key) {
       onSelectSymbol?.(group.key);
       return;
@@ -384,7 +385,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                 {donutSegments.map(({ group, dashLength, dashOffset }) => {
                   const isActive = effectiveActiveKey === group.key;
                   const isDimmed = effectiveActiveKey !== null && !isActive;
-                  const isInteractive = group.key !== 'CASH';
+                  const isInteractive = group.key !== CASH_GROUP_KEY;
                   return (
                     <circle
                       key={group.key}
@@ -460,7 +461,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
 
                 const isActive = effectiveActiveKey === group.key;
                 const isDimmed = effectiveActiveKey !== null && !isActive;
-                const isInteractive = group.key !== 'CASH';
+                const isInteractive = group.key !== CASH_GROUP_KEY;
                 const inset = 2;
                 const innerW = Math.max(0, rect.width - inset * 2);
                 const innerH = Math.max(0, rect.height - inset * 2);
@@ -541,7 +542,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
           <div className="min-w-0 flex flex-col">
             <div ref={legendScrollRef} className={`space-y-1.5 ${legendScrollClass}`}>
             {groups.map((group) => {
-              const isCash = group.key === 'CASH';
+              const isCash = group.key === CASH_GROUP_KEY;
               const isSelected = expandedKey === group.key;
               const isActive = effectiveActiveKey === group.key;
               const isExpanded = !isCash && isSelected;

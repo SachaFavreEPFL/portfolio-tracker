@@ -237,15 +237,19 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       if (reqId !== evalRequestSeqRef.current || searchSeq !== searchRequestSeqRef.current) {
         return;
       }
-      setSearchData({
+      setSearchData((prev) => ({
         symbol: res.symbol,
         stock: res.stock,
-        market_updated_at: res.updated_at,
+        market_updated_at:
+          prev && prev.symbol === res.symbol && prev.market_updated_at
+            ? prev.market_updated_at
+            : res.updated_at,
         evaluation: res.evaluation,
         evaluation_updated_at: res.updated_at,
-      });
+      }));
       setEvalCached(res.cached);
       setShowSources(false);
+      onPortfolioChanged();
     } catch (err) {
       if (reqId !== evalRequestSeqRef.current || searchSeq !== searchRequestSeqRef.current) {
         return;
@@ -699,19 +703,17 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
                   size="md"
                 />
               )}
-              <button
-                type="button"
-                onClick={() => void runEval(searchData.symbol)}
-                disabled={evalLoading || searchLoading}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
-              >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                {evalLoading
-                  ? 'Analyse IA…'
-                  : searchData.evaluation
-                    ? "Mettre à jour l'analyse IA"
-                    : 'Analyser (IA)'}
-              </button>
+              {!searchData.evaluation && (
+                <button
+                  type="button"
+                  onClick={() => void runEval(searchData.symbol)}
+                  disabled={evalLoading || searchLoading}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  {evalLoading ? 'Analyse IA…' : 'Analyser (IA)'}
+                </button>
+              )}
             </div>
           </div>
 

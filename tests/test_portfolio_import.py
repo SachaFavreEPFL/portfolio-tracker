@@ -258,6 +258,18 @@ class TestBuildImportPreview:
         assert by_name["Inconnu Deux"].resolution_source == "gemini_fallback"
         assert by_name["Inconnu Deux"].included is False
 
+    def test_merge_overflow_beyond_max_position_shares_excludes_row_with_warning(self) -> None:
+        snapshot = _make_snapshot([("AAPL", 900_000_000.0, 150.0)])
+        extracted = [RawExtractedPosition(raw_name="Apple Inc.", raw_symbol="AAPL", shares=200_000_000.0)]
+        preview = build_import_preview(extracted, snapshot, _INDEX_ENTRIES, "merge")
+
+        assert len(preview.rows) == 1
+        row = preview.rows[0]
+        assert row.included is False
+        assert row.diff_action == "skip"
+        assert row.note is not None
+        assert "maximale" in row.note.lower()
+
 
 class TestApplyImportCommit:
     def test_merge_preserves_cash_and_avg_cost(self) -> None:
@@ -435,6 +447,74 @@ class TestGeminiScreenshotExtractor:
             extractor.extract_positions(_PNG_BYTES, "image/png")
         assert secret not in str(exc_info.value)
         assert "***" in str(exc_info.value)
+
+    def test_ignores_thought_parts_in_gemini_response(self) -> None:
+        def fake_http(
+            url: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: int,
+        ) -> dict[str, Any]:
+            return {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"text": "internal reasoning", "thought": True},
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "positions": [
+                                                {"raw_name": "Apple", "raw_symbol": "AAPL", "shares": 2}
+                                            ]
+                                        }
+                                    )
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+
+        extractor = GeminiScreenshotExtractor(api_key="k", http_client=fake_http)
+        rows = extractor.extract_positions(_PNG_BYTES, "image/png")
+        assert len(rows) == 1
+        assert rows[0].raw_symbol == "AAPL"
+        assert rows[0].shares == 2.0
+
+    def test_reports_prompt_block_reason(self) -> None:
+        def fake_http(
+            url: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: int,
+        ) -> dict[str, Any]:
+            return {"promptFeedback": {"blockReason": "SAFETY"}}
+
+        extractor = GeminiScreenshotExtractor(api_key="k", http_client=fake_http)
+        with pytest.raises(PortfolioImportError, match="blockReason=SAFETY"):
+            extractor.extract_positions(_PNG_BYTES, "image/png")
+
+    def test_reports_non_stop_finish_reason(self) -> None:
+        def fake_http(
+            url: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: int,
+        ) -> dict[str, Any]:
+            return {
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": '{"positions": ['}]},
+                    }
+                ]
+            }
+
+        extractor = GeminiScreenshotExtractor(api_key="k", http_client=fake_http)
+        with pytest.raises(PortfolioImportError, match="finishReason=MAX_TOKENS"):
+            extractor.extract_positions(_PNG_BYTES, "image/png")
 
 
 class TestImportRateLimitConfig:

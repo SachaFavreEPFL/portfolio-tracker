@@ -473,7 +473,7 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
 
   const handleCommit = async () => {
     if (diffSummary.exceedsMax) return;
-    if (mode === 'merge' && diffSummary.aggregated.size === 0) {
+    if (diffSummary.aggregated.size === 0) {
       setError('Sélectionnez au moins une position résolue à importer.');
       return;
     }

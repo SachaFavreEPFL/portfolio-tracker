@@ -86,6 +86,7 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('portfolio');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('');
   const [stockIntent, setStockIntent] = useState<'buy' | null>(null);
+  const tabScrollPositionsRef = useRef<Partial<Record<NavTab, number>>>({});
 
   const [suggestions, setSuggestions] = useState<DiversificationSuggestions | null>(null);
   const [advice, setAdvice] = useState<PortfolioAdvice | null>(null);
@@ -346,6 +347,24 @@ export const App: React.FC = () => {
   const adviseBusy = adviseInProgressRemote || isLocalLockFresh(adviseInFlightSince);
 
   useEffect(() => {
+    const timers: number[] = [];
+    const scheduleExpiry = (ts: number | null, clear: () => void) => {
+      if (ts === null) return;
+      const remainingMs = ts + ADVISORY_LOCAL_LOCK_TTL_MS - Date.now();
+      if (remainingMs <= 0) {
+        clear();
+        return;
+      }
+      timers.push(window.setTimeout(clear, remainingMs));
+    };
+    scheduleExpiry(suggestInFlightSince, () => setSuggestInFlightSince(null));
+    scheduleExpiry(adviseInFlightSince, () => setAdviseInFlightSince(null));
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+    };
+  }, [suggestInFlightSince, adviseInFlightSince]);
+
+  useEffect(() => {
     if (!profileId || (!suggestBusy && !adviseBusy)) {
       return;
     }
@@ -399,6 +418,7 @@ export const App: React.FC = () => {
     setPortfolio(null);
     setSelectedSymbol('');
     setStockIntent(null);
+    tabScrollPositionsRef.current = {};
     setActiveTab('profile');
   }, [clearAdvisoryState]);
 
@@ -409,7 +429,27 @@ export const App: React.FC = () => {
     };
   }, [handleLoggedOut]);
 
+  const handleSelectTab = useCallback(
+    (nextTab: NavTab) => {
+      if (nextTab === activeTab) return;
+      tabScrollPositionsRef.current[activeTab] = window.scrollY;
+      setActiveTab(nextTab);
+    },
+    [activeTab],
+  );
+
+  // Restaure la position de scroll mémorisée pour l'onglet actif après rendu.
+  useEffect(() => {
+    const savedTop = tabScrollPositionsRef.current[activeTab] ?? 0;
+    const rafId = window.requestAnimationFrame(() => {
+      window.scrollTo({ top: savedTop, behavior: 'auto' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeTab]);
+
   const handleSelectSymbol = (symbol: string, options?: { intent?: 'buy' }) => {
+    tabScrollPositionsRef.current[activeTab] = window.scrollY;
+    tabScrollPositionsRef.current.stock = 0;
     setSelectedSymbol(symbol.toUpperCase());
     setStockIntent(options?.intent ?? null);
     setActiveTab('stock');
@@ -419,7 +459,7 @@ export const App: React.FC = () => {
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B0F17] dark:text-[#F8FAFC]">
       <Navigation
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
         isAuthenticated={profile !== null}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((prev) => !prev)}

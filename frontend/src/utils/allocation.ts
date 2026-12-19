@@ -206,22 +206,31 @@ function resolveGroupMeta(
   }
 }
 
+export const CASH_GROUP_KEY = '__CASH__';
+
+function toSafePositiveNumber(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 export function buildAllocationGroups(
   lines: AllocationPositionInput[],
   dimension: AllocationDimension,
   maxPositionPct: number,
   cash = 0
 ): AllocationGroup[] {
-  const safeCash = cash > 0 ? cash : 0;
-  const totalEquityValue = lines.reduce((sum, line) => sum + Math.max(0, line.market_value), 0);
+  const safeCash = toSafePositiveNumber(cash);
+  const totalEquityValue = lines.reduce(
+    (sum, line) => sum + toSafePositiveNumber(line.market_value),
+    0
+  );
   const effectiveTotal = totalEquityValue + safeCash;
 
   const buckets = new Map<string, BucketAccumulator>();
 
   for (const line of lines) {
-    const marketValue = Math.max(0, line.market_value);
+    const marketValue = toSafePositiveNumber(line.market_value);
     const weightPct = effectiveTotal > 0 ? (marketValue / effectiveTotal) * 100 : 0;
-    const isOverweight = line.exceeds_max_weight || line.weight_pct > maxPositionPct;
+    const isOverweight = line.exceeds_max_weight || weightPct > maxPositionPct;
     const meta = resolveGroupMeta(line, dimension);
 
     const member: AllocationMemberPosition = {
@@ -264,7 +273,7 @@ export function buildAllocationGroups(
 
   if (safeCash > 0) {
     groups.push({
-      key: 'CASH',
+      key: CASH_GROUP_KEY,
       label: 'Liquidités',
       market_value: safeCash,
       weight_pct: effectiveTotal > 0 ? (safeCash / effectiveTotal) * 100 : 0,
@@ -280,7 +289,7 @@ export function buildAllocationGroups(
   // Assign colors after sorting so top slices always receive the strongest palette tones.
   let paletteIdx = 0;
   return groups.map((group) => {
-    if (group.key === 'CASH') {
+    if (group.key === CASH_GROUP_KEY) {
       return { ...group, color: CASH_COLOR };
     }
     if (dimension === 'symbol' && group.isOverweight) {

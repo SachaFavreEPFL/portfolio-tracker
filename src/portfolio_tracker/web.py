@@ -714,7 +714,7 @@ def _dispatch_refresh_alerts(
                 "Échec d'évaluation des alertes passives pour le profil %s (%s) : %s",
                 profile.id,
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             alert_errors.append(f"{profile.id}: échec d'évaluation des alertes")
 
@@ -790,7 +790,7 @@ def _load_static_ticker_index(index_path: Path = TICKER_INDEX_PATH) -> list[dict
     try:
         raw = json.loads(index_path.read_text(encoding="utf-8"))
     except Exception as exc:
-        logger.warning("Impossible de charger l'index statique des tickers : %s", exc)
+        logger.warning("Impossible de charger l'index statique des tickers : %s", sanitize_usage_error_message(str(exc)))
         return []
     if not isinstance(raw, list):
         return []
@@ -814,7 +814,7 @@ def _load_static_ticker_index(index_path: Path = TICKER_INDEX_PATH) -> list[dict
 
 
 class _GoogleAuthRequest(BaseModel):
-    id_token: str
+    id_token: str = Field(max_length=8192)
 
     @field_validator("id_token", mode="before")
     @classmethod
@@ -825,7 +825,7 @@ class _GoogleAuthRequest(BaseModel):
 
 
 class _RegisterRequest(BaseModel):
-    id_token: str
+    id_token: str = Field(max_length=8192)
     name: str = Field(max_length=80)
     strategy: str = Field(max_length=500)
     max_position_pct: float = Field(default=25.0, gt=0, le=100)
@@ -984,6 +984,74 @@ def create_app(
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+
+    MAX_API_REQUEST_BODY_BYTES = 256 * 1024
+    MAX_IMPORT_REQUEST_BODY_BYTES = 10 * 1024 * 1024
+
+    class _BodyTooLargeError(Exception):
+        """Levée lorsqu'un corps HTTP dépasse la limite autorisée."""
+
+    class _MaxBodySizeMiddleware:
+        """Limite la taille des corps HTTP /api/* avant parsing JSON, auth ou rate limiting."""
+
+        def __init__(self, app: Any) -> None:
+            self._app = app
+
+        async def __call__(
+            self,
+            scope: Any,
+            receive: Any,
+            send: Any,
+        ) -> None:
+            if scope.get("type") != "http":
+                await self._app(scope, receive, send)
+                return
+            path = str(scope.get("path", ""))
+            if not path.startswith("/api/"):
+                await self._app(scope, receive, send)
+                return
+            max_bytes = (
+                MAX_IMPORT_REQUEST_BODY_BYTES
+                if path == "/api/portfolio/import/preview"
+                else MAX_API_REQUEST_BODY_BYTES
+            )
+            for raw_key, raw_value in scope.get("headers") or ():
+                if raw_key.lower() == b"content-length":
+                    try:
+                        content_length = int(raw_value.decode("ascii").strip())
+                    except (UnicodeDecodeError, ValueError):
+                        break
+                    if content_length > max_bytes:
+                        response = JSONResponse(
+                            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                            content={"detail": "Corps de requête trop volumineux."},
+                        )
+                        await response(scope, receive, send)
+                        return
+                    break
+
+            received_bytes = 0
+
+            async def _limited_receive() -> dict[str, Any]:
+                nonlocal received_bytes
+                message = await receive()
+                if message.get("type") == "http.request":
+                    chunk = message.get("body", b"")
+                    received_bytes += len(chunk)
+                    if received_bytes > max_bytes:
+                        raise _BodyTooLargeError
+                return message
+
+            try:
+                await self._app(scope, _limited_receive, send)
+            except _BodyTooLargeError:
+                response = JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={"detail": "Corps de requête trop volumineux."},
+                )
+                await response(scope, receive, send)
+
+    application.add_middleware(_MaxBodySizeMiddleware)
 
     @application.middleware("http")
     async def add_security_headers(
@@ -1400,7 +1468,7 @@ def create_app(
             logger.warning(
                 "Configuration %s invalide, défaut appliqué : %s",
                 MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
-                cfg_exc,
+                sanitize_usage_error_message(str(cfg_exc)),
             )
             cooldown_seconds = DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
 
@@ -1415,7 +1483,7 @@ def create_app(
                     "Impossible de lire le catalogue pour %s (%s) : %s",
                     normalized,
                     type(exc).__name__,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
                 existing = None
 
@@ -1447,7 +1515,7 @@ def create_app(
                 logger.warning(
                     "Configuration %s invalide, défaut appliqué : %s",
                     MAX_CATALOG_ENTRIES_ENV_VAR,
-                    cfg_exc,
+                    sanitize_usage_error_message(str(cfg_exc)),
                 )
                 max_catalog_entries = MAX_CATALOG_ENTRIES
             if normalized not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
@@ -1466,7 +1534,7 @@ def create_app(
                     now=resolved_now,
                 )
         except Exception as exc:
-            logger.warning("Impossible de mettre en cache %s : %s", normalized, exc)
+            logger.warning("Impossible de mettre en cache %s : %s", normalized, sanitize_usage_error_message(str(exc)))
             entry = merge_catalog_market_data(existing, fresh_stock, updated_at=resolved_now)
 
         return entry, True
@@ -1502,7 +1570,7 @@ def create_app(
                 logger.warning(
                     "Configuration %s invalide, défaut appliqué : %s",
                     MAX_CATALOG_ENTRIES_ENV_VAR,
-                    cfg_exc,
+                    sanitize_usage_error_message(str(cfg_exc)),
                 )
                 max_catalog_entries = MAX_CATALOG_ENTRIES
             if symbol not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
@@ -1518,7 +1586,7 @@ def create_app(
                 "Impossible de vérifier le plafond du catalogue pour %s (%s) : %s",
                 symbol,
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
 
         try:
@@ -1555,7 +1623,7 @@ def create_app(
                 "Impossible d'évaluer initialement %s via Gemini (%s) : %s",
                 symbol,
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             return False, warning
 
@@ -1583,7 +1651,7 @@ def create_app(
         try:
             config, _ = _get_store().load_preferences()
         except Exception as exc:
-            logger.error("Impossible de charger preferences.json : %s", exc)
+            logger.error("Impossible de charger preferences.json : %s", sanitize_usage_error_message(str(exc)))
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Impossible de charger la configuration des portefeuilles.",
@@ -1613,7 +1681,7 @@ def create_app(
             logger.error(
                 "Impossible d'initialiser les dépendances de /jobs/refresh-catalog (%s) : %s",
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1626,7 +1694,7 @@ def create_app(
             logger.warning(
                 "Configuration %s invalide, défaut appliqué : %s",
                 MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
-                cfg_exc,
+                sanitize_usage_error_message(str(cfg_exc)),
             )
             cooldown_seconds = DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
 
@@ -1636,7 +1704,7 @@ def create_app(
             logger.error(
                 "Impossible de lister les entrées du catalogue (%s) : %s",
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1669,7 +1737,7 @@ def create_app(
                     "Échec de suppression de l'entrée catalogue %s (%s) : %s",
                     symbol,
                     type(exc).__name__,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
 
         if active_symbols and resolved_market_data is not None and (not include_gemini or resolved_evaluator is not None):
@@ -1683,7 +1751,7 @@ def create_app(
                         "Impossible de lire l'entrée catalogue pour %s (%s) : %s",
                         symbol,
                         type(exc).__name__,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
                     continue
                 previous_entries[symbol] = existing
@@ -1713,7 +1781,7 @@ def create_app(
                             "Données marché indisponibles pour %s lors du rafraîchissement (%s) : %s",
                             symbol,
                             type(exc).__name__,
-                            exc,
+                            sanitize_usage_error_message(str(exc)),
                         )
                         continue
                     except Exception as exc:
@@ -1722,7 +1790,7 @@ def create_app(
                             "Erreur inattendue de données marché pour %s (%s) : %s",
                             symbol,
                             type(exc).__name__,
-                            exc,
+                            sanitize_usage_error_message(str(exc)),
                         )
                         continue
 
@@ -1743,7 +1811,7 @@ def create_app(
                             "Échec d'enregistrement des données marché pour %s (%s) : %s",
                             symbol,
                             type(exc).__name__,
-                            exc,
+                            sanitize_usage_error_message(str(exc)),
                         )
                     continue
 
@@ -1776,7 +1844,7 @@ def create_app(
                                 "Échec d'enregistrement des données marché pour %s (%s) : %s",
                                 symbol,
                                 type(exc).__name__,
-                                exc,
+                                sanitize_usage_error_message(str(exc)),
                             )
                     else:
                         daily_views[symbol] = existing
@@ -1799,7 +1867,7 @@ def create_app(
                         "Échec d'évaluation Gemini pour %s lors du rafraîchissement (%s) : %s",
                         symbol,
                         type(exc).__name__,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
                     if is_gemini_auth_error(exc):
                         break
@@ -1840,7 +1908,7 @@ def create_app(
                         "Échec d'enregistrement catalogue pour %s (%s) : %s",
                         symbol,
                         type(exc).__name__,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
 
         # Un run où tous les titres actifs sont "fresh" (cooldown ou gemini_skipped) reste un succès HTTP 200.
@@ -1895,7 +1963,7 @@ def create_app(
         try:
             config, _ = _get_store().load_preferences()
         except Exception as exc:
-            logger.error("Impossible de charger preferences.json : %s", exc)
+            logger.error("Impossible de charger preferences.json : %s", sanitize_usage_error_message(str(exc)))
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Impossible de charger la configuration des portefeuilles.",
@@ -1914,7 +1982,7 @@ def create_app(
             logger.error(
                 "Impossible d'initialiser les dépendances du job mensuel (%s) : %s",
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1945,7 +2013,7 @@ def create_app(
                                 "Lecture catalogue impossible pour %s (%s) : %s",
                                 symbol,
                                 type(exc).__name__,
-                                exc,
+                                sanitize_usage_error_message(str(exc)),
                             )
                             candidate_entry = None
                         if candidate_entry is not None:
@@ -1989,7 +2057,7 @@ def create_app(
                             symbol,
                             profile.id,
                             type(exc).__name__,
-                            exc,
+                            sanitize_usage_error_message(str(exc)),
                         )
                         continue
                     profile_stocks[symbol] = stock
@@ -2065,7 +2133,7 @@ def create_app(
                                 "Impossible d'enregistrer %s dans le catalogue (%s) : %s",
                                 symbol,
                                 type(save_exc).__name__,
-                                save_exc,
+                                sanitize_usage_error_message(str(save_exc)),
                             )
                         evaluations.append(evaluation)
                     except Exception as exc:
@@ -2078,7 +2146,7 @@ def create_app(
                             symbol,
                             profile.id,
                             type(exc).__name__,
-                            exc,
+                            sanitize_usage_error_message(str(exc)),
                         )
                         if is_gemini_auth_error(exc):
                             break
@@ -2100,7 +2168,7 @@ def create_app(
                     "Échec du traitement mensuel pour le profil %s (%s) : %s",
                     profile.id,
                     type(exc).__name__,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
                 profile_results.append(
                     {
@@ -2299,7 +2367,7 @@ def create_app(
                 "Impossible de charger preferences.json (%s, %s) : %s",
                 action_label,
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2317,7 +2385,7 @@ def create_app(
                     detail="Profil introuvable pour cette session.",
                 ) from exc
             except FirestoreStoreError as exc:
-                logger.error("Erreur Firestore (get_profile) : %s", exc)
+                logger.error("Erreur Firestore (get_profile) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Stockage des préférences indisponible.",
@@ -2326,7 +2394,7 @@ def create_app(
                 logger.error(
                     "Impossible de charger le profil Firestore (%s) : %s",
                     type(exc).__name__,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2341,7 +2409,7 @@ def create_app(
             try:
                 return store_instance.get_profile_by_email(email)
             except FirestoreStoreError as exc:
-                logger.error("Erreur Firestore (get_profile_by_email) : %s", exc)
+                logger.error("Erreur Firestore (get_profile_by_email) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Stockage des préférences indisponible.",
@@ -2350,7 +2418,7 @@ def create_app(
                 logger.error(
                     "Impossible de rechercher le profil Firestore (%s) : %s",
                     type(exc).__name__,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -2391,19 +2459,19 @@ def create_app(
                     detail="Nombre maximal de profils atteint.",
                 ) from exc
             except ValidationError as exc:
-                logger.warning("Validation du profil impossible (register) : %s", exc)
+                logger.warning("Validation du profil impossible (register) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Données d'inscription invalides.",
                 ) from exc
             except FirestoreStoreError as exc:
-                logger.error("Erreur Firestore (register) : %s", exc)
+                logger.error("Erreur Firestore (register) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Stockage des préférences indisponible.",
                 ) from exc
             except Exception as exc:
-                logger.error("Erreur lors de la sauvegarde (register) : %s", exc)
+                logger.error("Erreur lors de la sauvegarde (register) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Impossible de créer le profil.",
@@ -2442,7 +2510,7 @@ def create_app(
                 )
                 updated_config = PreferencesConfig(profiles=[*config.profiles, candidate])
             except ValidationError as exc:
-                logger.warning("Validation du profil impossible (register) : %s", exc)
+                logger.warning("Validation du profil impossible (register) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Données d'inscription invalides.",
@@ -2453,14 +2521,14 @@ def create_app(
                 return candidate
             except GcsPreconditionError as exc:
                 if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
-                    logger.error("Conflit GCS persistant lors de l'inscription : %s", exc)
+                    logger.error("Conflit GCS persistant lors de l'inscription : %s", sanitize_usage_error_message(str(exc)))
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail="Conflit concurrentiel lors de la création du compte. Réessayez.",
                     ) from exc
                 continue
             except Exception as exc:
-                logger.error("Erreur lors de la sauvegarde (register) : %s", exc)
+                logger.error("Erreur lors de la sauvegarde (register) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Impossible de créer le profil.",
@@ -2518,20 +2586,20 @@ def create_app(
                 logger.warning(
                     "Conflit ou validation lors de la sauvegarde (%s) : %s",
                     action_label,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Conflit ou données invalides lors de la sauvegarde.",
                 ) from exc
             except FirestoreStoreError as exc:
-                logger.error("Erreur Firestore (%s) : %s", action_label, exc)
+                logger.error("Erreur Firestore (%s) : %s", action_label, sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Impossible d'enregistrer les modifications.",
                 ) from exc
             except Exception as exc:
-                logger.error("Erreur lors de la sauvegarde (%s) : %s", action_label, exc)
+                logger.error("Erreur lors de la sauvegarde (%s) : %s", action_label, sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Impossible d'enregistrer les modifications.",
@@ -2562,7 +2630,7 @@ def create_app(
                 logger.warning(
                     "Validation des préférences impossible (%s) : %s",
                     action_label,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
@@ -2577,7 +2645,7 @@ def create_app(
                     logger.error(
                         "Conflit GCS persistant après %s (%s).",
                         action_label,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
@@ -2585,7 +2653,7 @@ def create_app(
                     ) from exc
                 continue
             except Exception as exc:
-                logger.error("Erreur lors de la sauvegarde (%s) : %s", action_label, exc)
+                logger.error("Erreur lors de la sauvegarde (%s) : %s", action_label, sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Impossible d'enregistrer les modifications.",
@@ -2604,7 +2672,7 @@ def create_app(
                 "Lecture catalogue impossible pour %s (%s) : %s",
                 symbol,
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             return None
 
@@ -2645,7 +2713,7 @@ def create_app(
                     logger.warning(
                         "Impossible de lister le catalogue pour l'index tickers (%s) : %s",
                         type(exc).__name__,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
                     catalog_entries = []
 
@@ -2665,7 +2733,7 @@ def create_app(
                     logger.warning(
                         "Impossible de lister le catalogue pour l'index tickers (%s) : %s",
                         type(exc).__name__,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
                     catalog_symbols = set()
 
@@ -2771,7 +2839,7 @@ def create_app(
                 logger.warning(
                     "Valorisation impossible pour contexte IA (%s) : %s",
                     profile.id,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
             else:
                 weights_by_symbol = {
@@ -2866,7 +2934,7 @@ def create_app(
         try:
             max_profiles = _get_pwa_max_profiles()
         except ValueError as exc:
-            logger.error("Configuration PWA_MAX_PROFILES invalide : %s", exc)
+            logger.error("Configuration PWA_MAX_PROFILES invalide : %s", sanitize_usage_error_message(str(exc)))
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Configuration serveur invalide.",
@@ -2915,7 +2983,7 @@ def create_app(
                 logger.warning(
                     "Lecture groupée du catalogue impossible (api_portfolio, %s) : %s",
                     type(exc).__name__,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
         for pos in profile.snapshot.positions:
             sym = pos.symbol.strip().upper()
@@ -2949,7 +3017,7 @@ def create_app(
             try:
                 fresh_stock = market_provider.get(sym)
             except Exception as exc:
-                logger.warning("Cours indisponible pour %s (api_portfolio) : %s", sym, exc)
+                logger.warning("Cours indisponible pour %s (api_portfolio) : %s", sym, sanitize_usage_error_message(str(exc)))
                 continue
             if _has_valid_price(fresh_stock):
                 resolved_stocks[sym] = fresh_stock
@@ -2973,7 +3041,7 @@ def create_app(
                 logger.warning(
                     "Valorisation impossible pour %s (api_portfolio) : %s",
                     profile.id,
-                    exc,
+                    sanitize_usage_error_message(str(exc)),
                 )
 
         lines_by_symbol = (
@@ -3084,7 +3152,7 @@ def create_app(
                     logger.warning(
                         "Configuration %s invalide, défaut appliqué : %s",
                         MAX_CATALOG_ENTRIES_ENV_VAR,
-                        cfg_exc,
+                        sanitize_usage_error_message(str(cfg_exc)),
                     )
                     max_catalog_entries = MAX_CATALOG_ENTRIES
                 if symbol not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
@@ -3446,7 +3514,7 @@ def create_app(
                         symbol,
                         operation,
                         type(exc).__name__,
-                        exc,
+                        sanitize_usage_error_message(str(exc)),
                     )
             if evaluation_queued:
                 _ensure_symbol_initial_evaluation(
@@ -3899,7 +3967,7 @@ def create_app(
                 else:
                     catalog_store.save_entry(entry)
             except Exception as exc:
-                logger.warning("Impossible de mettre en cache %s : %s", normalized, exc)
+                logger.warning("Impossible de mettre en cache %s : %s", normalized, sanitize_usage_error_message(str(exc)))
 
             return {
                 "symbol": normalized,
@@ -3994,7 +4062,7 @@ def create_app(
         try:
             state = _get_advisory_state_store().get_state(profile.id)
         except FirestoreStoreError as exc:
-            logger.error("Erreur lecture advisory_states pour '%s' : %s", profile.id, exc)
+            logger.error("Erreur lecture advisory_states pour '%s' : %s", profile.id, sanitize_usage_error_message(str(exc)))
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="État des analyses temporairement indisponible.",
@@ -4191,7 +4259,7 @@ def create_app(
             try:
                 return PortfolioProfile.model_validate(merged)
             except ValidationError as exc:
-                logger.warning("Validation du profil impossible (api_profile) : %s", exc)
+                logger.warning("Validation du profil impossible (api_profile) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Paramètres de profil invalides.",
@@ -4216,7 +4284,7 @@ def create_app(
             try:
                 validated_alerts = AlertSettings.model_validate(merged_alerts)
             except ValidationError as exc:
-                logger.warning("Validation des alertes impossible (api_profile_alerts) : %s", exc)
+                logger.warning("Validation des alertes impossible (api_profile_alerts) : %s", sanitize_usage_error_message(str(exc)))
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Paramètres d'alertes invalides.",
@@ -4240,7 +4308,7 @@ def create_app(
         except HTTPException:
             raise
         except FirestoreStoreError as exc:
-            logger.error("Erreur Firestore (%s) : %s", action_label, exc)
+            logger.error("Erreur Firestore (%s) : %s", action_label, sanitize_usage_error_message(str(exc)))
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Stockage des alertes indisponible.",
@@ -4250,7 +4318,7 @@ def create_app(
                 "Erreur stockage des alertes (%s, %s) : %s",
                 action_label,
                 type(exc).__name__,
-                exc,
+                sanitize_usage_error_message(str(exc)),
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

@@ -184,12 +184,10 @@ def _index_entry_symbol_and_name(entry: Mapping[str, str]) -> tuple[str | None, 
     return symbol, name
 
 
-def resolve_ticker_deterministic(
-    raw_symbol: str | None,
-    raw_name: str,
+def _build_ticker_lookup(
     index_entries: Sequence[Mapping[str, str]],
-) -> tuple[str | None, str | None, ImportRowStatus]:
-    """Résout un couple (symbole brut, nom brut) contre l'index fusionné de tickers."""
+) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """Construit une fois les tables de recherche (symbole et nom normalisé)."""
     by_symbol: dict[str, str] = {}
     normalized_index: list[tuple[str, str, str]] = []
     for entry in index_entries:
@@ -200,7 +198,15 @@ def resolve_ticker_deterministic(
         norm_name = _normalize_company_name(name) if name else ""
         if norm_name:
             normalized_index.append((symbol, name, norm_name))
+    return by_symbol, normalized_index
 
+
+def _resolve_ticker_with_lookup(
+    raw_symbol: str | None,
+    raw_name: str,
+    by_symbol: Mapping[str, str],
+    normalized_index: Sequence[tuple[str, str, str]],
+) -> tuple[str | None, str | None, ImportRowStatus]:
     cleaned_symbol = raw_symbol.strip().upper() if isinstance(raw_symbol, str) else ""
     if cleaned_symbol and cleaned_symbol in by_symbol:
         return cleaned_symbol, by_symbol[cleaned_symbol] or None, "matched"
@@ -252,6 +258,16 @@ def resolve_ticker_deterministic(
     return None, None, "not_found"
 
 
+def resolve_ticker_deterministic(
+    raw_symbol: str | None,
+    raw_name: str,
+    index_entries: Sequence[Mapping[str, str]],
+) -> tuple[str | None, str | None, ImportRowStatus]:
+    """Résout un couple (symbole brut, nom brut) contre l'index fusionné de tickers."""
+    by_symbol, normalized_index = _build_ticker_lookup(index_entries)
+    return _resolve_ticker_with_lookup(raw_symbol, raw_name, by_symbol, normalized_index)
+
+
 def candidate_resolution_key(row: RawExtractedPosition) -> str:
     """Construit une clé stable identifiant une ligne candidate pour le repli Gemini."""
     if row.raw_isin:
@@ -294,8 +310,26 @@ def _extract_gemini_text(
 
     candidates = response.get("candidates")
     if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        prompt_feedback = response.get("promptFeedback")
+        block_reason = (
+            prompt_feedback.get("blockReason")
+            if isinstance(prompt_feedback, dict)
+            else None
+        )
+        if isinstance(block_reason, str) and block_reason:
+            raise PortfolioImportError(
+                f"Requête bloquée par l'API Gemini pour {label} (blockReason={block_reason})."
+            )
         raise PortfolioImportError(f"Réponse Gemini vide ou invalide pour {label}.")
-    content = candidates[0].get("content")
+
+    candidate = candidates[0]
+    finish_reason = candidate.get("finishReason")
+    if isinstance(finish_reason, str) and finish_reason and finish_reason != "STOP":
+        raise PortfolioImportError(
+            f"Réponse Gemini incomplète ou bloquée pour {label} (finishReason={finish_reason})."
+        )
+
+    content = candidate.get("content")
     if not isinstance(content, dict):
         raise PortfolioImportError(f"Contenu Gemini manquant pour {label}.")
     parts = content.get("parts")
@@ -304,7 +338,9 @@ def _extract_gemini_text(
     text_chunks = [
         part["text"]
         for part in parts
-        if isinstance(part, dict) and isinstance(part.get("text"), str)
+        if isinstance(part, dict)
+        and part.get("thought") is not True
+        and isinstance(part.get("text"), str)
     ]
     raw_text = "".join(text_chunks).strip()
     if not raw_text:
@@ -509,6 +545,8 @@ def build_import_preview(
         if symbol is not None:
             index_names.setdefault(symbol, name)
 
+    index_names, normalized_index = _build_ticker_lookup(index_entries)
+
     existing_by_symbol: dict[str, float] = {
         pos.symbol: pos.shares for pos in current_snapshot.positions
     }
@@ -519,10 +557,11 @@ def build_import_preview(
     row_counter = 0
 
     for raw in extracted_rows:
-        matched_symbol, matched_name, status = resolve_ticker_deterministic(
+        matched_symbol, matched_name, status = _resolve_ticker_with_lookup(
             raw.raw_symbol,
             raw.raw_name,
-            index_entries,
+            index_names,
+            normalized_index,
         )
         source: ImportResolutionSource = "deterministic" if status == "matched" else "none"
 
@@ -557,10 +596,16 @@ def build_import_preview(
                     "matched_name": matched_name,
                     "resolution_source": source,
                     "shares": raw.shares,
+                    "shares_overflow": False,
                     "duplicate_count": 1,
                 }
             else:
-                bucket["shares"] = min(MAX_POSITION_SHARES, bucket["shares"] + raw.shares)
+                summed_shares = bucket["shares"] + raw.shares
+                if summed_shares > MAX_POSITION_SHARES:
+                    bucket["shares"] = MAX_POSITION_SHARES
+                    bucket["shares_overflow"] = True
+                else:
+                    bucket["shares"] = summed_shares
                 bucket["duplicate_count"] += 1
                 if bucket["matched_name"] is None and matched_name is not None:
                     bucket["matched_name"] = matched_name
@@ -596,12 +641,18 @@ def build_import_preview(
         duplicate_count = int(bucket["duplicate_count"])
         existing_shares = existing_by_symbol.get(sym)
 
+        shares_overflow = bool(bucket["shares_overflow"])
         if mode == "merge":
-            resulting_shares = (
-                min(MAX_POSITION_SHARES, existing_shares + total_shares)
+            raw_resulting = (
+                existing_shares + total_shares
                 if existing_shares is not None
                 else total_shares
             )
+            if raw_resulting > MAX_POSITION_SHARES:
+                shares_overflow = True
+                resulting_shares = MAX_POSITION_SHARES
+            else:
+                resulting_shares = raw_resulting
             if duplicate_count > 1:
                 diff_action: ImportDiffAction = "sum_duplicate"
             elif existing_shares is None:
@@ -621,9 +672,20 @@ def build_import_preview(
             else:
                 diff_action = "update"
 
-        note: str | None = None
+        row_included = not shares_overflow
+        if shares_overflow:
+            included_symbols.discard(sym)
+        note_parts: list[str] = []
         if duplicate_count > 1:
-            note = f"Doublon détecté : {duplicate_count} lignes sommées ({total_shares:g})."
+            note_parts.append(
+                f"Doublon détecté : {duplicate_count} lignes sommées ({total_shares:g})."
+            )
+        if shares_overflow:
+            note_parts.append(
+                f"Quantité maximale dépassée (plafond {MAX_POSITION_SHARES:g}) : "
+                "ligne exclue par sécurité."
+            )
+        note: str | None = " ".join(note_parts) if note_parts else None
 
         matched_rows.append(
             ImportPreviewRow(
@@ -639,8 +701,8 @@ def build_import_preview(
                 existing_shares=existing_shares,
                 resulting_shares=resulting_shares,
                 duplicate_count=duplicate_count,
-                included=True,
-                diff_action=diff_action,
+                included=row_included,
+                diff_action="skip" if shares_overflow else diff_action,
                 note=note,
             )
         )

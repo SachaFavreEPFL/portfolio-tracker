@@ -66,9 +66,31 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     }
     let detail = `Erreur HTTP ${response.status}`;
     try {
-      const payload = (await response.json()) as { detail?: string; message?: string };
+      const payload = (await response.json()) as {
+        detail?: string | Array<{ msg?: unknown; loc?: unknown }>;
+        message?: string;
+      };
       if (typeof payload.detail === 'string' && payload.detail.trim()) {
         detail = payload.detail;
+      } else if (Array.isArray(payload.detail)) {
+        const messages = payload.detail
+          .map((item) => {
+            if (!item || typeof item !== 'object') return '';
+            const msg = typeof item.msg === 'string' ? item.msg.trim() : '';
+            if (!msg) return '';
+            const loc = Array.isArray(item.loc)
+              ? item.loc
+                  .filter((part) => typeof part === 'string' || typeof part === 'number')
+                  .filter((part, idx) => !(idx === 0 && part === 'body'))
+                  .map(String)
+                  .join('.')
+              : '';
+            return loc ? `${loc}: ${msg}` : msg;
+          })
+          .filter(Boolean);
+        if (messages.length > 0) {
+          detail = messages.join(' ; ');
+        }
       } else if (typeof payload.message === 'string' && payload.message.trim()) {
         detail = payload.message;
       }

@@ -168,17 +168,23 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
       if (positionFilter === 'stocks') return pos.quote_type !== 'ETF';
       return true;
     });
+    const compareNullableDesc = (left: number | null, right: number | null): number => {
+      if (left === null && right === null) return 0;
+      if (left === null) return 1;
+      if (right === null) return -1;
+      return right - left;
+    };
     return [...filtered].sort((a, b) => {
       if (positionSort === 'name') {
         return a.symbol.localeCompare(b.symbol, 'fr');
       }
       if (positionSort === 'value') {
-        const diff = (b.market_value ?? -Infinity) - (a.market_value ?? -Infinity);
+        const diff = compareNullableDesc(a.market_value, b.market_value);
         return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol, 'fr');
       }
-      const weightDiff = (b.weight_pct ?? -Infinity) - (a.weight_pct ?? -Infinity);
+      const weightDiff = compareNullableDesc(a.weight_pct, b.weight_pct);
       if (weightDiff !== 0) return weightDiff;
-      const valueDiff = (b.market_value ?? -Infinity) - (a.market_value ?? -Infinity);
+      const valueDiff = compareNullableDesc(a.market_value, b.market_value);
       return valueDiff !== 0 ? valueDiff : a.symbol.localeCompare(b.symbol, 'fr');
     });
   }, [portfolio, positionFilter, positionSort]);

@@ -4476,4 +4476,65 @@ def test_verify_session_token_rejects_non_ascii_without_error() -> None:
     assert _verify_session_token("abc.é", secret) is None
 
 
+def test_web_redacts_secrets_in_logged_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from portfolio_tracker.firestore_store import InMemoryAdvisoryStateStore
+
+    secret_key = "AIzaSySecretKey1234567890abcdefghijklmnop"
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+
+    class _SecretLeakingAdvisoryStore(InMemoryAdvisoryStateStore):
+        def get_state(self, _profile_id: str) -> Any:
+            raise FirestoreStoreError(f"Upstream error with key={secret_key}")
+
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        advisory_state_store=_SecretLeakingAdvisoryStore(),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    with caplog.at_level("ERROR"):
+        resp = client.get("/api/advisory")
+    assert resp.status_code == 503
+    assert secret_key not in caplog.text
+    assert "[REDACTED_KEY]" in caplog.text
+
+
+def test_api_rejects_oversized_body_and_id_token(
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    oversized_body = b'{"id_token":"' + (b"a" * (260 * 1024)) + b'"}'
+    resp_413 = client.post(
+        "/api/auth/google",
+        content=oversized_body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_413.status_code == 413
+
+    resp_422 = client.post(
+        "/api/auth/google",
+        json={"id_token": "x" * 9000},
+    )
+    assert resp_422.status_code == 422
+
+
+
 
