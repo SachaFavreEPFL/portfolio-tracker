@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
@@ -29,6 +29,21 @@ const WEIGHT_PCT_FORMATTER = new Intl.NumberFormat('fr-FR', {
   maximumFractionDigits: 1,
 });
 
+const POSITIONS_INITIAL_LIMIT = 8;
+const WATCHLIST_INITIAL_LIMIT = 5;
+
+type PositionFilter = 'all' | 'stocks' | 'etf';
+type PositionSort = 'weight' | 'value' | 'name';
+
+const POSITION_FILTER_OPTIONS: ReadonlyArray<{
+  value: PositionFilter;
+  label: string;
+}> = [
+  { value: 'all', label: 'Tout' },
+  { value: 'stocks', label: 'Actions' },
+  { value: 'etf', label: 'ETF' },
+];
+
 function formatMoney(value: number, currency: string | null): string {
   const code = currency || 'EUR';
   try {
@@ -57,6 +72,10 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [ackingId, setAckingId] = useState<string | null>(null);
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [positionFilter, setPositionFilter] = useState<PositionFilter>('all');
+  const [positionSort, setPositionSort] = useState<PositionSort>('weight');
+  const [showAllPositions, setShowAllPositions] = useState(false);
+  const [showAllWatchlist, setShowAllWatchlist] = useState(false);
   const alertsRequestSeqRef = useRef(0);
   const activeProfileIdRef = useRef(profile.id);
 
@@ -141,6 +160,60 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
 
   const rebalanceAlerts = alerts.filter((a) => a.kind === 'REBALANCE');
   const watchAlerts = alerts.filter((a) => a.kind === 'WATCH');
+
+  const kpiSummary = useMemo(() => {
+    if (!portfolio) return null;
+    const totalPositions = portfolio.positions.length;
+    const stockPositions = portfolio.positions.filter((p) => p.quote_type !== 'ETF');
+    const etfPositions = portfolio.positions.filter((p) => p.quote_type === 'ETF');
+    const stocksValue = stockPositions.reduce((sum, p) => sum + (p.market_value ?? 0), 0);
+    const etfValue = etfPositions.reduce((sum, p) => sum + (p.market_value ?? 0), 0);
+    const totalValue = portfolio.total_value;
+    const stocksPct = totalValue > 0 ? (stocksValue / totalValue) * 100 : 0;
+    const etfPct = totalValue > 0 ? (etfValue / totalValue) * 100 : 0;
+    return {
+      totalPositions,
+      stocksCount: stockPositions.length,
+      stocksValue,
+      stocksPct,
+      etfCount: etfPositions.length,
+      etfValue,
+      etfPct,
+    };
+  }, [portfolio]);
+
+  const filteredPositions = useMemo(() => {
+    if (!portfolio) return [];
+    const filtered = portfolio.positions.filter((pos) => {
+      if (positionFilter === 'etf') return pos.quote_type === 'ETF';
+      if (positionFilter === 'stocks') return pos.quote_type !== 'ETF';
+      return true;
+    });
+    return [...filtered].sort((a, b) => {
+      if (positionSort === 'name') {
+        return a.symbol.localeCompare(b.symbol, 'fr');
+      }
+      if (positionSort === 'value') {
+        const diff = (b.market_value ?? -Infinity) - (a.market_value ?? -Infinity);
+        return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol, 'fr');
+      }
+      const weightDiff = (b.weight_pct ?? -Infinity) - (a.weight_pct ?? -Infinity);
+      if (weightDiff !== 0) return weightDiff;
+      const valueDiff = (b.market_value ?? -Infinity) - (a.market_value ?? -Infinity);
+      return valueDiff !== 0 ? valueDiff : a.symbol.localeCompare(b.symbol, 'fr');
+    });
+  }, [portfolio, positionFilter, positionSort]);
+
+  const visiblePositions = showAllPositions
+    ? filteredPositions
+    : filteredPositions.slice(0, POSITIONS_INITIAL_LIMIT);
+  const hiddenPositionsCount = Math.max(0, filteredPositions.length - POSITIONS_INITIAL_LIMIT);
+
+  const watchlistItems = portfolio?.watchlist ?? [];
+  const visibleWatchlist = showAllWatchlist
+    ? watchlistItems
+    : watchlistItems.slice(0, WATCHLIST_INITIAL_LIMIT);
+  const hiddenWatchlistCount = Math.max(0, watchlistItems.length - WATCHLIST_INITIAL_LIMIT);
 
   return (
     <div className="space-y-6">
@@ -294,22 +367,42 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           <p className="mt-1.5 text-2xl font-bold tabular-nums">
             {portfolio ? formatMoney(portfolio.total_value, currency) : '—'}
           </p>
+          {portfolio && kpiSummary && (
+            <p className="mt-1 text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
+              {kpiSummary.totalPositions}{' '}
+              {kpiSummary.totalPositions <= 1 ? 'position' : 'positions'}
+              {portfolio.cash > 0 &&
+                ` · dont ${formatMoney(portfolio.cash, currency)} en liquidités`}
+            </p>
+          )}
         </div>
         <div className="card-surface p-5">
           <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Actions investies
+            Actions (hors ETF)
           </span>
           <p className="mt-1.5 text-2xl font-bold tabular-nums">
-            {portfolio ? formatMoney(portfolio.total_equity_value, currency) : '—'}
+            {kpiSummary ? formatMoney(kpiSummary.stocksValue, currency) : '—'}
           </p>
+          {kpiSummary && (
+            <p className="mt-1 text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
+              {WEIGHT_PCT_FORMATTER.format(kpiSummary.stocksPct)}&nbsp;% du total ·{' '}
+              {kpiSummary.stocksCount} {kpiSummary.stocksCount <= 1 ? 'ligne' : 'lignes'}
+            </p>
+          )}
         </div>
         <div className="card-surface p-5">
           <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Liquidités
+            ETF
           </span>
           <p className="mt-1.5 text-2xl font-bold tabular-nums">
-            {portfolio ? formatMoney(portfolio.cash, currency) : '—'}
+            {kpiSummary ? formatMoney(kpiSummary.etfValue, currency) : '—'}
           </p>
+          {kpiSummary && (
+            <p className="mt-1 text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
+              {WEIGHT_PCT_FORMATTER.format(kpiSummary.etfPct)}&nbsp;% du total ·{' '}
+              {kpiSummary.etfCount} {kpiSummary.etfCount <= 1 ? 'ligne' : 'lignes'}
+            </p>
+          )}
         </div>
       </div>
 
@@ -338,13 +431,53 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
 
       {/* Positions détenues */}
       <section className="card-surface overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-white/[0.08]">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-200 dark:border-white/[0.08]">
           <div className="flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-[#6366F1]" />
             <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
               Positions détenues ({portfolio?.positions.length ?? 0})
             </h2>
           </div>
+
+          {portfolio && portfolio.positions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="group"
+                aria-label="Filtrer les positions"
+                className="inline-flex items-center rounded-lg bg-slate-100 dark:bg-white/[0.05] p-0.5 border border-slate-200 dark:border-white/[0.06]"
+              >
+                {POSITION_FILTER_OPTIONS.map((option) => {
+                  const active = positionFilter === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => setPositionFilter(option.value)}
+                      aria-pressed={active}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-white dark:bg-[#1E293B] text-slate-900 dark:text-[#F8FAFC] shadow-sm'
+                          : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <select
+                aria-label="Trier les positions"
+                value={positionSort}
+                onChange={(e) => setPositionSort(e.target.value as PositionSort)}
+                className="rounded-lg bg-slate-100 dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#6366F1]/40"
+              >
+                <option value="weight">Tri : Poids</option>
+                <option value="value">Tri : Valeur</option>
+                <option value="name">Tri : Nom</option>
+              </select>
+            </div>
+          )}
         </div>
 
         {!portfolio || portfolio.positions.length === 0 ? (
@@ -352,126 +485,164 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
             Aucune position détenue. Utilisez l&apos;onglet <strong>Actions &amp; Eval</strong> pour
             ajouter un titre.
           </div>
-        ) : (
-          <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
-            {portfolio.positions.map((pos) => {
-              const overweight =
-                pos.exceeds_max_weight ||
-                (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
-              return (
-                <button
-                  key={pos.symbol}
-                  type="button"
-                  onClick={() => onSelectSymbol(pos.symbol)}
-                  className="w-full text-left px-5 py-3.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-sm">{pos.symbol}</span>
-                      {pos.quote_type === 'ETF' && (
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
-                          ETF
-                        </span>
-                      )}
-                      {pos.name && (
-                        <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
-                          {pos.name}
-                        </span>
-                      )}
-                      {overweight && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#EF4444]/15 text-[#EF4444]">
-                          <AlertTriangle className="w-3 h-3" />
-                          &gt; {profile.max_position_pct}%
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5">
-                      {pos.shares} {pos.shares === 1 ? 'action' : 'actions'} · Cours{' '}
-                      {pos.price != null ? formatMoney(pos.price, pos.currency ?? currency) : '—'}
-                      {pos.avg_cost != null &&
-                        ` · PRU ${formatMoney(pos.avg_cost, pos.currency ?? currency)}`}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between sm:justify-end gap-4">
-                    <div className="text-left sm:text-right tabular-nums">
-                      <div className="text-sm font-semibold">
-                        {pos.market_value != null
-                          ? formatMoney(pos.market_value, pos.currency ?? currency)
-                          : '—'}
-                      </div>
-                      <div
-                        className={`text-xs font-medium ${
-                          overweight
-                            ? 'text-[#EF4444]'
-                            : 'text-slate-500 dark:text-[#94A3B8]'
-                        }`}
-                      >
-                        {pos.weight_pct != null
-                          ? `${WEIGHT_PCT_FORMATTER.format(pos.weight_pct)}\u00a0%`
-                          : '—'}
-                      </div>
-                    </div>
-                    <VerdictBadge
-                      verdict={pos.evaluation?.verdict}
-                      score={pos.evaluation?.score}
-                    />
-                  </div>
-                </button>
-              );
-            })}
+        ) : filteredPositions.length === 0 ? (
+          <div className="p-6 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
+            {positionFilter === 'etf'
+              ? 'Aucun ETF détenu dans le portefeuille.'
+              : 'Aucune action (hors ETF) détenue dans le portefeuille.'}
           </div>
+        ) : (
+          <>
+            <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
+              {visiblePositions.map((pos) => {
+                const overweight =
+                  pos.exceeds_max_weight ||
+                  (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
+                return (
+                  <button
+                    key={pos.symbol}
+                    type="button"
+                    onClick={() => onSelectSymbol(pos.symbol)}
+                    className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-sm leading-tight">{pos.symbol}</span>
+                        {pos.quote_type === 'ETF' && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
+                            ETF
+                          </span>
+                        )}
+                        {pos.name && (
+                          <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
+                            {pos.name}
+                          </span>
+                        )}
+                        {overweight && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#EF4444]/15 text-[#EF4444] shrink-0">
+                            <AlertTriangle className="w-3 h-3" />
+                            &gt; {profile.max_position_pct}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5 leading-tight">
+                        {pos.shares} {pos.shares === 1 ? 'action' : 'actions'} · Cours{' '}
+                        {pos.price != null ? formatMoney(pos.price, pos.currency ?? currency) : '—'}
+                        {pos.avg_cost != null &&
+                          ` · PRU ${formatMoney(pos.avg_cost, pos.currency ?? currency)}`}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                      <div className="text-left sm:text-right tabular-nums leading-tight">
+                        <div className="text-sm font-semibold">
+                          {pos.market_value != null
+                            ? formatMoney(pos.market_value, pos.currency ?? currency)
+                            : '—'}
+                        </div>
+                        <div
+                          className={`text-xs font-medium ${
+                            overweight
+                              ? 'text-[#EF4444]'
+                              : 'text-slate-500 dark:text-[#94A3B8]'
+                          }`}
+                        >
+                          {pos.weight_pct != null
+                            ? `${WEIGHT_PCT_FORMATTER.format(pos.weight_pct)}\u00a0%`
+                            : '—'}
+                        </div>
+                      </div>
+                      <VerdictBadge
+                        verdict={pos.evaluation?.verdict}
+                        score={pos.evaluation?.score}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {filteredPositions.length > POSITIONS_INITIAL_LIMIT && (
+              <div className="flex justify-center border-t border-slate-200 dark:border-white/[0.06] px-4 py-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAllPositions((prev) => !prev)}
+                  className="px-3 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
+                >
+                  {showAllPositions
+                    ? 'Réduire'
+                    : `Afficher les ${hiddenPositionsCount} autres`}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </section>
 
       {/* Watchlist */}
       <section className="card-surface overflow-hidden">
-        <div className="flex items-center gap-2 px-5 py-4 border-b border-slate-200 dark:border-white/[0.08]">
+        <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200 dark:border-white/[0.08]">
           <Eye className="w-4 h-4 text-[#3B82F6]" />
           <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Watchlist ({portfolio?.watchlist.length ?? 0})
+            Watchlist ({watchlistItems.length})
           </h2>
         </div>
 
-        {!portfolio || portfolio.watchlist.length === 0 ? (
+        {!portfolio || watchlistItems.length === 0 ? (
           <div className="p-6 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
             Aucune action suivie en watchlist.
           </div>
         ) : (
-          <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
-            {portfolio.watchlist.map((item) => (
-              <button
-                key={item.symbol}
-                type="button"
-                onClick={() => onSelectSymbol(item.symbol)}
-                className="w-full text-left px-5 py-3.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-bold text-sm">{item.symbol}</span>
-                    {item.quote_type === 'ETF' && (
-                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
-                        ETF
-                      </span>
-                    )}
-                    {item.name && (
-                      <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
-                        {item.name}
-                      </span>
-                    )}
+          <>
+            <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
+              {visibleWatchlist.map((item) => (
+                <button
+                  key={item.symbol}
+                  type="button"
+                  onClick={() => onSelectSymbol(item.symbol)}
+                  className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-bold text-sm leading-tight">{item.symbol}</span>
+                      {item.quote_type === 'ETF' && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
+                          ETF
+                        </span>
+                      )}
+                      {item.name && (
+                        <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
+                          {item.name}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5 leading-tight">
+                      Cours {item.price != null ? formatMoney(item.price, item.currency ?? currency) : '—'}
+                      {item.sector ? ` · ${item.sector}` : ''}
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5">
-                    Cours {item.price != null ? formatMoney(item.price, item.currency ?? currency) : '—'}
-                    {item.sector ? ` · ${item.sector}` : ''}
-                  </div>
-                </div>
-                <VerdictBadge
-                  verdict={item.evaluation?.verdict}
-                  score={item.evaluation?.score}
-                />
-              </button>
-            ))}
-          </div>
+                  <VerdictBadge
+                    verdict={item.evaluation?.verdict}
+                    score={item.evaluation?.score}
+                  />
+                </button>
+              ))}
+            </div>
+
+            {watchlistItems.length > WATCHLIST_INITIAL_LIMIT && (
+              <div className="flex justify-center border-t border-slate-200 dark:border-white/[0.06] px-4 py-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAllWatchlist((prev) => !prev)}
+                  className="px-3 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
+                >
+                  {showAllWatchlist
+                    ? 'Réduire'
+                    : `Afficher les ${hiddenWatchlistCount} autres`}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </section>
       <ImportPortfolioModal

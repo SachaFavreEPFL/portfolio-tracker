@@ -48,6 +48,8 @@ function formatCountLabel(count: number, singular: string, plural: string): stri
   return `${count} ${count > 1 ? plural : singular}`;
 }
 
+const LEGEND_TOGGLE_THRESHOLD = 5;
+
 export const AllocationChart: React.FC<AllocationChartProps> = ({
   lines,
   cash,
@@ -60,6 +62,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   const [viewMode, setViewMode] = useState<AllocationViewMode>('donut');
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [showAllGroups, setShowAllGroups] = useState<boolean>(false);
 
   const treemapRef = useRef<HTMLDivElement | null>(null);
   const [treemapWidth, setTreemapWidth] = useState<number>(560);
@@ -87,6 +90,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     setDimension(next);
     setActiveKey(null);
     setExpandedKey(null);
+    setShowAllGroups(false);
   };
 
   const handleGroupClick = (group: AllocationGroup) => {
@@ -164,6 +168,13 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     activeGroup && !isSymbolView && activeGroup.members.length > 0
       ? formatCountLabel(activeGroup.members.length, 'position', 'positions')
       : null;
+
+  const canToggleShowAll = groups.length > LEGEND_TOGGLE_THRESHOLD || showAllGroups;
+  const legendScrollClass = showAllGroups
+    ? ''
+    : `${
+        viewMode === 'donut' ? 'max-h-[260px] md:max-h-[240px]' : 'max-h-[240px]'
+      } overflow-y-auto pr-1 [scrollbar-width:thin] [scrollbar-color:rgba(148,163,184,0.45)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300/70 dark:[&::-webkit-scrollbar-thumb]:bg-white/15`;
 
   return (
     <div className="card-surface p-5">
@@ -425,7 +436,8 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
           )}
 
           {/* Légende interactive & barres horizontales avec dépliage inline */}
-          <div className="space-y-1.5">
+          <div className="min-w-0 flex flex-col">
+            <div className={`space-y-1.5 ${legendScrollClass}`}>
             {groups.map((group) => {
               const isCash = group.key === 'CASH';
               const isActive = activeKey === group.key;
@@ -552,6 +564,25 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                 </div>
               );
             })}
+            </div>
+
+            {canToggleShowAll && (
+              <div className="mt-2 pt-2 border-t border-slate-200/70 dark:border-white/[0.06] flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setShowAllGroups((prev) => !prev)}
+                  aria-expanded={showAllGroups}
+                  className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-slate-600 dark:text-[#94A3B8] hover:text-[#6366F1] dark:hover:text-[#A5B4FC] hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+                >
+                  <span>{showAllGroups ? 'Réduire' : `Tout afficher (${groups.length})`}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                      showAllGroups ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}
