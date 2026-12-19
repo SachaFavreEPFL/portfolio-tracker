@@ -7,6 +7,7 @@ import type {
   DiversificationSuggestions,
   PortfolioAdvice,
   PortfolioAdviceItem,
+  PortfolioEvalSummary,
   PortfolioResponse,
   ProfileOut,
 } from '../types/api';
@@ -25,14 +26,41 @@ interface AdvisorySettingsPageProps {
   onLoggedOut: () => void;
 }
 
+const CRITICAL_SELL_SCORE_MAX = 39;
+
 const ACTION_BADGE: Record<string, string> = {
   RENFORCER: 'bg-[#10B981]/15 text-[#10B981]',
   INITIER: 'bg-[#10B981]/15 text-[#10B981]',
   DIVERSIFIER: 'bg-[#6366F1]/15 text-[#6366F1]',
   CONSERVER: 'bg-[#F59E0B]/15 text-[#F59E0B]',
-  ALLEGER: 'bg-[#EF4444]/15 text-[#EF4444]',
-  VENDRE: 'bg-[#EF4444]/15 text-[#EF4444]',
 };
+
+// Le rouge reste réservé aux alertes critiques (verdict VENDRE ou score <= 39) ;
+// un allègement ou une vente d'arbitrage sur un titre encore viable s'affiche en ambre.
+function isCriticalSell(
+  action: PortfolioAdviceItem['action'],
+  evaluation: PortfolioEvalSummary | null | undefined,
+): boolean {
+  if (action !== 'ALLEGER' && action !== 'VENDRE') {
+    return false;
+  }
+  if (!evaluation) {
+    return false;
+  }
+  return evaluation.verdict === 'VENDRE' || evaluation.score <= CRITICAL_SELL_SCORE_MAX;
+}
+
+function getActionBadgeClass(
+  action: PortfolioAdviceItem['action'],
+  evaluation: PortfolioEvalSummary | null | undefined,
+): string {
+  if (action === 'ALLEGER' || action === 'VENDRE') {
+    return isCriticalSell(action, evaluation)
+      ? 'bg-[#EF4444]/15 text-[#EF4444]'
+      : 'bg-[#F59E0B]/15 text-[#F59E0B]';
+  }
+  return ACTION_BADGE[action] ?? 'bg-slate-200 dark:bg-white/10';
+}
 
 function formatPctFr(value: number): string {
   return new Intl.NumberFormat('fr-FR', {
@@ -387,6 +415,10 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             <div className="space-y-2.5">
               {advice.recommendations.map((rec) => {
                 const targetSummary = formatAdviceTarget(rec, profile.base_currency);
+                const positionEval = portfolio?.positions.find(
+                  (pos) => pos.symbol.trim().toUpperCase() === rec.symbol.trim().toUpperCase(),
+                )?.evaluation;
+                const criticalSell = isCriticalSell(rec.action, positionEval);
                 return (
                 <div
                   key={rec.symbol}
@@ -404,9 +436,10 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
-                          ACTION_BADGE[rec.action] ?? 'bg-slate-200 dark:bg-white/10'
-                        }`}
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${getActionBadgeClass(
+                          rec.action,
+                          positionEval,
+                        )}`}
                       >
                         {rec.action}
                       </span>
@@ -428,7 +461,11 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                             e.stopPropagation();
                             onSelectSymbol(rec.symbol);
                           }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EF4444] hover:bg-[#DC2626] text-white text-xs font-semibold transition-colors"
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                            criticalSell
+                              ? 'bg-[#EF4444] hover:bg-[#DC2626] text-white'
+                              : 'bg-[#F59E0B] hover:bg-[#D97706] text-slate-950'
+                          }`}
                         >
                           <TrendingDown className="w-3.5 h-3.5" />
                           {rec.action === 'VENDRE' ? 'Vendre' : 'Alléger'}
