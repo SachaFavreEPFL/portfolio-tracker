@@ -4338,4 +4338,69 @@ def test_api_advisory_releases_lock_when_gemini_fails(
     assert client.get("/api/advisory").json()["suggest_in_progress"] is False
 
 
+def test_api_advisory_fails_closed_when_lock_acquire_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from portfolio_tracker.firestore_store import InMemoryAdvisoryStateStore
+
+    now = datetime.now(UTC)
+    alice = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+        cash=0.0,
+    )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=82,
+                comment="Thèse AAPL.",
+                summary="Synthèse AAPL.",
+                strengths=["Marges"],
+                risks=["Cycle"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+            market_updated_at=now,
+            evaluation_updated_at=now,
+        )
+    )
+
+    class _BrokenLockStore(InMemoryAdvisoryStateStore):
+        def try_acquire_lock(self, *_args: Any, **_kwargs: Any) -> bool:
+            raise RuntimeError("Firestore unavailable")
+
+    called = False
+
+    class _SpySuggester:
+        def suggest_diversification(self, **_kwargs: Any) -> Any:
+            nonlocal called
+            called = True
+            raise AssertionError("Ne doit pas appeler Gemini si le verrou échoue")
+
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        advisory_state_store=_BrokenLockStore(),
+        market_data=_FakeMarketDataProvider({}),
+        suggester=_SpySuggester(),
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.post("/api/suggest")
+    assert resp.status_code == 503
+    assert called is False
+
+
 

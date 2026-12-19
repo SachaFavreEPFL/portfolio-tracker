@@ -178,6 +178,8 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const quickOpsRef = useRef<HTMLElement | null>(null);
   const quantityInputRef = useRef<HTMLInputElement | null>(null);
+  const searchRequestSeqRef = useRef(0);
+  const evalRequestSeqRef = useRef(0);
 
   const activeSymbol = (searchData?.symbol ?? selectedSymbol ?? '').toUpperCase();
 
@@ -191,7 +193,11 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const runSearch = async (sym: string) => {
     const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
+    const reqId = ++searchRequestSeqRef.current;
+    // Toute nouvelle recherche invalide une évaluation IA encore en vol sur l'ancien titre.
+    evalRequestSeqRef.current += 1;
     setSearchLoading(true);
+    setEvalLoading(false);
     setSearchError(null);
     setEvalError(null);
     setEvalCached(null);
@@ -199,8 +205,10 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     setTradeMessage(null);
     try {
       const res = await api.searchStock(cleaned);
+      if (reqId !== searchRequestSeqRef.current) return;
       setSearchData(res);
     } catch (err) {
+      if (reqId !== searchRequestSeqRef.current) return;
       setSearchError(
         err instanceof ApiError
           ? err.message
@@ -208,17 +216,24 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       );
       setSearchData(null);
     } finally {
-      setSearchLoading(false);
+      if (reqId === searchRequestSeqRef.current) {
+        setSearchLoading(false);
+      }
     }
   };
 
   const runEval = async (sym: string) => {
     const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
+    const reqId = ++evalRequestSeqRef.current;
+    const searchSeq = searchRequestSeqRef.current;
     setEvalLoading(true);
     setEvalError(null);
     try {
       const res = await api.evaluateSymbol(cleaned);
+      if (reqId !== evalRequestSeqRef.current || searchSeq !== searchRequestSeqRef.current) {
+        return;
+      }
       setSearchData({
         symbol: res.symbol,
         stock: res.stock,
@@ -229,13 +244,18 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       setEvalCached(res.cached);
       setShowSources(false);
     } catch (err) {
+      if (reqId !== evalRequestSeqRef.current || searchSeq !== searchRequestSeqRef.current) {
+        return;
+      }
       setEvalError(
         err instanceof ApiError
           ? err.message
           : `Impossible d'évaluer ${cleaned}.`,
       );
     } finally {
-      setEvalLoading(false);
+      if (reqId === evalRequestSeqRef.current && searchSeq === searchRequestSeqRef.current) {
+        setEvalLoading(false);
+      }
     }
   };
 
@@ -281,6 +301,10 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       setSymbolInput(selectedSymbol);
       void runSearch(selectedSymbol);
     } else {
+      searchRequestSeqRef.current += 1;
+      evalRequestSeqRef.current += 1;
+      setSearchLoading(false);
+      setEvalLoading(false);
       setSymbolInput('');
       setSearchData(null);
       setSearchError(null);
@@ -353,7 +377,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   };
 
   const handleTrade = async (action: 'buy' | 'sell' | 'watch' | 'remove') => {
-    const sym = (symbolInput || activeSymbol).trim().toUpperCase();
+    const sym = activeSymbol.trim().toUpperCase();
     if (!sym) return;
     setTradeLoading(true);
     setTradeMessage(null);
@@ -505,7 +529,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       <section ref={quickOpsRef} className="card-surface p-5 space-y-4 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Opérations rapides · {symbolInput.trim().toUpperCase() || '—'}
+            Opérations rapides · {activeSymbol || '—'}
           </h2>
           {currentPosition ? (
             <span className="text-xs font-medium text-[#10B981] tabular-nums">

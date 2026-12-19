@@ -427,9 +427,10 @@ def _extract_name(info: dict[str, Any]) -> Any:
 
 def _extract_price(info: dict[str, Any]) -> float | None:
     # Ordre de repli : cours temps réel/régulier, valeur liquidative (ETF), puis clôture veille.
+    # Un cours nul ou négatif est ignoré afin de permettre le repli vers un champ valide.
     for key in ("currentPrice", "regularMarketPrice", "navPrice", "previousClose"):
         value = _to_float(info.get(key))
-        if value is not None:
+        if value is not None and value > 0:
             return value
     return None
 

@@ -3484,7 +3484,10 @@ def create_app(
                 profile_id,
                 sanitize_usage_error_message(str(exc)),
             )
-            acquired = True
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service d'analyse temporairement indisponible. Veuillez réessayer.",
+            ) from exc
         else:
             if not acquired:
                 raise HTTPException(

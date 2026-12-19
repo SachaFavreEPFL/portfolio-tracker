@@ -1354,3 +1354,24 @@ def test_get_reads_legacy_cache_without_quote_type_as_none(tmp_path: Path) -> No
     assert cached_etf.quote_type is None
     assert cached_etf.price == 540.0
     ticker_factory.assert_not_called()
+
+
+def test_get_falls_back_when_current_price_is_zero_or_negative(tmp_path: Path) -> None:
+    cache_file = tmp_path / "stocks.json"
+    mock_ticker = _make_mock_ticker(
+        {
+            "shortName": "ETF Zero Price",
+            "currency": "EUR",
+            "currentPrice": 0.0,
+            "regularMarketPrice": -1.0,
+            "navPrice": 0,
+            "previousClose": 123.45,
+        }
+    )
+    provider = YFinanceMarketDataProvider(
+        cache_path=cache_file,
+        ticker_factory=MagicMock(return_value=mock_ticker),
+    )
+
+    stock = provider.get("ZETF.PA")
+    assert stock.price == 123.45

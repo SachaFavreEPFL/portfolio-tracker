@@ -477,18 +477,17 @@ def test_evaluate_profile_alerts_uses_fx_converted_weights() -> None:
     )
     assert alerts_converted == []
 
-    # Sans market_data, repli sur le calcul historique sans conversion FX -> alerte REBALANCE.
-    alerts_legacy = evaluate_profile_alerts(
+    # Sans market_data et avec devises mixtes (USD + EUR), le repli refuse de sommer
+    # des devises hétérogènes : aucune fausse alerte REBALANCE n'est émise.
+    alerts_mixed_without_fx = evaluate_profile_alerts(
         profile,
         previous_entries=prev_entries,
         current_entries=curr_entries,
     )
-    assert len(alerts_legacy) == 1
-    assert alerts_legacy[0].symbol == "AAPL"
-    assert alerts_legacy[0].kind == "REBALANCE"
+    assert alerts_mixed_without_fx == []
 
 
-def test_compute_profile_weights_falls_back_when_valuate_portfolio_raises(
+def test_compute_profile_weights_returns_empty_on_mixed_currencies_when_valuate_raises(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -516,6 +515,33 @@ def test_compute_profile_weights_falls_back_when_valuate_portfolio_raises(
             market_data=_StaticMarketDataProvider({}),
         )
 
-    assert weights["AAPL"] == pytest.approx(50.0)
-    assert weights["MC.PA"] == pytest.approx(50.0)
+    assert weights == {}
     assert "FX provider indisponible" in caplog.text
+    assert "devises mixtes" in caplog.text
+
+
+def test_compute_profile_weights_returns_empty_when_held_position_missing_or_unpriced(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MSFT", shares=4.0),
+        ],
+        cash=0.0,
+    )
+    aapl_entry = _make_entry("AAPL", price=100.0, currency="USD")
+    unpriced_msft = CatalogEntry(
+        symbol="MSFT",
+        stock=StockData(symbol="MSFT", name="Microsoft Corp", currency="USD", price=None),
+        evaluation=None,
+        updated_at=datetime(2026, 12, 16, 8, 0, tzinfo=UTC),
+    )
+
+    with caplog.at_level("WARNING"):
+        assert compute_profile_weights(profile, {"AAPL": aapl_entry}) == {}
+        assert (
+            compute_profile_weights(profile, {"AAPL": aapl_entry, "MSFT": unpriced_msft})
+            == {}
+        )
+    assert "MSFT" in caplog.text

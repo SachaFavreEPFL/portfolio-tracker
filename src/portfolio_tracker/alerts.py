@@ -140,17 +140,44 @@ def compute_profile_weights(
             }
 
     market_values: dict[str, float] = {}
+    currencies: set[str] = set()
     for position in profile.snapshot.positions:
         if position.shares <= 0:
             continue
         entry = current_entries.get(position.symbol)
         if entry is None:
-            continue
+            logger.warning(
+                "Calcul de poids sans conversion FX ignoré pour '%s' : "
+                "entrée catalogue manquante pour '%s'.",
+                profile.id,
+                position.symbol,
+            )
+            return {}
         raw_price = entry.stock.price
         if raw_price is None or not math.isfinite(raw_price) or raw_price <= 0:
-            continue
-        normalized_price, _ = normalize_price_and_currency(raw_price, entry.stock.currency)
+            logger.warning(
+                "Calcul de poids sans conversion FX ignoré pour '%s' : "
+                "prix manquant ou invalide pour '%s'.",
+                profile.id,
+                position.symbol,
+            )
+            return {}
+        normalized_price, normalized_currency = normalize_price_and_currency(
+            raw_price, entry.stock.currency
+        )
+        if normalized_currency:
+            currencies.add(normalized_currency.upper())
         market_values[position.symbol] = position.shares * normalized_price
+
+    # Sans conversion FX, refuser de mélanger plusieurs devises pour éviter
+    # de fausses alertes REBALANCE (ex. JPY écrasant EUR/USD).
+    if len(currencies) > 1:
+        logger.warning(
+            "Calcul de poids sans conversion FX ignoré pour '%s' : devises mixtes (%s).",
+            profile.id,
+            ", ".join(sorted(currencies)),
+        )
+        return {}
 
     total_value = sum(market_values.values()) + profile.snapshot.cash
     if total_value <= 0:

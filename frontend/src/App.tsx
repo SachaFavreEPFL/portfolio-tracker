@@ -97,6 +97,8 @@ export const App: React.FC = () => {
   const loadedAdvisoryProfileRef = useRef<string | null>(null);
 
   const profileId = profile?.id ?? null;
+  const activeProfileIdRef = useRef<string | null>(profileId);
+  activeProfileIdRef.current = profileId;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -131,8 +133,11 @@ export const App: React.FC = () => {
   }, []);
 
   const fetchAdvisory = useCallback(async () => {
+    const reqProfileId = activeProfileIdRef.current;
+    if (!reqProfileId) return;
     try {
       const state = await api.getAdvisory();
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (state.suggestions !== null) {
         setSuggestions(state.suggestions);
       }
@@ -153,6 +158,8 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSuggest = useCallback(async () => {
+    const reqProfileId = activeProfileIdRef.current;
+    if (!reqProfileId) return;
     if (suggestInFlightRef.current || suggestInProgressRemote) {
       setSuggestError(
         'Une recherche de suggestions est déjà en cours. Patientez quelques instants.',
@@ -164,9 +171,11 @@ export const App: React.FC = () => {
     setSuggestError(null);
     try {
       const res = await api.suggestDiversification();
+      if (activeProfileIdRef.current !== reqProfileId) return;
       setSuggestions(res);
       setSuggestInProgressRemote(false);
     } catch (err) {
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 409) {
         setSuggestInProgressRemote(true);
         setSuggestError(err.message);
@@ -179,12 +188,16 @@ export const App: React.FC = () => {
         );
       }
     } finally {
-      suggestInFlightRef.current = false;
-      setSuggestInFlightSince(null);
+      if (activeProfileIdRef.current === reqProfileId) {
+        suggestInFlightRef.current = false;
+        setSuggestInFlightSince(null);
+      }
     }
   }, [fetchAdvisory, suggestInProgressRemote]);
 
   const handleAdvise = useCallback(async () => {
+    const reqProfileId = activeProfileIdRef.current;
+    if (!reqProfileId) return;
     if (adviseInFlightRef.current || adviseInProgressRemote) {
       setAdviseError('Un diagnostic est déjà en cours. Patientez quelques instants.');
       return;
@@ -198,9 +211,11 @@ export const App: React.FC = () => {
       const res = await api.advisePortfolio(
         parsed != null && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
       );
+      if (activeProfileIdRef.current !== reqProfileId) return;
       setAdvice(res);
       setAdviseInProgressRemote(false);
     } catch (err) {
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 409) {
         setAdviseInProgressRemote(true);
         setAdviseError(err.message);
@@ -213,19 +228,26 @@ export const App: React.FC = () => {
         );
       }
     } finally {
-      adviseInFlightRef.current = false;
-      setAdviseInFlightSince(null);
+      if (activeProfileIdRef.current === reqProfileId) {
+        adviseInFlightRef.current = false;
+        setAdviseInFlightSince(null);
+      }
     }
   }, [adviseBudgetInput, adviseInProgressRemote, fetchAdvisory]);
 
   const fetchPortfolio = useCallback(async () => {
+    const reqProfileId = activeProfileIdRef.current;
+    if (!reqProfileId) return;
     setPortfolioLoading(true);
     setPortfolioError(null);
     try {
       const data = await api.getPortfolio();
+      if (activeProfileIdRef.current !== reqProfileId) return;
       setPortfolio(data);
     } catch (err) {
+      if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 401) {
+        activeProfileIdRef.current = null;
         setProfile(null);
         setPortfolio(null);
         clearAdvisoryState(loadedAdvisoryProfileRef.current);
@@ -239,7 +261,9 @@ export const App: React.FC = () => {
         );
       }
     } finally {
-      setPortfolioLoading(false);
+      if (activeProfileIdRef.current === reqProfileId) {
+        setPortfolioLoading(false);
+      }
     }
   }, [clearAdvisoryState]);
 
@@ -348,11 +372,13 @@ export const App: React.FC = () => {
   ]);
 
   const handleAuthenticated = (nextProfile: ProfileOut) => {
+    activeProfileIdRef.current = nextProfile.id;
     setProfile(nextProfile);
     setActiveTab('portfolio');
   };
 
   const handleLoggedOut = useCallback(() => {
+    activeProfileIdRef.current = null;
     clearAdvisoryState(loadedAdvisoryProfileRef.current);
     loadedAdvisoryProfileRef.current = null;
     setProfile(null);
