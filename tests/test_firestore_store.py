@@ -40,6 +40,7 @@ from portfolio_tracker.firestore_store import (
     FIRESTORE_MAX_BATCH_OPERATIONS,
     FIRESTORE_PROJECT_ENV_VAR,
     GOOGLE_CLOUD_PROJECT_ENV_VAR,
+    FirestoreAdvisoryStateStore,
     FirestoreAlertInboxStore,
     FirestoreAlertStateStore,
     FirestoreApiUsageStore,
@@ -50,10 +51,13 @@ from portfolio_tracker.firestore_store import (
     FirestorePortfolioStore,
     FirestoreStoreError,
     GoogleAPIError,
+    InMemoryAdvisoryStateStore,
     InMemoryAlertInboxStore,
     InMemoryApiUsageStore,
+    create_advisory_state_store,
     create_alert_inbox_store,
     create_api_usage_store,
+    is_advisory_lock_active,
     resolve_firestore_database,
     resolve_firestore_project_id,
     sanitize_usage_error_message,
@@ -90,9 +94,9 @@ class _FakeTransaction:
         self.get_calls: list[tuple[str, str]] = []
         self.stream_calls: list[str] = []
 
-    def set(self, doc_ref: _FakeDocumentReference, data: dict[str, Any]) -> None:
+    def set(self, doc_ref: _FakeDocumentReference, data: dict[str, Any], *, merge: bool = False) -> None:
         self.set_calls.append((doc_ref.collection_name, doc_ref.id, copy.deepcopy(data)))
-        doc_ref.set(data)
+        doc_ref.set(data, merge=merge)
 
     def delete(self, doc_ref: _FakeDocumentReference) -> None:
         self.delete_calls.append((doc_ref.collection_name, doc_ref.id))
@@ -153,10 +157,15 @@ class _FakeDocumentReference:
             return _FakeSnapshot(self.id, None, exists=False)
         return _FakeSnapshot(self.id, self._collection.docs[self.id], exists=True)
 
-    def set(self, data: dict[str, Any]) -> None:
+    def set(self, data: dict[str, Any], *, merge: bool = False) -> None:
         if self._collection.client.set_error is not None:
             raise self._collection.client.set_error
-        self._collection.docs[self.id] = copy.deepcopy(data)
+        if merge and isinstance(self._collection.docs.get(self.id), dict):
+            merged = copy.deepcopy(self._collection.docs[self.id])
+            merged.update(copy.deepcopy(data))
+            self._collection.docs[self.id] = merged
+        else:
+            self._collection.docs[self.id] = copy.deepcopy(data)
 
     def delete(self) -> None:
         if self._collection.client.delete_error is not None:
@@ -1489,3 +1498,67 @@ def test_catalog_store_update_evaluation_preserves_newer_concurrent_market_data(
     assert saved_fresher.stock == fresher_stock
     assert saved_fresher.market_updated_at == fresher_market_dt
     assert saved_fresher.evaluation_updated_at == fresher_eval_dt
+
+
+def test_in_memory_advisory_state_store_lock_save_overwrite_and_release() -> None:
+    store = InMemoryAdvisoryStateStore()
+    t0 = datetime(2026, 12, 19, 10, 0, tzinfo=UTC)
+
+    initial = store.get_state("p1")
+    assert initial.suggestions is None
+    assert initial.advice is None
+    assert initial.suggest_in_progress_since is None
+
+    assert store.try_acquire_lock("p1", "suggest", now=t0, ttl_seconds=180) is True
+    assert store.try_acquire_lock("p1", "suggest", now=t0 + timedelta(seconds=30), ttl_seconds=180) is False
+    # Un verrou suggest n'empêche pas advise.
+    assert store.try_acquire_lock("p1", "advise", now=t0, ttl_seconds=180) is True
+    # Après expiration du TTL, le verrou peut être repris.
+    assert store.try_acquire_lock("p1", "suggest", now=t0 + timedelta(seconds=181), ttl_seconds=180) is True
+
+    saved = store.save_result("p1", "suggest", {"ideas": [{"symbol": "ASML.AS"}]}, now=t0 + timedelta(seconds=200))
+    assert saved.suggestions == {"ideas": [{"symbol": "ASML.AS"}]}
+    assert saved.suggest_in_progress_since is None
+    assert saved.advise_in_progress_since == t0
+
+    # Écrasement sans versionning.
+    overwritten = store.save_result("p1", "suggest", {"ideas": [{"symbol": "MC.PA"}]}, now=t0 + timedelta(seconds=250))
+    assert overwritten.suggestions == {"ideas": [{"symbol": "MC.PA"}]}
+
+    # Release manuel libère le verrou advise.
+    store.release_lock("p1", "advise")
+    assert store.get_state("p1").advise_in_progress_since is None
+    assert store.try_acquire_lock("p1", "advise", now=t0 + timedelta(seconds=260), ttl_seconds=180) is True
+
+
+def test_firestore_advisory_state_store_merge_and_lock_ttl() -> None:
+    client = _FakeFirestoreClient()
+    store = FirestoreAdvisoryStateStore(client=client)
+    t0 = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+    assert store.get_state("user-1").suggestions is None
+    assert store.try_acquire_lock("user-1", "advise", now=t0, ttl_seconds=180) is True
+    assert store.try_acquire_lock("user-1", "advise", now=t0 + timedelta(seconds=60), ttl_seconds=180) is False
+    assert is_advisory_lock_active(store.get_state("user-1").advise_in_progress_since, now=t0 + timedelta(seconds=60)) is True
+    assert is_advisory_lock_active(store.get_state("user-1").advise_in_progress_since, now=t0 + timedelta(seconds=181)) is False
+
+    store.save_result("user-1", "suggest", {"ideas": []}, now=t0 + timedelta(seconds=10))
+    state = store.save_result("user-1", "advise", {"diagnosis": "OK"}, now=t0 + timedelta(seconds=20))
+    # merge=True préserve les deux champs dans le même document unique.
+    assert state.suggestions == {"ideas": []}
+    assert state.advice == {"diagnosis": "OK"}
+    assert state.advise_in_progress_since is None
+
+    store.release_lock("user-1", "suggest")
+    assert store.get_state("user-1").suggest_in_progress_since is None
+
+
+def test_create_advisory_state_store_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR, raising=False)
+    monkeypatch.delenv(GOOGLE_CLOUD_PROJECT_ENV_VAR, raising=False)
+    monkeypatch.delenv(CLOUD_RUN_SERVICE_ENV_VAR, raising=False)
+    assert isinstance(create_advisory_state_store(), InMemoryAdvisoryStateStore)
+    assert isinstance(
+        create_advisory_state_store(client=_FakeFirestoreClient(), require_firestore=True),
+        FirestoreAdvisoryStateStore,
+    )

@@ -4187,3 +4187,155 @@ def test_api_suggest_and_advise_blocked_until_portfolio_evaluated(
     assert client.post("/api/suggest").status_code == 200
 
 
+def test_api_advisory_persists_latest_results_and_enforces_in_progress_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from portfolio_tracker.firestore_store import InMemoryAdvisoryStateStore
+
+    now = datetime.now(UTC)
+    alice = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+        cash=0.0,
+    )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=82,
+                comment="Thèse AAPL.",
+                summary="Synthèse AAPL.",
+                strengths=["Marges"],
+                risks=["Cycle"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+            market_updated_at=now,
+            evaluation_updated_at=now,
+        )
+    )
+    advisory_store = InMemoryAdvisoryStateStore()
+    suggester = _FakeSuggester()
+    advisor = _FakeAdvisor()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        advisory_state_store=advisory_store,
+        market_data=_FakeMarketDataProvider({}),
+        suggester=suggester,
+        advisor=advisor,
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.get("/api/advisory").status_code == 401
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # État initial vide.
+    initial = client.get("/api/advisory")
+    assert initial.status_code == 200
+    assert initial.json()["suggestions"] is None
+    assert initial.json()["advice"] is None
+    assert initial.json()["suggest_in_progress"] is False
+    assert initial.json()["advise_in_progress"] is False
+
+    # Un appel POST /api/suggest et POST /api/advise sauvegarde le résultat dans le store.
+    assert client.post("/api/suggest").status_code == 200
+    assert client.post("/api/advise").status_code == 200
+    synced = client.get("/api/advisory")
+    assert synced.status_code == 200
+    body = synced.json()
+    assert body["suggestions"] is not None
+    assert body["suggestions_updated_at"] is not None
+    assert body["advice"] is not None
+    assert body["advice_updated_at"] is not None
+    assert body["suggest_in_progress"] is False
+    assert body["advise_in_progress"] is False
+
+    # Verrou actif depuis un autre appareil -> HTTP 409 Conflict + flag in_progress à True.
+    assert advisory_store.try_acquire_lock("alice", "suggest", now=datetime.now(UTC)) is True
+    assert advisory_store.try_acquire_lock("alice", "advise", now=datetime.now(UTC)) is True
+    assert client.get("/api/advisory").json()["suggest_in_progress"] is True
+    assert client.get("/api/advisory").json()["advise_in_progress"] is True
+
+    resp_s = client.post("/api/suggest")
+    assert resp_s.status_code == 409
+    assert "en cours" in resp_s.json()["detail"].lower()
+
+    resp_a = client.post("/api/advise")
+    assert resp_a.status_code == 409
+    assert "en cours" in resp_a.json()["detail"].lower()
+
+    # Libération du verrou -> nouvel appel autorisé.
+    advisory_store.release_lock("alice", "suggest")
+    assert client.post("/api/suggest").status_code == 200
+
+
+def test_api_advisory_releases_lock_when_gemini_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from portfolio_tracker.firestore_store import InMemoryAdvisoryStateStore
+
+    now = datetime.now(UTC)
+    alice = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+        cash=0.0,
+    )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple Inc.", price=200.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=82,
+                comment="Thèse AAPL.",
+                summary="Synthèse AAPL.",
+                strengths=["Marges"],
+                risks=["Cycle"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+            market_updated_at=now,
+            evaluation_updated_at=now,
+        )
+    )
+
+    class _FailingSuggester:
+        def suggest_diversification(self, **_kwargs: Any) -> Any:
+            raise RuntimeError("Gemini outage")
+
+    advisory_store = InMemoryAdvisoryStateStore()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        advisory_state_store=advisory_store,
+        market_data=_FakeMarketDataProvider({}),
+        suggester=_FailingSuggester(),
+        ai_cooldown_seconds=0.0,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.post("/api/suggest")
+    assert resp.status_code == 502
+    assert advisory_store.get_state("alice").suggest_in_progress_since is None
+    assert client.get("/api/advisory").json()["suggest_in_progress"] is False
+
+
+

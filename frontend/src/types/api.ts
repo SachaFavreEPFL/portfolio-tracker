@@ -223,6 +223,17 @@ export interface PortfolioAdvice {
   sources: string[];
 }
 
+export interface AdvisoryStateResponse {
+  suggestions: DiversificationSuggestions | null;
+  suggestions_updated_at: string | null;
+  suggest_in_progress: boolean;
+  suggest_in_progress_since: string | null;
+  advice: PortfolioAdvice | null;
+  advice_updated_at: string | null;
+  advise_in_progress: boolean;
+  advise_in_progress_since: string | null;
+}
+
 export interface UpdateProfileRequest {
   name?: string;
   strategy?: string;

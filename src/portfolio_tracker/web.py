@@ -281,14 +281,18 @@ from portfolio_tracker.contracts import (
 from portfolio_tracker.evaluator import GeminiStockEvaluator
 from portfolio_tracker.firestore_store import (
     DEFAULT_API_USAGE_TTL_DAYS,
+    AdvisoryKind,
+    AdvisoryStateStore,
     AlertInboxStore,
     FirestoreConflictError,
     FirestoreLimitError,
     FirestoreNotFoundError,
     FirestorePortfolioStore,
     FirestoreStoreError,
+    create_advisory_state_store,
     create_alert_inbox_store,
     create_api_usage_store,
+    is_advisory_lock_active,
     sanitize_usage_error_message,
 )
 from portfolio_tracker.gcs_catalog import (
@@ -902,6 +906,7 @@ def create_app(
     alert_state_store: AlertStateStore | None = None,
     alert_inbox_store: AlertInboxStore | None = None,
     api_usage_store: ApiUsageStore | None = None,
+    advisory_state_store: AdvisoryStateStore | None = None,
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
     suggester: StockSuggester | None = None,
@@ -972,6 +977,7 @@ def create_app(
     cached_alert_state_store: AlertStateStore | None = alert_state_store
     cached_alert_inbox_store: AlertInboxStore | None = alert_inbox_store
     cached_api_usage_store: ApiUsageStore | None = api_usage_store
+    cached_advisory_state_store: AdvisoryStateStore | None = advisory_state_store
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
     cached_suggester: StockSuggester | None = suggester
@@ -1017,6 +1023,13 @@ def create_app(
             if cached_api_usage_store is None:
                 cached_api_usage_store = create_api_usage_store()
             return cached_api_usage_store
+
+    def _get_advisory_state_store() -> AdvisoryStateStore:
+        nonlocal cached_advisory_state_store
+        with deps_lock:
+            if cached_advisory_state_store is None:
+                cached_advisory_state_store = create_advisory_state_store()
+            return cached_advisory_state_store
 
     def _record_api_usage(
         *,
@@ -3454,6 +3467,92 @@ def create_app(
                 ),
             )
 
+    def _run_with_advisory_persistence(
+        profile_id: str,
+        kind: AdvisoryKind,
+        conflict_detail: str,
+        fn: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        adv_store = _get_advisory_state_store()
+        acquired = False
+        try:
+            acquired = adv_store.try_acquire_lock(profile_id, kind)
+        except Exception as exc:
+            logger.warning(
+                "Impossible d'acquérir le verrou d'analyse %s pour '%s' : %s",
+                kind,
+                profile_id,
+                sanitize_usage_error_message(str(exc)),
+            )
+            acquired = True
+        else:
+            if not acquired:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=conflict_detail,
+                )
+
+        saved = False
+        try:
+            result = _run_with_ai_cooldown(profile_id, fn)
+            try:
+                adv_store.save_result(profile_id, kind, result)
+                saved = True
+            except Exception as exc:
+                logger.warning(
+                    "Impossible de sauvegarder le résultat %s pour '%s' : %s",
+                    kind,
+                    profile_id,
+                    sanitize_usage_error_message(str(exc)),
+                )
+            return result
+        finally:
+            if acquired and not saved:
+                adv_store.release_lock(profile_id, kind)
+
+    @application.get("/api/advisory")
+    def api_get_advisory(
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Retourne les dernières suggestions/diagnostic persistés et les verrous actifs."""
+        try:
+            state = _get_advisory_state_store().get_state(profile.id)
+        except FirestoreStoreError as exc:
+            logger.error("Erreur lecture advisory_states pour '%s' : %s", profile.id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="État des analyses temporairement indisponible.",
+            ) from exc
+        now = datetime.now(UTC)
+        suggest_active = is_advisory_lock_active(state.suggest_in_progress_since, now=now)
+        advise_active = is_advisory_lock_active(state.advise_in_progress_since, now=now)
+        return {
+            "suggestions": state.suggestions,
+            "suggestions_updated_at": (
+                state.suggestions_updated_at.isoformat()
+                if state.suggestions_updated_at is not None
+                else None
+            ),
+            "suggest_in_progress": suggest_active,
+            "suggest_in_progress_since": (
+                state.suggest_in_progress_since.isoformat()
+                if suggest_active and state.suggest_in_progress_since is not None
+                else None
+            ),
+            "advice": state.advice,
+            "advice_updated_at": (
+                state.advice_updated_at.isoformat()
+                if state.advice_updated_at is not None
+                else None
+            ),
+            "advise_in_progress": advise_active,
+            "advise_in_progress_since": (
+                state.advise_in_progress_since.isoformat()
+                if advise_active and state.advise_in_progress_since is not None
+                else None
+            ),
+        }
+
     @application.post("/api/suggest")
     def api_suggest(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
@@ -3502,7 +3601,12 @@ def create_app(
             )
             return suggestions.model_dump(mode="json")
 
-        return _run_with_ai_cooldown(profile.id, _run_suggest)
+        return _run_with_advisory_persistence(
+            profile.id,
+            "suggest",
+            "Une recherche de suggestions est déjà en cours (sur cet appareil ou un autre). Patientez quelques instants.",
+            _run_suggest,
+        )
 
     @application.post("/api/advise")
     def api_advise(
@@ -3588,7 +3692,12 @@ def create_app(
             payload_out["recommendations"] = enriched_recommendations
             return payload_out
 
-        return _run_with_ai_cooldown(profile.id, _run_advise)
+        return _run_with_advisory_persistence(
+            profile.id,
+            "advise",
+            "Un diagnostic est déjà en cours (sur cet appareil ou un autre). Patientez quelques instants.",
+            _run_advise,
+        )
 
     @application.patch("/api/profile")
     def api_profile_update(

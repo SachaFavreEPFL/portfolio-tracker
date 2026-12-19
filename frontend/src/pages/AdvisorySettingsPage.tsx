@@ -16,11 +16,15 @@ interface AdvisorySettingsPageProps {
   profile: ProfileOut;
   portfolio: PortfolioResponse | null;
   suggestions: DiversificationSuggestions | null;
-  onSuggestionsChange: (suggestions: DiversificationSuggestions | null) => void;
   advice: PortfolioAdvice | null;
-  onAdviceChange: (advice: PortfolioAdvice | null) => void;
   budgetInput: string;
   onBudgetInputChange: (value: string) => void;
+  suggestLoading: boolean;
+  suggestError: string | null;
+  onRunSuggest: () => void;
+  adviseLoading: boolean;
+  adviseError: string | null;
+  onRunAdvise: () => void;
   onProfileUpdated: (profile: ProfileOut) => void;
   onSelectSymbol: (symbol: string, options?: { intent?: 'buy' }) => void;
   onLoggedOut: () => void;
@@ -124,23 +128,19 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   profile,
   portfolio,
   suggestions,
-  onSuggestionsChange,
   advice,
-  onAdviceChange,
   budgetInput,
   onBudgetInputChange,
+  suggestLoading,
+  suggestError,
+  onRunSuggest,
+  adviseLoading,
+  adviseError,
+  onRunAdvise,
   onProfileUpdated,
   onSelectSymbol,
   onLoggedOut,
 }) => {
-  // Suggest
-  const [suggestLoading, setSuggestLoading] = useState(false);
-  const [suggestError, setSuggestError] = useState<string | null>(null);
-
-  // Advise
-  const [adviseLoading, setAdviseLoading] = useState(false);
-  const [adviseError, setAdviseError] = useState<string | null>(null);
-
   const unevaluatedSymbols = (portfolio?.positions ?? [])
     .filter((pos) => pos.evaluation == null)
     .map((pos) => pos.symbol);
@@ -177,43 +177,13 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     setIncludeEtfs(profile.include_etfs ?? true);
   }, [profile]);
 
-  const handleSuggest = async () => {
-    setSuggestLoading(true);
-    setSuggestError(null);
-    try {
-      const res = await api.suggestDiversification();
-      onSuggestionsChange(res);
-    } catch (err) {
-      setSuggestError(
-        err instanceof ApiError
-          ? err.message
-          : 'Impossible de générer les suggestions.',
-      );
-    } finally {
-      setSuggestLoading(false);
-    }
+  const handleSuggest = () => {
+    onRunSuggest();
   };
 
-  const handleAdvise = async (e: React.FormEvent) => {
+  const handleAdvise = (e: React.FormEvent) => {
     e.preventDefault();
-    setAdviseLoading(true);
-    setAdviseError(null);
-    try {
-      const trimmed = budgetInput.trim();
-      const parsed = trimmed ? Number(trimmed) : null;
-      const res = await api.advisePortfolio(
-        parsed != null && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
-      );
-      onAdviceChange(res);
-    } catch (err) {
-      setAdviseError(
-        err instanceof ApiError
-          ? err.message
-          : 'Impossible de générer le conseil.',
-      );
-    } finally {
-      setAdviseLoading(false);
-    }
+    onRunAdvise();
   };
 
   const handleSaveAlerts = async (e: React.FormEvent) => {

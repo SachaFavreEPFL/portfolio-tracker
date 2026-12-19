@@ -1,5 +1,6 @@
 import type {
   AckAlertsResponse,
+  AdvisoryStateResponse,
   AlertSettings,
   AlertsResponse,
   AuthConfigResponse,
@@ -136,6 +137,8 @@ export const api = {
     request(`/api/eval/${encodeURIComponent(symbol)}`, {
       method: 'POST',
     }),
+
+  getAdvisory: (): Promise<AdvisoryStateResponse> => request('/api/advisory'),
 
   suggestDiversification: (): Promise<DiversificationSuggestions> =>
     request('/api/suggest', { method: 'POST' }),

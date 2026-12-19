@@ -13,27 +13,56 @@ import type {
 } from './types/api';
 
 const ADVISORY_STORAGE_PREFIX = 'pt_advisory_';
+const ADVISORY_POLL_INTERVAL_MS = 5000;
+const ADVISORY_LOCAL_LOCK_TTL_MS = 180_000;
 
 interface StoredAdvisoryState {
   suggestions: DiversificationSuggestions | null;
   advice: PortfolioAdvice | null;
   adviseBudgetInput: string;
+  suggestInFlightSince: number | null;
+  adviseInFlightSince: number | null;
+}
+
+function isLocalLockFresh(ts: number | null | undefined): boolean {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) {
+    return false;
+  }
+  return Date.now() - ts < ADVISORY_LOCAL_LOCK_TTL_MS;
 }
 
 function loadAdvisoryFromSession(profileId: string): StoredAdvisoryState {
   try {
     const raw = window.sessionStorage.getItem(`${ADVISORY_STORAGE_PREFIX}${profileId}`);
     if (!raw) {
-      return { suggestions: null, advice: null, adviseBudgetInput: '' };
+      return {
+        suggestions: null,
+        advice: null,
+        adviseBudgetInput: '',
+        suggestInFlightSince: null,
+        adviseInFlightSince: null,
+      };
     }
     const parsed = JSON.parse(raw) as Partial<StoredAdvisoryState>;
     return {
       suggestions: parsed.suggestions ?? null,
       advice: parsed.advice ?? null,
       adviseBudgetInput: typeof parsed.adviseBudgetInput === 'string' ? parsed.adviseBudgetInput : '',
+      suggestInFlightSince: isLocalLockFresh(parsed.suggestInFlightSince)
+        ? (parsed.suggestInFlightSince ?? null)
+        : null,
+      adviseInFlightSince: isLocalLockFresh(parsed.adviseInFlightSince)
+        ? (parsed.adviseInFlightSince ?? null)
+        : null,
     };
   } catch {
-    return { suggestions: null, advice: null, adviseBudgetInput: '' };
+    return {
+      suggestions: null,
+      advice: null,
+      adviseBudgetInput: '',
+      suggestInFlightSince: null,
+      adviseInFlightSince: null,
+    };
   }
 }
 
@@ -57,6 +86,14 @@ export const App: React.FC = () => {
   const [suggestions, setSuggestions] = useState<DiversificationSuggestions | null>(null);
   const [advice, setAdvice] = useState<PortfolioAdvice | null>(null);
   const [adviseBudgetInput, setAdviseBudgetInput] = useState('');
+  const [suggestInFlightSince, setSuggestInFlightSince] = useState<number | null>(null);
+  const [adviseInFlightSince, setAdviseInFlightSince] = useState<number | null>(null);
+  const [suggestInProgressRemote, setSuggestInProgressRemote] = useState(false);
+  const [adviseInProgressRemote, setAdviseInProgressRemote] = useState(false);
+  const [suggestError, setSuggestError] = useState<string | null>(null);
+  const [adviseError, setAdviseError] = useState<string | null>(null);
+  const suggestInFlightRef = useRef(false);
+  const adviseInFlightRef = useRef(false);
   const loadedAdvisoryProfileRef = useRef<string | null>(null);
 
   const profileId = profile?.id ?? null;
@@ -76,6 +113,14 @@ export const App: React.FC = () => {
     setSuggestions(null);
     setAdvice(null);
     setAdviseBudgetInput('');
+    setSuggestInFlightSince(null);
+    setAdviseInFlightSince(null);
+    setSuggestInProgressRemote(false);
+    setAdviseInProgressRemote(false);
+    setSuggestError(null);
+    setAdviseError(null);
+    suggestInFlightRef.current = false;
+    adviseInFlightRef.current = false;
     if (pid) {
       try {
         window.sessionStorage.removeItem(`${ADVISORY_STORAGE_PREFIX}${pid}`);
@@ -84,6 +129,94 @@ export const App: React.FC = () => {
       }
     }
   }, []);
+
+  const fetchAdvisory = useCallback(async () => {
+    try {
+      const state = await api.getAdvisory();
+      if (state.suggestions !== null) {
+        setSuggestions(state.suggestions);
+      }
+      if (state.advice !== null) {
+        setAdvice(state.advice);
+      }
+      setSuggestInProgressRemote(state.suggest_in_progress);
+      setAdviseInProgressRemote(state.advise_in_progress);
+      if (!state.suggest_in_progress && !suggestInFlightRef.current) {
+        setSuggestInFlightSince(null);
+      }
+      if (!state.advise_in_progress && !adviseInFlightRef.current) {
+        setAdviseInFlightSince(null);
+      }
+    } catch {
+      // Ne pas bloquer l'interface si la synchro advisory échoue ponctuellement
+    }
+  }, []);
+
+  const handleSuggest = useCallback(async () => {
+    if (suggestInFlightRef.current || suggestInProgressRemote) {
+      setSuggestError(
+        'Une recherche de suggestions est déjà en cours. Patientez quelques instants.',
+      );
+      return;
+    }
+    suggestInFlightRef.current = true;
+    setSuggestInFlightSince(Date.now());
+    setSuggestError(null);
+    try {
+      const res = await api.suggestDiversification();
+      setSuggestions(res);
+      setSuggestInProgressRemote(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setSuggestInProgressRemote(true);
+        setSuggestError(err.message);
+        void fetchAdvisory();
+      } else {
+        setSuggestError(
+          err instanceof ApiError
+            ? err.message
+            : 'Impossible de générer les suggestions.',
+        );
+      }
+    } finally {
+      suggestInFlightRef.current = false;
+      setSuggestInFlightSince(null);
+    }
+  }, [fetchAdvisory, suggestInProgressRemote]);
+
+  const handleAdvise = useCallback(async () => {
+    if (adviseInFlightRef.current || adviseInProgressRemote) {
+      setAdviseError('Un diagnostic est déjà en cours. Patientez quelques instants.');
+      return;
+    }
+    adviseInFlightRef.current = true;
+    setAdviseInFlightSince(Date.now());
+    setAdviseError(null);
+    try {
+      const trimmed = adviseBudgetInput.trim();
+      const parsed = trimmed ? Number(trimmed) : null;
+      const res = await api.advisePortfolio(
+        parsed != null && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
+      );
+      setAdvice(res);
+      setAdviseInProgressRemote(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        setAdviseInProgressRemote(true);
+        setAdviseError(err.message);
+        void fetchAdvisory();
+      } else {
+        setAdviseError(
+          err instanceof ApiError
+            ? err.message
+            : 'Impossible de générer le conseil.',
+        );
+      }
+    } finally {
+      adviseInFlightRef.current = false;
+      setAdviseInFlightSince(null);
+    }
+  }, [adviseBudgetInput, adviseInProgressRemote, fetchAdvisory]);
 
   const fetchPortfolio = useCallback(async () => {
     setPortfolioLoading(true);
@@ -149,14 +282,42 @@ export const App: React.FC = () => {
       setSuggestions(null);
       setAdvice(null);
       setAdviseBudgetInput('');
+      setSuggestInFlightSince(null);
+      setAdviseInFlightSince(null);
+      setSuggestInProgressRemote(false);
+      setAdviseInProgressRemote(false);
       return;
     }
     const restored = loadAdvisoryFromSession(profileId);
     setSuggestions(restored.suggestions);
     setAdvice(restored.advice);
     setAdviseBudgetInput(restored.adviseBudgetInput);
+    setSuggestInFlightSince(restored.suggestInFlightSince);
+    setAdviseInFlightSince(restored.adviseInFlightSince);
     loadedAdvisoryProfileRef.current = profileId;
-  }, [profileId]);
+    void fetchAdvisory();
+  }, [profileId, fetchAdvisory]);
+
+  useEffect(() => {
+    if (profileId && activeTab === 'advisory') {
+      void fetchAdvisory();
+    }
+  }, [profileId, activeTab, fetchAdvisory]);
+
+  const suggestBusy = suggestInProgressRemote || isLocalLockFresh(suggestInFlightSince);
+  const adviseBusy = adviseInProgressRemote || isLocalLockFresh(adviseInFlightSince);
+
+  useEffect(() => {
+    if (!profileId || (!suggestBusy && !adviseBusy)) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void fetchAdvisory();
+    }, ADVISORY_POLL_INTERVAL_MS);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [profileId, suggestBusy, adviseBusy, fetchAdvisory]);
 
   useEffect(() => {
     if (!profileId || loadedAdvisoryProfileRef.current !== profileId) {
@@ -167,6 +328,8 @@ export const App: React.FC = () => {
         suggestions,
         advice,
         adviseBudgetInput,
+        suggestInFlightSince,
+        adviseInFlightSince,
       };
       window.sessionStorage.setItem(
         `${ADVISORY_STORAGE_PREFIX}${profileId}`,
@@ -175,7 +338,14 @@ export const App: React.FC = () => {
     } catch {
       // Ignorer si sessionStorage est indisponible
     }
-  }, [profileId, suggestions, advice, adviseBudgetInput]);
+  }, [
+    profileId,
+    suggestions,
+    advice,
+    adviseBudgetInput,
+    suggestInFlightSince,
+    adviseInFlightSince,
+  ]);
 
   const handleAuthenticated = (nextProfile: ProfileOut) => {
     setProfile(nextProfile);
@@ -265,11 +435,15 @@ export const App: React.FC = () => {
               profile={profile}
               portfolio={portfolio}
               suggestions={suggestions}
-              onSuggestionsChange={setSuggestions}
               advice={advice}
-              onAdviceChange={setAdvice}
               budgetInput={adviseBudgetInput}
               onBudgetInputChange={setAdviseBudgetInput}
+              suggestLoading={suggestBusy}
+              suggestError={suggestError}
+              onRunSuggest={() => void handleSuggest()}
+              adviseLoading={adviseBusy}
+              adviseError={adviseError}
+              onRunAdvise={() => void handleAdvise()}
               onProfileUpdated={setProfile}
               onSelectSymbol={handleSelectSymbol}
               onLoggedOut={handleLoggedOut}

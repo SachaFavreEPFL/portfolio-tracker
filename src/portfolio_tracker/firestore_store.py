@@ -10,9 +10,9 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from portfolio_tracker.contracts import (
     AccountType,
@@ -47,6 +47,8 @@ DEFAULT_ALERT_INBOX_COLLECTION = "alert_inbox"
 DEFAULT_ALERT_INBOX_LIMIT = 20
 DEFAULT_API_USAGE_LOGS_COLLECTION = "api_usage_logs"
 DEFAULT_API_USAGE_TTL_DAYS = 90
+DEFAULT_ADVISORY_STATES_COLLECTION = "advisory_states"
+ADVISORY_LOCK_TTL_SECONDS = 180
 DEFAULT_FIRESTORE_TIMEOUT_SECONDS = 10.0
 FIRESTORE_MAX_BATCH_OPERATIONS = 500
 
@@ -1631,3 +1633,295 @@ def create_api_usage_store(
             client=client,
         )
     return InMemoryApiUsageStore()
+
+
+AdvisoryKind = Literal["suggest", "advise"]
+
+
+class AdvisoryState(BaseModel):
+    """État persisté (sans versionning) des dernières analyses IA et verrous par profil."""
+
+    model_config = ConfigDict(frozen=True)
+
+    suggestions: dict[str, Any] | None = None
+    suggestions_updated_at: datetime | None = None
+    suggest_in_progress_since: datetime | None = None
+    advice: dict[str, Any] | None = None
+    advice_updated_at: datetime | None = None
+    advise_in_progress_since: datetime | None = None
+
+
+def _advisory_field_names(kind: AdvisoryKind) -> tuple[str, str, str]:
+    if kind == "suggest":
+        return ("suggestions", "suggestions_updated_at", "suggest_in_progress_since")
+    if kind == "advise":
+        return ("advice", "advice_updated_at", "advise_in_progress_since")
+    raise ValueError(f"Type d'analyse invalide : {kind!r}.")
+
+
+def is_advisory_lock_active(
+    started_at: datetime | None,
+    *,
+    now: datetime | None = None,
+    ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+) -> bool:
+    """Retourne True si un verrou « en cours » est présent et n'a pas expiré."""
+    if started_at is None:
+        return False
+    ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+    started_utc = _to_utc(started_at)
+    return (ref_now - started_utc).total_seconds() < ttl_seconds
+
+
+def _parse_optional_timestamp(raw_ts: Any) -> datetime | None:
+    if raw_ts is None:
+        return None
+    if isinstance(raw_ts, datetime):
+        return _to_utc(raw_ts)
+    if isinstance(raw_ts, str):
+        cleaned = raw_ts.strip()
+        if not cleaned:
+            return None
+        try:
+            return _to_utc(datetime.fromisoformat(cleaned.replace("Z", "+00:00")))
+        except ValueError:
+            return None
+    return None
+
+
+def _deserialize_advisory_state(data: Any) -> AdvisoryState:
+    if not isinstance(data, Mapping):
+        return AdvisoryState()
+    raw_suggestions = data.get("suggestions")
+    raw_advice = data.get("advice")
+    return AdvisoryState(
+        suggestions=dict(raw_suggestions) if isinstance(raw_suggestions, Mapping) else None,
+        suggestions_updated_at=_parse_optional_timestamp(data.get("suggestions_updated_at")),
+        suggest_in_progress_since=_parse_optional_timestamp(data.get("suggest_in_progress_since")),
+        advice=dict(raw_advice) if isinstance(raw_advice, Mapping) else None,
+        advice_updated_at=_parse_optional_timestamp(data.get("advice_updated_at")),
+        advise_in_progress_since=_parse_optional_timestamp(data.get("advise_in_progress_since")),
+    )
+
+
+class AdvisoryStateStore(Protocol):
+    """Contrat de stockage des derniers résultats suggest/advise et de leur verrou en cours."""
+
+    def get_state(self, profile_id: str) -> AdvisoryState:
+        """Retourne l'état courant des analyses IA pour un profil."""
+        ...
+
+    def try_acquire_lock(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        *,
+        now: datetime | None = None,
+        ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+    ) -> bool:
+        """Acquiert atomiquement le verrou d'exécution si aucun autre appel actif n'est en cours."""
+        ...
+
+    def save_result(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        payload: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> AdvisoryState:
+        """Écrase le dernier résultat pour `kind` et libère le verrou correspondant."""
+        ...
+
+    def release_lock(self, profile_id: str, kind: AdvisoryKind) -> None:
+        """Libère le verrou `in_progress` pour `kind` (best-effort en cas d'échec)."""
+        ...
+
+
+class FirestoreAdvisoryStateStore(_BaseFirestoreStore, AdvisoryStateStore):
+    """Stockage Firestore (collection `advisory_states`), 1 document écrasé par profil."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_ADVISORY_STATES_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+
+    def get_state(self, profile_id: str) -> AdvisoryState:
+        validated_id = _validate_profile_id(profile_id)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            snapshot = _call_with_timeout(doc_ref.get)
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire l'état des analyses pour '{validated_id}' : {exc}"
+            ) from exc
+        if not getattr(snapshot, "exists", False):
+            return AdvisoryState()
+        return _deserialize_advisory_state(snapshot.to_dict())
+
+    def try_acquire_lock(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        *,
+        now: datetime | None = None,
+        ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+    ) -> bool:
+        validated_id = _validate_profile_id(profile_id)
+        _, _, lock_field = _advisory_field_names(kind)
+        ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+        doc_ref = self._collection().document(validated_id)
+
+        def _op(transaction: Any) -> bool:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            if getattr(snapshot, "exists", False):
+                state = _deserialize_advisory_state(snapshot.to_dict())
+                existing_lock = getattr(state, lock_field)
+                if is_advisory_lock_active(existing_lock, now=ref_now, ttl_seconds=ttl_seconds):
+                    return False
+            transaction.set(doc_ref, {lock_field: ref_now}, merge=True)
+            return True
+
+        try:
+            return bool(_run_transaction(self._get_client(), _op))
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'acquérir le verrou {kind} pour '{validated_id}' : {exc}"
+            ) from exc
+
+    def save_result(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        payload: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> AdvisoryState:
+        validated_id = _validate_profile_id(profile_id)
+        result_field, updated_field, lock_field = _advisory_field_names(kind)
+        ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+        doc_ref = self._collection().document(validated_id)
+        update_data: dict[str, Any] = {
+            result_field: dict(payload),
+            updated_field: ref_now,
+            lock_field: None,
+        }
+        try:
+            _call_with_timeout(doc_ref.set, update_data, merge=True)
+            snapshot = _call_with_timeout(doc_ref.get)
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Impossible de sauvegarder le résultat {kind} pour '{validated_id}' : {exc}"
+            ) from exc
+        if not getattr(snapshot, "exists", False):
+            return AdvisoryState(**update_data)
+        return _deserialize_advisory_state(snapshot.to_dict())
+
+    def release_lock(self, profile_id: str, kind: AdvisoryKind) -> None:
+        validated_id = _validate_profile_id(profile_id)
+        _, _, lock_field = _advisory_field_names(kind)
+        doc_ref = self._collection().document(validated_id)
+        try:
+            _call_with_timeout(doc_ref.set, {lock_field: None}, merge=True)
+        except Exception as exc:
+            logger.warning(
+                "Échec best-effort de libération du verrou %s pour '%s' : %s",
+                kind,
+                validated_id,
+                sanitize_usage_error_message(str(exc)),
+            )
+
+
+class InMemoryAdvisoryStateStore(AdvisoryStateStore):
+    """Stockage mémoire thread-safe des états d'analyse IA (local et tests)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[str, AdvisoryState] = {}
+
+    def get_state(self, profile_id: str) -> AdvisoryState:
+        validated_id = _validate_profile_id(profile_id)
+        with self._lock:
+            return self._states.get(validated_id, AdvisoryState())
+
+    def try_acquire_lock(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        *,
+        now: datetime | None = None,
+        ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+    ) -> bool:
+        validated_id = _validate_profile_id(profile_id)
+        _, _, lock_field = _advisory_field_names(kind)
+        ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+        with self._lock:
+            current = self._states.get(validated_id, AdvisoryState())
+            existing_lock = getattr(current, lock_field)
+            if is_advisory_lock_active(existing_lock, now=ref_now, ttl_seconds=ttl_seconds):
+                return False
+            self._states[validated_id] = current.model_copy(update={lock_field: ref_now})
+            return True
+
+    def save_result(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        payload: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> AdvisoryState:
+        validated_id = _validate_profile_id(profile_id)
+        result_field, updated_field, lock_field = _advisory_field_names(kind)
+        ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+        with self._lock:
+            current = self._states.get(validated_id, AdvisoryState())
+            updated = current.model_copy(
+                update={
+                    result_field: dict(payload),
+                    updated_field: ref_now,
+                    lock_field: None,
+                }
+            )
+            self._states[validated_id] = updated
+            return updated
+
+    def release_lock(self, profile_id: str, kind: AdvisoryKind) -> None:
+        validated_id = _validate_profile_id(profile_id)
+        _, _, lock_field = _advisory_field_names(kind)
+        with self._lock:
+            current = self._states.get(validated_id)
+            if current is None:
+                return
+            self._states[validated_id] = current.model_copy(update={lock_field: None})
+
+
+def create_advisory_state_store(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+    collection_name: str = DEFAULT_ADVISORY_STATES_COLLECTION,
+    client: Any | None = None,
+    require_firestore: bool | None = None,
+) -> AdvisoryStateStore:
+    """Sélectionne FirestoreAdvisoryStateStore sur Cloud Run / GCP configuré, sinon InMemoryAdvisoryStateStore."""
+    resolved_project = resolve_firestore_project_id(project_id)
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+    if resolved_project or is_cloud_run or require_firestore is True:
+        return FirestoreAdvisoryStateStore(
+            project_id=resolved_project,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+    return InMemoryAdvisoryStateStore()
