@@ -2550,12 +2550,14 @@ def create_app(
                     detail="Profil introuvable pour cette session.",
                 )
 
-            updated_profile = mutate(current_profile, config)
-            new_profiles = [
-                updated_profile if item.id == profile_id else item for item in config.profiles
-            ]
             try:
+                updated_profile = mutate(current_profile, config)
+                new_profiles = [
+                    updated_profile if item.id == profile_id else item for item in config.profiles
+                ]
                 updated_config = PreferencesConfig(profiles=new_profiles)
+            except HTTPException:
+                raise
             except ValidationError as exc:
                 logger.warning(
                     "Validation des préférences impossible (%s) : %s",
@@ -3141,20 +3143,21 @@ def create_app(
                 resolved_catalog_store.save_entry(entry)
             return ImportSymbolResult(symbol=symbol, status="evaluated")
         except Exception as exc:
-            safe_error = (
+            log_error = (
                 sanitize_usage_error_message(str(exc), max_length=200)
                 or format_safe_symbol_error(exc)
             )
+            client_error = format_safe_symbol_error(exc)
             logger.warning(
                 "Échec d'évaluation automatique pour %s lors de l'import (%s) : %s",
                 symbol,
                 type(exc).__name__,
-                safe_error,
+                log_error,
             )
             return ImportSymbolResult(
                 symbol=symbol,
                 status="failed",
-                error=safe_error,
+                error=client_error,
             )
 
     @application.post(
@@ -3176,7 +3179,19 @@ def create_app(
                 detail=str(exc),
             ) from exc
 
-        extractor = _get_screenshot_extractor()
+        try:
+            extractor = _get_screenshot_extractor()
+        except Exception as exc:
+            logger.warning(
+                "Extracteur de capture indisponible pour %s (%s) : %s",
+                profile.id,
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc), max_length=300),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service d'extraction indisponible.",
+            ) from exc
         try:
             extracted_rows: list[RawExtractedPosition] = _call_with_usage_tracking(
                 provider="gemini",
@@ -3187,28 +3202,34 @@ def create_app(
                 fn=lambda: extractor.extract_positions(image_bytes, payload.mime_type),
             )
         except PortfolioImportError as exc:
-            safe_detail = (
+            log_detail = (
                 sanitize_usage_error_message(str(exc), max_length=300)
                 or "Service d'extraction indisponible."
             )
-            lowered = safe_detail.lower()
+            lowered = log_detail.lower()
+            is_unavailable = any(
+                marker in lowered
+                for marker in ("clé api", "api_key", "configur", "indisponible", "absent")
+            )
             http_status = (
                 status.HTTP_503_SERVICE_UNAVAILABLE
-                if any(
-                    marker in lowered
-                    for marker in ("clé api", "api_key", "configur", "indisponible", "absent")
-                )
+                if is_unavailable
                 else status.HTTP_502_BAD_GATEWAY
+            )
+            client_detail = (
+                "Service d'extraction indisponible."
+                if is_unavailable
+                else "Impossible d'analyser la capture d'écran."
             )
             logger.warning(
                 "Échec d'extraction de capture pour %s (%s) : %s",
                 profile.id,
                 type(exc).__name__,
-                safe_detail,
+                log_detail,
             )
-            raise HTTPException(status_code=http_status, detail=safe_detail) from exc
+            raise HTTPException(status_code=http_status, detail=client_detail) from exc
         except Exception as exc:
-            safe_detail = (
+            log_detail = (
                 sanitize_usage_error_message(str(exc), max_length=300)
                 or "Erreur lors de l'analyse de l'image."
             )
@@ -3216,11 +3237,11 @@ def create_app(
                 "Erreur inattendue d'extraction de capture pour %s (%s) : %s",
                 profile.id,
                 type(exc).__name__,
-                safe_detail,
+                log_detail,
             )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=safe_detail,
+                detail="Impossible d'analyser la capture d'écran.",
             ) from exc
 
         index_entries = [
@@ -3456,9 +3477,18 @@ def create_app(
             updated_existing = False
             for pos in current.snapshot.positions:
                 if pos.symbol == symbol:
+                    new_shares = pos.shares + quantity
+                    if new_shares > MAX_POSITION_SHARES:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=(
+                                f"Quantité maximale dépassée pour {symbol} "
+                                f"(plafond : {MAX_POSITION_SHARES})."
+                            ),
+                        )
                     updated = PortfolioPosition(
                         symbol=pos.symbol,
-                        shares=pos.shares + quantity,
+                        shares=new_shares,
                         avg_cost=pos.avg_cost,
                     )
                     new_positions.append(updated)

@@ -1077,3 +1077,42 @@ def test_gcs_catalog_store_update_evaluation_preserves_newer_market_data_and_ret
     assert blob.uploaded_payload is not None
     persisted = CatalogEntry.model_validate_json(blob.uploaded_payload)
     assert persisted == saved
+
+
+def test_gcs_catalog_parses_string_generation_and_rejects_missing_generation() -> None:
+    entry = _sample_entry("MSFT")
+
+    class _StringGenBlob:
+        def __init__(self, generation: Any) -> None:
+            self.generation = generation
+            self.upload_generations: list[int | None] = []
+
+        def reload(self) -> None:
+            return None
+
+        def upload_from_string(
+            self,
+            data: str,
+            *,
+            content_type: str | None = None,
+            if_generation_match: int | None = None,
+        ) -> None:
+            _ = (data, content_type)
+            self.upload_generations.append(if_generation_match)
+
+    class _SingleBlobBucket:
+        def __init__(self, blob: _StringGenBlob) -> None:
+            self._blob = blob
+
+        def blob(self, _object_name: str) -> _StringGenBlob:
+            return self._blob
+
+    ok_blob = _StringGenBlob("42")
+    store_ok = GcsCatalogStore("portfolio-bucket", client=_FakeClient(_SingleBlobBucket(ok_blob)))  # type: ignore[arg-type]
+    store_ok.save_entry(entry)
+    assert ok_blob.upload_generations == [42]
+
+    bad_blob = _StringGenBlob(None)
+    store_bad = GcsCatalogStore("portfolio-bucket", client=_FakeClient(_SingleBlobBucket(bad_blob)))  # type: ignore[arg-type]
+    with pytest.raises(GcsStoreError, match="generation"):
+        store_bad.save_entry(entry)

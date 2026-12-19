@@ -154,6 +154,8 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
 
   // AlertSettings
   const [alerts, setAlerts] = useState<AlertSettings>(profile.alerts);
+  const [scoreDropInput, setScoreDropInput] = useState(String(profile.alerts.score_drop_threshold));
+  const [cooldownInput, setCooldownInput] = useState(String(profile.alerts.cooldown_hours));
   const [alertsSaving, setAlertsSaving] = useState(false);
   const [alertsMsg, setAlertsMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
@@ -169,13 +171,25 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
 
   useEffect(() => {
     setAlerts(profile.alerts);
+    setScoreDropInput(String(profile.alerts.score_drop_threshold));
+    setCooldownInput(String(profile.alerts.cooldown_hours));
+  }, [profile.alerts]);
+
+  useEffect(() => {
     setName(profile.name);
     setStrategy(profile.strategy);
     setMaxPosPct(String(profile.max_position_pct));
     setBaseCurrency(profile.base_currency ?? 'EUR');
     setAccountType(profile.account_type ?? 'CTO_PEA');
     setIncludeEtfs(profile.include_etfs ?? true);
-  }, [profile]);
+  }, [
+    profile.name,
+    profile.strategy,
+    profile.max_position_pct,
+    profile.base_currency,
+    profile.account_type,
+    profile.include_etfs,
+  ]);
 
   const handleSuggest = () => {
     onRunSuggest();
@@ -188,11 +202,42 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
 
   const handleSaveAlerts = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAlertsSaving(true);
     setAlertsMsg(null);
+    const parsedScoreDrop = Number(scoreDropInput);
+    const parsedCooldown = Number(cooldownInput);
+    if (
+      scoreDropInput.trim() === '' ||
+      !Number.isFinite(parsedScoreDrop) ||
+      parsedScoreDrop < 1 ||
+      parsedScoreDrop > 100
+    ) {
+      setAlertsMsg({
+        type: 'error',
+        text: 'La chute de score minimale doit être comprise entre 1 et 100.',
+      });
+      return;
+    }
+    if (
+      cooldownInput.trim() === '' ||
+      !Number.isFinite(parsedCooldown) ||
+      parsedCooldown < 0
+    ) {
+      setAlertsMsg({
+        type: 'error',
+        text: 'Le cooldown doit être un nombre d’heures positif ou nul.',
+      });
+      return;
+    }
+    setAlertsSaving(true);
     try {
-      const updated = await api.updateAlerts(alerts);
+      const updated = await api.updateAlerts({
+        ...alerts,
+        score_drop_threshold: Math.round(parsedScoreDrop),
+        cooldown_hours: Math.round(parsedCooldown),
+      });
       setAlerts(updated);
+      setScoreDropInput(String(updated.score_drop_threshold));
+      setCooldownInput(String(updated.cooldown_hours));
       onProfileUpdated({ ...profile, alerts: updated });
       setAlertsMsg({ type: 'ok', text: 'Paramètres d’alertes enregistrés.' });
     } catch (err) {
@@ -207,13 +252,35 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
-    setProfileSaving(true);
     setProfileMsg(null);
+    const trimmedName = name.trim();
+    const trimmedStrategy = strategy.trim();
+    const parsedMaxPos = Number(maxPosPct);
+    if (!trimmedName || !trimmedStrategy) {
+      setProfileMsg({
+        type: 'error',
+        text: 'Le nom et la stratégie ne peuvent pas être vides.',
+      });
+      return;
+    }
+    if (
+      maxPosPct.trim() === '' ||
+      !Number.isFinite(parsedMaxPos) ||
+      parsedMaxPos < 1 ||
+      parsedMaxPos > 100
+    ) {
+      setProfileMsg({
+        type: 'error',
+        text: 'L’exposition maximale par ligne doit être comprise entre 1 % et 100 %.',
+      });
+      return;
+    }
+    setProfileSaving(true);
     try {
       const updated = await api.updateProfile({
-        name: name.trim(),
-        strategy: strategy.trim(),
-        max_position_pct: Number(maxPosPct),
+        name: trimmedName,
+        strategy: trimmedStrategy,
+        max_position_pct: parsedMaxPos,
         base_currency: baseCurrency.trim() || null,
         account_type: accountType,
         include_etfs: includeEtfs,
@@ -300,6 +367,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                 tabIndex={0}
                 onClick={() => onSelectSymbol(idea.symbol)}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     onSelectSymbol(idea.symbol);
@@ -396,6 +464,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                   tabIndex={0}
                   onClick={() => onSelectSymbol(rec.symbol)}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       onSelectSymbol(rec.symbol);
@@ -517,12 +586,11 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               </label>
               <input
                 type="number"
+                required
                 min={1}
                 max={100}
-                value={alerts.score_drop_threshold}
-                onChange={(e) =>
-                  setAlerts({ ...alerts, score_drop_threshold: Number(e.target.value) })
-                }
+                value={scoreDropInput}
+                onChange={(e) => setScoreDropInput(e.target.value)}
                 className="input-surface w-full px-3 py-2 text-sm tabular-nums"
               />
             </div>
@@ -532,11 +600,10 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               </label>
               <input
                 type="number"
+                required
                 min={0}
-                value={alerts.cooldown_hours}
-                onChange={(e) =>
-                  setAlerts({ ...alerts, cooldown_hours: Number(e.target.value) })
-                }
+                value={cooldownInput}
+                onChange={(e) => setCooldownInput(e.target.value)}
                 className="input-surface w-full px-3 py-2 text-sm tabular-nums"
               />
             </div>
@@ -603,6 +670,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               </label>
               <input
                 type="number"
+                required
                 min={1}
                 max={100}
                 step="0.5"

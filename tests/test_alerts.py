@@ -548,7 +548,7 @@ def test_compute_profile_weights_returns_empty_on_mixed_currencies_when_valuate_
     def _boom(*_args: object, **_kwargs: object) -> object:
         raise RuntimeError("FX provider indisponible")
 
-    monkeypatch.setattr("portfolio_tracker.alerts.valuate_portfolio", _boom)
+    monkeypatch.setattr("portfolio_tracker.alerts.valuate_snapshot", _boom)
 
     with caplog.at_level("WARNING"):
         weights = compute_profile_weights(
@@ -587,3 +587,82 @@ def test_compute_profile_weights_returns_empty_when_held_position_missing_or_unp
             == {}
         )
     assert "MSFT" in caplog.text
+
+
+def test_compute_profile_weights_ignores_unpriced_watchlist_positions() -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+            PortfolioPosition(symbol="WATCHME", shares=0.0),
+        ],
+        cash=0.0,
+    ).model_copy(update={"base_currency": "EUR"})
+    aapl_entry = _make_entry("AAPL", price=200.0, currency="USD")
+    mc_entry = _make_entry("MC.PA", price=500.0, currency="EUR")
+    calls: list[str] = []
+
+    class _FxOnlyProvider:
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            _ = force_refresh
+            calls.append(symbol)
+            if symbol == "USDEUR=X":
+                return StockData(symbol="USDEUR=X", name="USD/EUR", currency="EUR", price=0.9)
+            raise RuntimeError(f"Ne devrait pas être appelé pour {symbol}")
+
+    weights = compute_profile_weights(
+        profile,
+        {"AAPL": aapl_entry, "MC.PA": mc_entry},
+        market_data=_FxOnlyProvider(),
+    )
+    assert "WATCHME" not in calls
+    assert set(weights.keys()) == {"AAPL", "MC.PA"}
+    assert abs(sum(weights.values()) - 100.0) < 0.01
+
+
+def test_rebalance_sell_alert_not_suppressed_by_overweight_cooldown() -> None:
+    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
+    overweight_alert = StockAlert(
+        symbol="AAPL",
+        kind="REBALANCE",
+        title="Position surpondérée (35.0%)",
+        detail="Poids de 35.0% supérieur à la limite de 25.0%.",
+    )
+    sell_alert = StockAlert(
+        symbol="AAPL",
+        kind="REBALANCE",
+        title="Passage à VENDRE",
+        detail="Verdict passé de CONSERVER à VENDRE (30/100).",
+    )
+
+    first, state = filter_alerts_by_cooldown(
+        [overweight_alert],
+        state={},
+        cooldown_hours=168,
+        now=now,
+    )
+    assert [a.title for a in first] == ["Position surpondérée (35.0%)"]
+
+    second, _state2 = filter_alerts_by_cooldown(
+        [overweight_alert, sell_alert],
+        state=state,
+        cooldown_hours=168,
+        now=now + timedelta(hours=24),
+    )
+    assert [a.title for a in second] == ["Passage à VENDRE"]
+
+
+def test_compute_profile_weights_returns_empty_on_missing_currency_with_known_currency() -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+            PortfolioPosition(symbol="NOCURR", shares=2.0),
+        ],
+        cash=0.0,
+    ).model_copy(update={"base_currency": "EUR"})
+    mc_entry = _make_entry("MC.PA", price=500.0, currency="EUR")
+    noc_base = _make_entry("NOCURR", price=100.0, currency="EUR")
+    noc_entry = noc_base.model_copy(
+        update={"stock": noc_base.stock.model_copy(update={"currency": None})}
+    )
+    assert compute_profile_weights(profile, {"MC.PA": mc_entry, "NOCURR": noc_entry}) == {}

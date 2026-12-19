@@ -45,7 +45,7 @@ export interface TreemapRect {
 }
 
 export const ALLOCATION_DIMENSIONS: ReadonlyArray<{ id: AllocationDimension; label: string }> = [
-  { id: 'symbol', label: 'Actions' },
+  { id: 'symbol', label: 'Positions' },
   { id: 'sector', label: 'Secteurs' },
   { id: 'country', label: 'Pays' },
   { id: 'quote_type', label: 'Type' },

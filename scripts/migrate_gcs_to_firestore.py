@@ -61,6 +61,9 @@ class MigrationSummary:
     catalog_entries_migrated: int
     alert_states_migrated: int
     dry_run: bool
+    profiles_skipped: int = 0
+    catalog_entries_skipped: int = 0
+    alert_states_skipped: int = 0
 
 
 def migrate_gcs_to_firestore(
@@ -72,28 +75,44 @@ def migrate_gcs_to_firestore(
     fs_catalog_store: FirestoreCatalogStore,
     fs_alert_store: FirestoreAlertStateStore,
     dry_run: bool = False,
+    overwrite: bool = False,
 ) -> MigrationSummary:
     """Lit les profils, le catalogue et les états d'alertes depuis GCS puis les écrit dans Firestore."""
     config, _ = gcs_portfolio_store.load_preferences()
     profiles_count = 0
+    profiles_skipped = 0
     alert_states_count = 0
+    alert_states_skipped = 0
 
     for profile in config.profiles:
-        profiles_count += 1
-        if not dry_run:
-            fs_portfolio_store.save_profile(profile)
+        profile_exists = not overwrite and fs_portfolio_store.get_profile(profile.id) is not None
+        if profile_exists:
+            profiles_skipped += 1
+        else:
+            profiles_count += 1
+            if not dry_run:
+                fs_portfolio_store.save_profile(profile)
 
         alert_state = gcs_alert_store.load_state(profile.id)
         if alert_state:
-            alert_states_count += 1
-            if not dry_run:
-                fs_alert_store.save_state(profile.id, alert_state)
+            alert_exists = not overwrite and bool(fs_alert_store.load_state(profile.id))
+            if alert_exists:
+                alert_states_skipped += 1
+            else:
+                alert_states_count += 1
+                if not dry_run:
+                    fs_alert_store.save_state(profile.id, alert_state)
 
     catalog_symbols = sorted(gcs_catalog_store.list_symbols())
     catalog_count = 0
+    catalog_skipped = 0
     for symbol in catalog_symbols:
         entry = gcs_catalog_store.get_entry(symbol)
         if entry is None:
+            continue
+        entry_exists = not overwrite and fs_catalog_store.get_entry(symbol) is not None
+        if entry_exists:
+            catalog_skipped += 1
             continue
         catalog_count += 1
         if not dry_run:
@@ -104,6 +123,9 @@ def migrate_gcs_to_firestore(
         catalog_entries_migrated=catalog_count,
         alert_states_migrated=alert_states_count,
         dry_run=dry_run,
+        profiles_skipped=profiles_skipped,
+        catalog_entries_skipped=catalog_skipped,
+        alert_states_skipped=alert_states_skipped,
     )
 
 
@@ -147,6 +169,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Lit et valide les données GCS sans rien écrire dans Firestore.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Écrase les documents Firestore déjà existants (par défaut ils sont ignorés).",
     )
     return parser
 
@@ -193,15 +220,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         fs_catalog_store=fs_catalog_store,
         fs_alert_store=fs_alert_store,
         dry_run=bool(args.dry_run),
+        overwrite=bool(args.overwrite),
     )
 
     mode = "DRY-RUN" if summary.dry_run else "MIGRATION TERMINÉE"
+    skipped_suffix = ""
+    if (
+        summary.profiles_skipped
+        or summary.catalog_entries_skipped
+        or summary.alert_states_skipped
+    ):
+        skipped_suffix = (
+            f" | ignorés (déjà présents) : "
+            f"{summary.profiles_skipped} profil(s), "
+            f"{summary.catalog_entries_skipped} titre(s) catalogue, "
+            f"{summary.alert_states_skipped} état(s) d'alerte"
+        )
     print(
         f"[{mode}] gs://{args.bucket}/{args.gcs_object} -> Firestore "
         f"(projet={project_id or 'ADC'}) : "
         f"{summary.profiles_migrated} profil(s), "
         f"{summary.catalog_entries_migrated} titre(s) catalogue, "
-        f"{summary.alert_states_migrated} état(s) d'alerte."
+        f"{summary.alert_states_migrated} état(s) d'alerte{skipped_suffix}."
     )
     return 0
 

@@ -161,26 +161,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const rebalanceAlerts = alerts.filter((a) => a.kind === 'REBALANCE');
   const watchAlerts = alerts.filter((a) => a.kind === 'WATCH');
 
-  const kpiSummary = useMemo(() => {
-    if (!portfolio) return null;
-    const totalPositions = portfolio.positions.length;
-    const stockPositions = portfolio.positions.filter((p) => p.quote_type !== 'ETF');
-    const etfPositions = portfolio.positions.filter((p) => p.quote_type === 'ETF');
-    const stocksValue = stockPositions.reduce((sum, p) => sum + (p.market_value ?? 0), 0);
-    const etfValue = etfPositions.reduce((sum, p) => sum + (p.market_value ?? 0), 0);
-    const totalValue = portfolio.total_value;
-    const stocksPct = totalValue > 0 ? (stocksValue / totalValue) * 100 : 0;
-    const etfPct = totalValue > 0 ? (etfValue / totalValue) * 100 : 0;
-    return {
-      totalPositions,
-      stocksCount: stockPositions.length,
-      stocksValue,
-      stocksPct,
-      etfCount: etfPositions.length,
-      etfValue,
-      etfPct,
-    };
-  }, [portfolio]);
+  const totalPositions = portfolio?.positions.length ?? 0;
 
   const filteredPositions = useMemo(() => {
     if (!portfolio) return [];
@@ -358,52 +339,23 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         </section>
       )}
 
-      {/* KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="card-surface p-5">
+      {/* KPI compact : valeur totale */}
+      <div className="card-surface px-4 py-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <div className="flex flex-wrap items-baseline gap-2.5">
           <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
             Valeur totale
           </span>
-          <p className="mt-1.5 text-2xl font-bold tabular-nums">
+          <p className="text-xl sm:text-2xl font-bold tabular-nums leading-none">
             {portfolio ? formatMoney(portfolio.total_value, currency) : '—'}
           </p>
-          {portfolio && kpiSummary && (
-            <p className="mt-1 text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
-              {kpiSummary.totalPositions}{' '}
-              {kpiSummary.totalPositions <= 1 ? 'position' : 'positions'}
-              {portfolio.cash > 0 &&
-                ` · dont ${formatMoney(portfolio.cash, currency)} en liquidités`}
-            </p>
-          )}
         </div>
-        <div className="card-surface p-5">
-          <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Actions (hors ETF)
-          </span>
-          <p className="mt-1.5 text-2xl font-bold tabular-nums">
-            {kpiSummary ? formatMoney(kpiSummary.stocksValue, currency) : '—'}
+        {portfolio && (
+          <p className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
+            {totalPositions} {totalPositions <= 1 ? 'position' : 'positions'}
+            {portfolio.cash > 0 &&
+              ` · dont ${formatMoney(portfolio.cash, currency)} en liquidités`}
           </p>
-          {kpiSummary && (
-            <p className="mt-1 text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
-              {WEIGHT_PCT_FORMATTER.format(kpiSummary.stocksPct)}&nbsp;% du total ·{' '}
-              {kpiSummary.stocksCount} {kpiSummary.stocksCount <= 1 ? 'ligne' : 'lignes'}
-            </p>
-          )}
-        </div>
-        <div className="card-surface p-5">
-          <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            ETF
-          </span>
-          <p className="mt-1.5 text-2xl font-bold tabular-nums">
-            {kpiSummary ? formatMoney(kpiSummary.etfValue, currency) : '—'}
-          </p>
-          {kpiSummary && (
-            <p className="mt-1 text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
-              {WEIGHT_PCT_FORMATTER.format(kpiSummary.etfPct)}&nbsp;% du total ·{' '}
-              {kpiSummary.etfCount} {kpiSummary.etfCount <= 1 ? 'ligne' : 'lignes'}
-            </p>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Graphique de répartition */}

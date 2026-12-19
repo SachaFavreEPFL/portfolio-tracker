@@ -91,13 +91,13 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
     setLoading(true);
     try {
       await api.logout();
-      onLoggedOut();
     } catch (err) {
       setError(
         err instanceof ApiError ? err.message : 'Erreur lors de la déconnexion.',
       );
     } finally {
       setLoading(false);
+      onLoggedOut();
     }
   };
 
@@ -126,6 +126,12 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
               Déconnexion
             </button>
           </div>
+
+          {error && (
+            <div className="rounded-xl bg-[#EF4444]/15 border border-[#EF4444]/30 px-3 py-2 text-xs text-[#EF4444]">
+              {error}
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-200 dark:border-white/[0.08] text-sm">
             <div>

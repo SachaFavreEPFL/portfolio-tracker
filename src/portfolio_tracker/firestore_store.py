@@ -15,6 +15,7 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from portfolio_tracker.contracts import (
+    MAX_POSITION_SHARES,
     AccountType,
     AlertSettings,
     AlertStateStore,
@@ -669,10 +670,16 @@ class FirestorePortfolioStore(_BaseFirestoreStore, PortfolioStore):
             updated_existing = False
             for pos in current.snapshot.positions:
                 if pos.symbol == normalized_symbol:
+                    new_shares = pos.shares + qty
+                    if new_shares > MAX_POSITION_SHARES:
+                        raise ValueError(
+                            f"Quantité maximale dépassée pour {normalized_symbol} "
+                            f"(plafond : {MAX_POSITION_SHARES})."
+                        )
                     new_positions.append(
                         PortfolioPosition(
                             symbol=pos.symbol,
-                            shares=pos.shares + qty,
+                            shares=new_shares,
                             avg_cost=pos.avg_cost,
                         )
                     )

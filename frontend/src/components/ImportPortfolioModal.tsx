@@ -225,10 +225,12 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileReadSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
-    // Réinitialise l'état à chaque ouverture
+    // Réinitialise l'état à chaque ouverture et invalide toute lecture de fichier en vol
+    fileReadSeqRef.current += 1;
     setStep('select');
     setMode('merge');
     setFile(null);
@@ -255,6 +257,11 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && step !== 'analyzing' && !committing) {
+        if (editingRowId !== null) {
+          setEditingRowId(null);
+          setSearchQuery('');
+          return;
+        }
         if (step === 'result') {
           onImported();
           onClose();
@@ -265,7 +272,7 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, step, committing, onClose, onImported]);
+  }, [open, step, committing, editingRowId, onClose, onImported]);
 
   const existingSharesBySymbol = useMemo(() => {
     const map = new Map<string, number>();
@@ -357,6 +364,7 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
   const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const selected = event.target.files?.[0];
     if (!selected) return;
+    const seq = ++fileReadSeqRef.current;
     setError(null);
 
     if (!isAllowedMimeType(selected.type)) {
@@ -379,11 +387,13 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
 
     try {
       const { dataUrl, base64 } = await readFileAsBase64(selected);
+      if (seq !== fileReadSeqRef.current) return;
       setFile(selected);
       setMimeType(selected.type);
       setPreviewUrl(dataUrl);
       setImageBase64(base64);
     } catch (err) {
+      if (seq !== fileReadSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Erreur de lecture du fichier.');
     }
   };
@@ -1062,7 +1072,7 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
                 disabled={
                   committing ||
                   diffSummary.exceedsMax ||
-                  (mode === 'merge' && diffSummary.aggregated.size === 0)
+                  diffSummary.aggregated.size === 0
                 }
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[#6366F1] hover:bg-[#5558E6] text-white transition-colors disabled:opacity-50"
               >

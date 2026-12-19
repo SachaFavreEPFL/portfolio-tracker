@@ -394,7 +394,7 @@ def test_commit_rejects_more_than_max_positions(tmp_path: Path) -> None:
         "/api/portfolio/import/commit",
         json={"mode": "merge", "positions": too_many},
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 422
     assert store.save_calls == []
 
 
@@ -552,3 +552,46 @@ def test_preview_request_enforces_pydantic_base64_max_length() -> None:
             image_base64="a" * (MAX_IMPORT_BASE64_REQUEST_LENGTH + 1),
             mime_type="image/png",
         )
+
+
+def test_preview_returns_503_when_extractor_init_fails_and_hides_raw_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "portfolio_tracker.web.GeminiScreenshotExtractor",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("clé absente")),
+    )
+    prof = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[prof]))
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        api_usage_store=InMemoryApiUsageStore(),
+        market_data=_FakeMarketData(),
+        evaluator=_FakeEvaluator(),
+        screenshot_extractor=None,
+        pwa_session_secret=_SESSION_SECRET,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    client.cookies.set(PWA_SESSION_COOKIE_NAME, _sign_session_token(prof.id, _SESSION_SECRET))
+    resp = client.post(
+        "/api/portfolio/import/preview",
+        json={"image_base64": _VALID_PNG_B64, "mime_type": "image/png"},
+    )
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Service d'extraction indisponible."
+
+    # Une exception interne inattendue ne doit jamais fuiter au client.
+    raw_secret_extractor = _FakeScreenshotExtractor(
+        extract_error=RuntimeError("internal stack /etc/secret boom")
+    )
+    client2, _store2, _cat2, _usage2 = _auth_client(tmp_path, extractor=raw_secret_extractor)
+    resp2 = client2.post(
+        "/api/portfolio/import/preview",
+        json={"image_base64": _VALID_PNG_B64, "mime_type": "image/png"},
+    )
+    assert resp2.status_code == 502
+    assert "/etc/secret" not in resp2.json()["detail"]
+    assert resp2.json()["detail"] == "Impossible d'analyser la capture d'écran."

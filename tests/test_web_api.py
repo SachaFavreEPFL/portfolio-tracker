@@ -3683,6 +3683,9 @@ def test_api_positions_buy_and_sell_reject_quantity_above_max(
     too_large = MAX_POSITION_SHARES + 1.0
     assert client.post("/api/positions/buy", json={"symbol": "AAPL", "quantity": too_large}).status_code == 422
     assert client.post("/api/positions/sell", json={"symbol": "AAPL", "quantity": too_large}).status_code == 422
+    # Le cumul (10 + MAX_POSITION_SHARES) dépasse MAX_POSITION_SHARES -> HTTP 400 (pas 500).
+    overflow_resp = client.post("/api/positions/buy", json={"symbol": "AAPL", "quantity": MAX_POSITION_SHARES})
+    assert overflow_resp.status_code == 400
     assert store.save_calls == 0
 
 
@@ -4463,6 +4466,14 @@ def test_api_advisory_fails_closed_when_lock_acquire_errors(
     resp = client.post("/api/suggest")
     assert resp.status_code == 503
     assert called is False
+
+
+def test_verify_session_token_rejects_non_ascii_without_error() -> None:
+    from portfolio_tracker._web_security import _verify_session_token
+
+    secret = "a" * 32
+    assert _verify_session_token("é.abc", secret) is None
+    assert _verify_session_token("abc.é", secret) is None
 
 
 

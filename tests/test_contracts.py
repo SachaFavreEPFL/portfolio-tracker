@@ -751,7 +751,7 @@ def test_portfolio_profile_account_type_defaults_and_validation() -> None:
 
 
 def test_portfolio_profile_id_rejects_path_traversal_characters() -> None:
-    for invalid_id in ("/", "alice/bob", "/alice", "..", "../alice", "alice..bob"):
+    for invalid_id in ("/", "alice/bob", "/alice", "..", "../alice", "alice..bob", ".hidden", "mon profil", "a" * 65):
         with pytest.raises(ValidationError):
             PortfolioProfile(
                 id=invalid_id,

@@ -13,6 +13,7 @@ MAX_BASE_CURRENCY_LENGTH = 10
 MAX_POSITION_SHARES = 1_000_000_000.0
 MAX_POSITION_AVG_COST = 1_000_000_000.0
 MAX_PORTFOLIO_CASH = 1_000_000_000.0
+PROFILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
 MAX_PORTFOLIO_POSITIONS = 200
 MAX_CATALOG_ENTRIES = 500
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
@@ -495,9 +496,9 @@ class PortfolioProfile(BaseModel):
     @field_validator("id", mode="after")
     @classmethod
     def _validate_profile_id_safety(cls, value: str) -> str:
-        if "/" in value or ".." in value:
+        if ".." in value or PROFILE_ID_PATTERN.fullmatch(value) is None:
             raise ValueError(
-                f"Identifiant de profil invalide (caractères interdits '/' ou '..') : {value!r}."
+                f"Identifiant de profil invalide (format attendu : alphanumérique, '.', '_' ou '-', max 64 caractères) : {value!r}."
             )
         return value
 
@@ -1111,7 +1112,7 @@ class ImportCommitRequest(BaseModel):
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     mode: ImportMode
-    positions: list[ImportCommitItem]
+    positions: list[ImportCommitItem] = Field(max_length=MAX_PORTFOLIO_POSITIONS)
 
     @model_validator(mode="after")
     def _validate_unique_symbols(self) -> Self:

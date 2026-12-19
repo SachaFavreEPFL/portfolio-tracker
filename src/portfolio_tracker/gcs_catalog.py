@@ -32,6 +32,7 @@ from portfolio_tracker.gcs_store import (
     PreconditionFailed,
     _build_default_storage_client,
     _call_gcs_with_timeout,
+    _parse_blob_generation,
     _reject_non_finite_json_constant,
     _require_non_empty_name,
 )
@@ -279,7 +280,7 @@ class JsonCatalogStore(StockCatalogStore):
         return symbols
 
 
-def _resolve_blob_generation(blob: Any) -> int | None:
+def _resolve_blob_generation(blob: Any, *, uri: str) -> int | None:
     """Lit la génération courante d'un blob GCS (0 si absent, None si mock sans reload)."""
     if not hasattr(blob, "reload"):
         return None
@@ -287,10 +288,7 @@ def _resolve_blob_generation(blob: Any) -> int | None:
         _call_gcs_with_timeout(blob.reload)
     except NotFound:
         return 0
-    raw_gen = getattr(blob, "generation", None)
-    if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0:
-        return raw_gen
-    return None
+    return _parse_blob_generation(getattr(blob, "generation", None), uri=uri)
 
 
 class GcsCatalogStore(StockCatalogStore):
@@ -381,7 +379,7 @@ class GcsCatalogStore(StockCatalogStore):
         for attempt in range(max_attempts):
             blob = self._get_blob(object_name)
             try:
-                generation = _resolve_blob_generation(blob)
+                generation = _resolve_blob_generation(blob, uri=uri)
             except GcsStoreError:
                 raise
             except GoogleAPIError as exc:
@@ -436,13 +434,7 @@ class GcsCatalogStore(StockCatalogStore):
             try:
                 if hasattr(blob, "reload"):
                     _call_gcs_with_timeout(blob.reload)
-                    raw_gen = getattr(blob, "generation", None)
-                    if (
-                        isinstance(raw_gen, int)
-                        and not isinstance(raw_gen, bool)
-                        and raw_gen >= 0
-                    ):
-                        generation = raw_gen
+                    generation = _parse_blob_generation(getattr(blob, "generation", None), uri=uri)
                 download_kwargs: dict[str, Any] = {"encoding": "utf-8"}
                 if generation is not None:
                     download_kwargs["if_generation_match"] = generation
@@ -516,13 +508,7 @@ class GcsCatalogStore(StockCatalogStore):
             try:
                 if hasattr(blob, "reload"):
                     _call_gcs_with_timeout(blob.reload)
-                    raw_gen = getattr(blob, "generation", None)
-                    if (
-                        isinstance(raw_gen, int)
-                        and not isinstance(raw_gen, bool)
-                        and raw_gen >= 0
-                    ):
-                        generation = raw_gen
+                    generation = _parse_blob_generation(getattr(blob, "generation", None), uri=uri)
                 download_kwargs: dict[str, Any] = {"encoding": "utf-8"}
                 if generation is not None:
                     download_kwargs["if_generation_match"] = generation

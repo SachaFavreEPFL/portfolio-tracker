@@ -20,6 +20,7 @@ from portfolio_tracker.contracts import (
     CatalogEntry,
     MarketDataProvider,
     PortfolioProfile,
+    PortfolioSnapshot,
     StockAlert,
     StockData,
 )
@@ -40,7 +41,7 @@ from portfolio_tracker.gcs_store import (
 from portfolio_tracker.json_store import JsonStoreError
 from portfolio_tracker.portfolio_math import (
     normalize_price_and_currency,
-    valuate_portfolio,
+    valuate_snapshot,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,9 +90,24 @@ def _resolve_default_alerts_state_dir() -> Path:
     return Path.cwd() / "data" / "alerts" / "state"
 
 
-def alert_cooldown_key(symbol: str, kind: AlertKind) -> str:
+def alert_cooldown_key(symbol: str, kind: AlertKind, *, reason: str | None = None) -> str:
     """Retourne la clé canonique de cooldown pour un couple (symbole, type d'alerte)."""
-    return f"{symbol.strip().upper()}:{kind}"
+    base = f"{symbol.strip().upper()}:{kind}"
+    if reason:
+        return f"{base}:{reason}"
+    return base
+
+
+def _alert_cooldown_reason(alert: StockAlert) -> str | None:
+    """Distingue les causes de REBALANCE pour qu'un passage à VENDRE ne soit pas masqué."""
+    if alert.kind != "REBALANCE":
+        return None
+    has_sell = "VENDRE" in alert.title
+    if alert.title.startswith("Rééquilibrage recommandé"):
+        return "OVERWEIGHT_SELL"
+    if has_sell:
+        return "SELL"
+    return "OVERWEIGHT"
 
 
 class _CatalogFallbackMarketDataProvider:
@@ -118,11 +134,22 @@ def compute_profile_weights(
     market_data: MarketDataProvider | None = None,
 ) -> dict[str, float]:
     """Calcule de façon déterministe le poids (%) de chaque position détenue depuis le catalogue."""
-    has_held_positions = any(position.shares > 0 for position in profile.snapshot.positions)
-    if market_data is not None and has_held_positions:
+    held_positions = [position for position in profile.snapshot.positions if position.shares > 0]
+    if market_data is not None and held_positions:
         provider = _CatalogFallbackMarketDataProvider(current_entries, market_data)
+        held_snapshot = PortfolioSnapshot(
+            updated_at=profile.snapshot.updated_at,
+            positions=held_positions,
+            cash=profile.snapshot.cash,
+        )
         try:
-            valuation = valuate_portfolio(profile, provider)
+            valuation = valuate_snapshot(
+                held_snapshot,
+                provider,
+                profile_id=profile.id,
+                max_position_pct=profile.max_position_pct,
+                base_currency=profile.base_currency,
+            )
         except Exception as exc:
             logger.warning(
                 "Impossible de valoriser le portefeuille '%s' avec conversion FX : %s. "
@@ -141,6 +168,7 @@ def compute_profile_weights(
 
     market_values: dict[str, float] = {}
     currencies: set[str] = set()
+    missing_currency_symbols: list[str] = []
     for position in profile.snapshot.positions:
         if position.shares <= 0:
             continue
@@ -167,6 +195,8 @@ def compute_profile_weights(
         )
         if normalized_currency:
             currencies.add(normalized_currency.upper())
+        else:
+            missing_currency_symbols.append(position.symbol)
         market_values[position.symbol] = position.shares * normalized_price
 
     # Sans conversion FX, refuser de mélanger plusieurs devises (positions entre elles
@@ -179,6 +209,14 @@ def compute_profile_weights(
         )
         return {}
     normalized_base = profile.base_currency.strip().upper() if profile.base_currency else None
+    if missing_currency_symbols and (currencies or (profile.snapshot.cash > 0 and normalized_base)):
+        logger.warning(
+            "Calcul de poids sans conversion FX ignoré pour '%s' : "
+            "devise manquante pour %s.",
+            profile.id,
+            ", ".join(sorted(missing_currency_symbols)),
+        )
+        return {}
     if profile.snapshot.cash > 0 and normalized_base and currencies and currencies != {normalized_base}:
         logger.warning(
             "Calcul de poids sans conversion FX ignoré pour '%s' : "
@@ -392,7 +430,7 @@ def filter_alerts_by_cooldown(
     triggered: list[StockAlert] = []
 
     for alert in alerts:
-        key = alert_cooldown_key(alert.symbol, alert.kind)
+        key = alert_cooldown_key(alert.symbol, alert.kind, reason=_alert_cooldown_reason(alert))
         last_sent = updated_state.get(key)
         if cooldown_hours > 0 and last_sent is not None:
             if (now_utc - last_sent) < cooldown_delta:

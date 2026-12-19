@@ -68,8 +68,12 @@ function loadAdvisoryFromSession(profileId: string): StoredAdvisoryState {
 
 export const App: React.FC = () => {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
-    const saved = window.localStorage.getItem('pt_theme');
-    return saved ? saved === 'dark' : true;
+    try {
+      const saved = window.localStorage.getItem('pt_theme');
+      return saved ? saved === 'dark' : true;
+    } catch {
+      return true;
+    }
   });
 
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -104,10 +108,13 @@ export const App: React.FC = () => {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add('dark');
-      window.localStorage.setItem('pt_theme', 'dark');
     } else {
       root.classList.remove('dark');
-      window.localStorage.setItem('pt_theme', 'light');
+    }
+    try {
+      window.localStorage.setItem('pt_theme', darkMode ? 'dark' : 'light');
+    } catch {
+      // Stockage local indisponible (WebView restreinte ou quota dépassé)
     }
   }, [darkMode]);
 
@@ -202,15 +209,22 @@ export const App: React.FC = () => {
       setAdviseError('Un diagnostic est déjà en cours. Patientez quelques instants.');
       return;
     }
+    const trimmed = adviseBudgetInput.trim();
+    let parsedBudget: number | null = null;
+    if (trimmed) {
+      const normalized = trimmed.replace(',', '.');
+      const parsed = Number(normalized);
+      if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1_000_000_000) {
+        setAdviseError('Le budget doit être un nombre positif compris entre 0 et 1 000 000 000.');
+        return;
+      }
+      parsedBudget = parsed;
+    }
     adviseInFlightRef.current = true;
     setAdviseInFlightSince(Date.now());
     setAdviseError(null);
     try {
-      const trimmed = adviseBudgetInput.trim();
-      const parsed = trimmed ? Number(trimmed) : null;
-      const res = await api.advisePortfolio(
-        parsed != null && Number.isFinite(parsed) && parsed > 0 ? parsed : null,
-      );
+      const res = await api.advisePortfolio(parsedBudget);
       if (activeProfileIdRef.current !== reqProfileId) return;
       setAdvice(res);
       setAdviseInProgressRemote(false);

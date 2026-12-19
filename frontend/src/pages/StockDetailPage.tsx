@@ -306,8 +306,11 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     } else {
       searchRequestSeqRef.current += 1;
       evalRequestSeqRef.current += 1;
+      tradeRequestSeqRef.current += 1;
       setSearchLoading(false);
       setEvalLoading(false);
+      setTradeLoading(false);
+      setTradeMessage(null);
       setSymbolInput('');
       setSearchData(null);
       setSearchError(null);
@@ -577,7 +580,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading || searchLoading || !activeSymbol}
+            disabled={tradeLoading || searchLoading || !activeSymbol || (!searchData && !currentPosition && !isWatched)}
             onClick={() => handleTrade('buy')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#10B981] hover:bg-[#059669] text-white text-sm font-semibold transition-colors disabled:opacity-50"
           >
@@ -587,7 +590,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading || searchLoading || !activeSymbol}
+            disabled={tradeLoading || searchLoading || !activeSymbol || (!searchData && !currentPosition && !isWatched)}
             onClick={() => handleTrade('sell')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#EF4444]/15 hover:bg-[#EF4444]/25 text-[#EF4444] border border-[#EF4444]/30 text-sm font-semibold transition-colors disabled:opacity-50"
           >
@@ -597,7 +600,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading || searchLoading || !activeSymbol}
+            disabled={tradeLoading || searchLoading || !activeSymbol || (!searchData && !currentPosition && !isWatched)}
             onClick={() => handleTrade('watch')}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#3B82F6]/15 hover:bg-[#3B82F6]/25 text-[#3B82F6] border border-[#3B82F6]/30 text-sm font-semibold transition-colors disabled:opacity-50"
           >
@@ -607,7 +610,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
 
           <button
             type="button"
-            disabled={tradeLoading || searchLoading || !activeSymbol}
+            disabled={tradeLoading || searchLoading || !activeSymbol || (!searchData && !currentPosition && !isWatched)}
             onClick={() => handleTrade('remove')}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 dark:border-white/[0.1] text-slate-600 dark:text-[#94A3B8] hover:text-[#EF4444] text-sm font-medium transition-colors disabled:opacity-50"
           >

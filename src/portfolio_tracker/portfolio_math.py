@@ -143,7 +143,10 @@ def valuate_snapshot(
     for position in snapshot.positions:
         stock = provider.get(position.symbol, force_refresh=force_refresh)
         raw_price = stock.price
-        if raw_price is None or not math.isfinite(raw_price) or raw_price < 0:
+        if raw_price is None or not math.isfinite(raw_price) or raw_price <= 0:
+            if position.shares <= 0:
+                fetched_positions.append((position.symbol, position.shares, 0.0, None))
+                continue
             raise PortfolioMathError(
                 f"Cours indisponible ou invalide pour le symbole {position.symbol} : {raw_price!r}."
             )
@@ -163,21 +166,22 @@ def valuate_snapshot(
 
     for symbol, shares, price, currency in fetched_positions:
         converted_price = price
-        if (
-            shares > 0
-            and target_currency is not None
-            and currency is not None
-            and currency != target_currency
-        ):
-            rate = _resolve_fx_rate(
-                currency,
-                target_currency,
-                provider=provider,
-                force_refresh=force_refresh,
-                normalized_fx_rates=normalized_fx_rates,
-                fx_cache=fx_cache,
-            )
-            converted_price = price * rate
+        if shares > 0 and target_currency is not None:
+            if currency is None:
+                raise PortfolioMathError(
+                    f"Devise manquante pour la position détenue {symbol} "
+                    f"(devise cible : {target_currency})."
+                )
+            if currency != target_currency:
+                rate = _resolve_fx_rate(
+                    currency,
+                    target_currency,
+                    provider=provider,
+                    force_refresh=force_refresh,
+                    normalized_fx_rates=normalized_fx_rates,
+                    fx_cache=fx_cache,
+                )
+                converted_price = price * rate
         market_value = shares * converted_price
         total_equity_value += market_value
         priced_positions.append((symbol, shares, converted_price, market_value))

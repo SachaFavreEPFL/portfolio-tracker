@@ -604,7 +604,7 @@ def _verify_session_token(
     now: float | None = None,
 ) -> str | None:
     """Vérifie la signature HMAC-SHA256 et l'expiration d'un jeton de session."""
-    if not token or not secret or "." not in token:
+    if not token or not secret or "." not in token or not token.isascii():
         return None
     payload_b64, _, sig_b64 = token.partition(".")
     if not payload_b64 or not sig_b64:

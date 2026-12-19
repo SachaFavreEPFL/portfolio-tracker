@@ -65,6 +65,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   const [showAllGroups, setShowAllGroups] = useState<boolean>(false);
 
   const treemapRef = useRef<HTMLDivElement | null>(null);
+  const legendItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [treemapWidth, setTreemapWidth] = useState<number>(560);
 
   const groups = useMemo(
@@ -77,9 +78,11 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     return computed > 0 ? computed : totalValue;
   }, [groups, totalValue]);
 
+  const effectiveActiveKey = activeKey ?? expandedKey;
+
   const activeGroup = useMemo(
-    () => (activeKey ? groups.find((g) => g.key === activeKey) ?? null : null),
-    [activeKey, groups]
+    () => (effectiveActiveKey ? groups.find((g) => g.key === effectiveActiveKey) ?? null : null),
+    [effectiveActiveKey, groups]
   );
 
   const isSymbolView = dimension === 'symbol';
@@ -93,10 +96,25 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     setShowAllGroups(false);
   };
 
-  const handleGroupClick = (group: AllocationGroup) => {
+  const handleGroupClick = (group: AllocationGroup, source: 'chart' | 'legend' = 'legend') => {
     if (group.key === 'CASH') return;
     if (isSymbolView) {
-      onSelectSymbol?.(group.key);
+      if (source === 'legend' && expandedKey === group.key) {
+        onSelectSymbol?.(group.key);
+        return;
+      }
+      setExpandedKey((prev) => {
+        const next = prev === group.key ? null : group.key;
+        if (next && source === 'chart') {
+          window.requestAnimationFrame(() => {
+            legendItemRefs.current.get(next)?.scrollIntoView({
+              behavior: 'smooth',
+              block: 'nearest',
+            });
+          });
+        }
+        return next;
+      });
       return;
     }
     if (group.members.length === 0) return;
@@ -178,17 +196,12 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
 
   return (
     <div className="card-surface p-5">
-      {/* En-tête : titre + badge plafond + toggle Donut / Treemap */}
+      {/* En-tête : titre + toggle Donut / Treemap */}
       <div className="flex items-center justify-between gap-3 mb-3">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
             Répartition du portefeuille
           </h2>
-          {isSymbolView && (
-            <span className="inline-flex items-center rounded-full bg-slate-100 dark:bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-slate-500 dark:text-[#94A3B8] tabular-nums">
-              Plafond pos. {maxPositionPct.toFixed(0)} %
-            </span>
-          )}
         </div>
 
         <div
@@ -280,8 +293,8 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                   className="text-slate-200/80 dark:text-white/[0.06]"
                 />
                 {donutSegments.map(({ group, dashLength, dashOffset }) => {
-                  const isActive = activeKey === group.key;
-                  const isDimmed = activeKey !== null && !isActive;
+                  const isActive = effectiveActiveKey === group.key;
+                  const isDimmed = effectiveActiveKey !== null && !isActive;
                   const isInteractive = group.key !== 'CASH';
                   return (
                     <circle
@@ -302,11 +315,11 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                       onMouseLeave={() => setActiveKey(null)}
                       onFocus={() => setActiveKey(group.key)}
                       onBlur={() => setActiveKey(null)}
-                      onClick={() => handleGroupClick(group)}
+                      onClick={() => handleGroupClick(group, 'chart')}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          handleGroupClick(group);
+                          handleGroupClick(group, 'chart');
                         }
                       }}
                       className={`transition-all duration-300 ease-out outline-none ${
@@ -356,8 +369,8 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                 const group = groupByKey.get(rect.key);
                 if (!group) return null;
 
-                const isActive = activeKey === group.key;
-                const isDimmed = activeKey !== null && !isActive;
+                const isActive = effectiveActiveKey === group.key;
+                const isDimmed = effectiveActiveKey !== null && !isActive;
                 const isInteractive = group.key !== 'CASH';
                 const inset = 2;
                 const innerW = Math.max(0, rect.width - inset * 2);
@@ -376,7 +389,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                     onMouseEnter={() => setActiveKey(group.key)}
                     onFocus={() => setActiveKey(group.key)}
                     onBlur={() => setActiveKey(null)}
-                    onClick={() => handleGroupClick(group)}
+                    onClick={() => handleGroupClick(group, 'chart')}
                     style={{
                       left: `${rect.x + inset}px`,
                       top: `${rect.y + inset}px`,
@@ -440,29 +453,39 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
             <div className={`space-y-1.5 ${legendScrollClass}`}>
             {groups.map((group) => {
               const isCash = group.key === 'CASH';
-              const isActive = activeKey === group.key;
-              const isExpanded = !isSymbolView && expandedKey === group.key;
+              const isSelected = expandedKey === group.key;
+              const isActive = effectiveActiveKey === group.key;
+              const isExpanded = !isCash && isSelected;
               const canExpand = !isSymbolView && !isCash && group.members.length > 0;
               const isOverweightRow = isSymbolView && group.isOverweight;
 
               return (
                 <div
                   key={group.key}
-                  className={`rounded-xl transition-colors duration-200 ${
-                    isActive
-                      ? 'bg-slate-100/90 dark:bg-white/[0.06]'
-                      : 'hover:bg-slate-100/70 dark:hover:bg-white/[0.04]'
+                  ref={(node) => {
+                    if (node) {
+                      legendItemRefs.current.set(group.key, node);
+                    } else {
+                      legendItemRefs.current.delete(group.key);
+                    }
+                  }}
+                  className={`rounded-xl transition-all duration-200 ${
+                    isSelected
+                      ? 'bg-[#6366F1]/10 dark:bg-[#6366F1]/15 ring-1 ring-[#6366F1]/40'
+                      : isActive
+                        ? 'bg-slate-100/90 dark:bg-white/[0.06]'
+                        : 'hover:bg-slate-100/70 dark:hover:bg-white/[0.04]'
                   }`}
                 >
                   <button
                     type="button"
                     disabled={isCash}
-                    aria-expanded={canExpand ? isExpanded : undefined}
+                    aria-expanded={canExpand || (isSymbolView && !isCash) ? isExpanded : undefined}
                     onMouseEnter={() => setActiveKey(group.key)}
                     onMouseLeave={() => setActiveKey(null)}
                     onFocus={() => setActiveKey(group.key)}
                     onBlur={() => setActiveKey(null)}
-                    onClick={() => handleGroupClick(group)}
+                    onClick={() => handleGroupClick(group, 'legend')}
                     className={`w-full text-left px-2.5 py-2 rounded-xl transition-colors ${
                       isCash ? 'cursor-default' : 'cursor-pointer'
                     }`}
@@ -523,11 +546,31 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                         style={{
                           width: `${Math.min(100, Math.max(1.5, group.weight_pct))}%`,
                           backgroundColor: group.color,
-                          opacity: activeKey !== null && !isActive ? 0.45 : 1,
+                          opacity: effectiveActiveKey !== null && !isActive ? 0.45 : 1,
                         }}
                       />
                     </div>
                   </button>
+
+                  {/* Action rapide lorsque la position est surlignée (vue Positions) */}
+                  {isSymbolView && !isCash && isSelected && (
+                    <div className="px-2.5 pb-2.5 pt-0.5">
+                      <div className="ml-4 pl-2.5 border-l border-[#6366F1]/40">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSymbol?.(group.key)}
+                          className="w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs font-medium text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors text-left cursor-pointer"
+                        >
+                          <span className="truncate">
+                            {group.sublabel || group.label}
+                          </span>
+                          <span className="shrink-0 font-semibold">
+                            Acheter / Vendre →
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Dépliage inline des positions membres (vues groupées) */}
                   {canExpand && isExpanded && (

@@ -491,21 +491,21 @@ def test_valuate_snapshot_empty_and_zero_total_value() -> None:
     assert empty_valuation.total_value == 0.0
     assert empty_valuation.lines == []
 
-    # Position valorisée à 0 et cash à 0 -> total_value == 0 -> weight_pct == 0.0
-    zero_price_snapshot = PortfolioSnapshot(
+    # Position à 0 action et cash à 0 -> total_value == 0 -> weight_pct == 0.0
+    zero_shares_snapshot = PortfolioSnapshot(
         updated_at=now,
-        positions=[PortfolioPosition(symbol="ZERO", shares=5.0)],
+        positions=[PortfolioPosition(symbol="WATCH", shares=0.0)],
         cash=0.0,
     )
-    zero_provider = _FakeMarketDataProvider({"ZERO": _make_stock("ZERO", 0.0)})
-    zero_valuation = valuate_snapshot(zero_price_snapshot, zero_provider, profile_id="zero")
+    watch_provider = _FakeMarketDataProvider({"WATCH": _make_stock("WATCH", 100.0)})
+    zero_valuation = valuate_snapshot(zero_shares_snapshot, watch_provider, profile_id="zero")
     assert zero_valuation.total_value == 0.0
     assert len(zero_valuation.lines) == 1
     assert zero_valuation.lines[0].weight_pct == 0.0
     assert zero_valuation.lines[0].exceeds_max_weight is False
 
 
-@pytest.mark.parametrize("bad_price", [None, -1.0])
+@pytest.mark.parametrize("bad_price", [None, 0.0, -1.0])
 def test_valuate_snapshot_raises_on_missing_or_negative_price(bad_price: float | None) -> None:
     now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
     snapshot = PortfolioSnapshot(
@@ -516,6 +516,55 @@ def test_valuate_snapshot_raises_on_missing_or_negative_price(bad_price: float |
 
     with pytest.raises(PortfolioMathError, match="BAD"):
         valuate_snapshot(snapshot, provider, profile_id="p1")
+
+
+def test_valuate_snapshot_handles_watchlist_missing_price() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        positions=[
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+            PortfolioPosition(symbol="WATCHNO", shares=0.0),
+        ],
+        cash=0.0,
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "MC.PA": _make_stock("MC.PA", 500.0, currency="EUR"),
+            "WATCHNO": _make_stock("WATCHNO", None, currency="USD"),
+        }
+    )
+    valuation = valuate_snapshot(
+        snapshot,
+        provider,
+        profile_id="p1",
+        base_currency="EUR",
+    )
+    by_sym = {line.symbol: line for line in valuation.lines}
+    assert valuation.currency == "EUR"
+    assert by_sym["MC.PA"].weight_pct == pytest.approx(100.0)
+    assert by_sym["WATCHNO"].price == 0.0
+    assert by_sym["WATCHNO"].weight_pct == 0.0
+
+
+def test_valuate_snapshot_raises_on_missing_currency_when_target_currency_known() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        positions=[
+            PortfolioPosition(symbol="MC.PA", shares=1.0),
+            PortfolioPosition(symbol="NOCURR", shares=2.0),
+        ],
+        cash=0.0,
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "MC.PA": _make_stock("MC.PA", 500.0, currency="EUR"),
+            "NOCURR": _make_stock("NOCURR", 100.0, currency=None),
+        }
+    )
+    with pytest.raises(PortfolioMathError, match="NOCURR"):
+        valuate_snapshot(snapshot, provider, profile_id="p1", base_currency="EUR")
 
 
 @pytest.mark.parametrize("non_finite_price", [math.nan, math.inf])
