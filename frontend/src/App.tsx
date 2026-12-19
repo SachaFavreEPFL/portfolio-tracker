@@ -263,6 +263,7 @@ export const App: React.FC = () => {
           ) : (
             <AdvisorySettingsPage
               profile={profile}
+              portfolio={portfolio}
               suggestions={suggestions}
               onSuggestionsChange={setSuggestions}
               advice={advice}

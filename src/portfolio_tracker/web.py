@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar, cast, runtime_checkable
 
 from fastapi import (
+    BackgroundTasks,
     Body,
     Depends,
     FastAPI,
@@ -2931,9 +2932,61 @@ def create_app(
             "watchlist": watchlist_out,
         }
 
+    def _schedule_position_refresh(
+        background_tasks: BackgroundTasks,
+        symbol: str,
+        *,
+        actor_id: str,
+        operation: str,
+    ) -> tuple[bool, bool]:
+        """Planifie en arrière-plan le refresh marché (CD 30 min) et l'évaluation initiale si nécessaires."""
+        existing = _get_catalog_entry_safe(symbol)
+        cooldown_seconds = resolve_market_refresh_cooldown_seconds()
+        market_refresh_queued = not _is_market_data_fresh(
+            existing,
+            now=datetime.now(UTC),
+            cooldown_seconds=cooldown_seconds,
+        )
+        evaluation_queued = existing is None or existing.evaluation is None
+        if not market_refresh_queued and not evaluation_queued:
+            return False, False
+
+        def _task() -> None:
+            catalog_entry: CatalogEntry | None = existing
+            if market_refresh_queued:
+                try:
+                    catalog_entry, _ = _ensure_symbol_market_data(
+                        symbol,
+                        actor_type="user",
+                        actor_id=actor_id,
+                        operation=operation,
+                        existing_entry=existing,
+                        has_existing_entry=True,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Impossible de rafraîchir les données marché pour %s (%s, %s) : %s",
+                        symbol,
+                        operation,
+                        type(exc).__name__,
+                        exc,
+                    )
+            if evaluation_queued:
+                _ensure_symbol_initial_evaluation(
+                    catalog_entry,
+                    symbol=symbol,
+                    actor_type="user",
+                    actor_id=actor_id,
+                    operation="position_add",
+                )
+
+        background_tasks.add_task(_task)
+        return market_refresh_queued, evaluation_queued
+
     @application.post("/api/positions/buy")
     def api_positions_buy(
         payload: _PositionTradeRequest,
+        background_tasks: BackgroundTasks,
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
         """Enregistre un achat de titre pour le profil authentifié."""
@@ -2977,42 +3030,19 @@ def create_app(
 
         _mutate_authenticated_profile(profile.id, _apply, action_label="api_buy")
         assert result_position is not None
-        catalog_entry: CatalogEntry | None = None
-        market_refreshed = False
-        market_warning: str | None = None
-        try:
-            catalog_entry, market_refreshed = _ensure_symbol_market_data(
-                symbol,
-                actor_type="user",
-                actor_id=profile.id,
-                operation="position_buy",
-            )
-        except Exception as exc:
-            market_warning = format_safe_symbol_error(exc)
-            logger.warning(
-                "Impossible de rafraîchir les données marché pour %s après achat (%s) : %s",
-                symbol,
-                type(exc).__name__,
-                exc,
-            )
-        evaluation_refreshed, evaluation_warning = _ensure_symbol_initial_evaluation(
-            catalog_entry,
-            symbol=symbol,
-            actor_type="user",
+        market_refresh_queued, evaluation_queued = _schedule_position_refresh(
+            background_tasks,
+            symbol,
             actor_id=profile.id,
-            operation="position_add",
+            operation="position_buy",
         )
         response_payload: dict[str, Any] = {
             "status": "ok",
             "message": f"Achat enregistré : +{quantity:g} {symbol}",
             "position": result_position.model_dump(mode="json"),
-            "market_refreshed": market_refreshed,
-            "evaluation_refreshed": evaluation_refreshed,
+            "market_refresh_queued": market_refresh_queued,
+            "evaluation_queued": evaluation_queued,
         }
-        if market_warning is not None:
-            response_payload["market_warning"] = market_warning
-        if evaluation_warning is not None:
-            response_payload["evaluation_warning"] = evaluation_warning
         return response_payload
 
     @application.post("/api/positions/sell")
@@ -3084,6 +3114,7 @@ def create_app(
     @application.post("/api/positions/watch")
     def api_positions_watch(
         payload: _WatchRequest,
+        background_tasks: BackgroundTasks,
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
         """Ajoute un titre à la watchlist du profil authentifié."""
@@ -3117,42 +3148,19 @@ def create_app(
 
         _mutate_authenticated_profile(profile.id, _apply, action_label="api_watch")
         assert result_position is not None
-        catalog_entry: CatalogEntry | None = None
-        market_refreshed = False
-        market_warning: str | None = None
-        try:
-            catalog_entry, market_refreshed = _ensure_symbol_market_data(
-                symbol,
-                actor_type="user",
-                actor_id=profile.id,
-                operation="position_watch",
-            )
-        except Exception as exc:
-            market_warning = format_safe_symbol_error(exc)
-            logger.warning(
-                "Impossible de rafraîchir les données marché pour %s après ajout watchlist (%s) : %s",
-                symbol,
-                type(exc).__name__,
-                exc,
-            )
-        evaluation_refreshed, evaluation_warning = _ensure_symbol_initial_evaluation(
-            catalog_entry,
-            symbol=symbol,
-            actor_type="user",
+        market_refresh_queued, evaluation_queued = _schedule_position_refresh(
+            background_tasks,
+            symbol,
             actor_id=profile.id,
-            operation="position_add",
+            operation="position_watch",
         )
         response_payload: dict[str, Any] = {
             "status": "ok",
             "message": f"{symbol} ajouté à la watchlist.",
             "position": result_position.model_dump(mode="json"),
-            "market_refreshed": market_refreshed,
-            "evaluation_refreshed": evaluation_refreshed,
+            "market_refresh_queued": market_refresh_queued,
+            "evaluation_queued": evaluation_queued,
         }
-        if market_warning is not None:
-            response_payload["market_warning"] = market_warning
-        if evaluation_warning is not None:
-            response_payload["evaluation_warning"] = evaluation_warning
         return response_payload
 
     @application.delete("/api/positions/{symbol}")
@@ -3417,6 +3425,35 @@ def create_app(
 
         return _run_with_ai_cooldown(profile.id, _run_eval)
 
+    def _ensure_portfolio_evaluated_for_advisory(profile: PortfolioProfile) -> None:
+        """Bloque suggest/advise si au moins une position détenue n'a pas encore d'évaluation."""
+        held_symbols = [
+            pos.symbol.strip().upper()
+            for pos in profile.snapshot.positions
+            if pos.shares >= ZERO_SHARES_EPSILON
+        ]
+        if not held_symbols:
+            return
+        missing: list[str] = []
+        seen: set[str] = set()
+        for sym in held_symbols:
+            if sym in seen:
+                continue
+            seen.add(sym)
+            entry = _get_catalog_entry_safe(sym)
+            if entry is None or entry.evaluation is None:
+                missing.append(sym)
+        if missing:
+            preview = ", ".join(missing[:5])
+            suffix = f" (+{len(missing) - 5} autre(s))" if len(missing) > 5 else ""
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Portefeuille en cours d'évaluation : veuillez attendre ou lancer "
+                    f"l'évaluation des positions suivantes ({preview}{suffix}) avant d'utiliser cet outil."
+                ),
+            )
+
     @application.post("/api/suggest")
     def api_suggest(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
@@ -3434,6 +3471,7 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Suggestions indisponibles : fournisseur Gemini non configuré.",
             )
+        _ensure_portfolio_evaluated_for_advisory(profile)
 
         def _run_suggest() -> dict[str, Any]:
             held_contexts, watchlist_contexts = _build_api_advice_context(
@@ -3484,6 +3522,7 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Conseils indisponibles : fournisseur Gemini non configuré.",
             )
+        _ensure_portfolio_evaluated_for_advisory(profile)
 
         budget_amount = payload.budget_amount if payload is not None else None
 

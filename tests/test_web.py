@@ -2349,6 +2349,7 @@ def test_monthly_run_ignores_expired_catalog_entry_and_recomputes_on_the_fly(
 
 def test_lazy_gemini_evaluator_receives_market_data_provider(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
 
@@ -2425,9 +2426,32 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
             "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
         }
     )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = datetime.now(UTC)
+    for sym, price in (("AAPL", 200.0), ("MSFT", 400.0)):
+        catalog_store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=sym, price=price, currency="USD"),
+                evaluation=StockEvaluation(
+                    symbol=sym,
+                    verdict="ACHAT",
+                    score=75,
+                    comment=f"Thèse {sym}.",
+                    summary=f"Synthèse {sym}.",
+                    strengths=["Solide"],
+                    risks=["Valorisation"],
+                    model="gemini-test",
+                ),
+                updated_at=now,
+                market_updated_at=now,
+                evaluation_updated_at=now,
+            )
+        )
 
     app = create_app(
         store=store,
+        catalog_store=catalog_store,
         market_data=fake_market_data,
         google_oauth_client_id="test-client-id",
         ai_cooldown_seconds=0.0,
@@ -2452,6 +2476,7 @@ def test_lazy_gemini_evaluator_receives_market_data_provider(
 
 def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from portfolio_tracker.contracts import DiversificationIdea, DiversificationSuggestions
 
@@ -2529,9 +2554,32 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
     # _FakeContextEvaluator n'expose pas suggest_diversification : _get_suggester() doit
     # instancier GeminiStockEvaluator(market_data=fake_market_data).
     custom_evaluator = _FakeContextEvaluator()
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = datetime.now(UTC)
+    for sym, price in (("AAPL", 200.0), ("MSFT", 400.0)):
+        catalog_store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=sym, price=price, currency="USD"),
+                evaluation=StockEvaluation(
+                    symbol=sym,
+                    verdict="ACHAT",
+                    score=75,
+                    comment=f"Thèse {sym}.",
+                    summary=f"Synthèse {sym}.",
+                    strengths=["Solide"],
+                    risks=["Valorisation"],
+                    model="gemini-test",
+                ),
+                updated_at=now,
+                market_updated_at=now,
+                evaluation_updated_at=now,
+            )
+        )
 
     app = create_app(
         store=store,
+        catalog_store=catalog_store,
         market_data=fake_market_data,
         evaluator=custom_evaluator,
         google_oauth_client_id="test-client-id",
@@ -2550,6 +2598,7 @@ def test_lazy_suggester_receives_market_data_when_custom_evaluator_lacks_suggest
 
 def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from portfolio_tracker.contracts import PortfolioAdvice, PortfolioAdviceItem
 
@@ -2640,9 +2689,32 @@ def test_lazy_gemini_evaluator_reuses_single_instance_for_advise(
             "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD"),
         }
     )
+    catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
+    now = datetime.now(UTC)
+    for sym, price in (("AAPL", 200.0), ("MSFT", 400.0)):
+        catalog_store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=sym, price=price, currency="USD"),
+                evaluation=StockEvaluation(
+                    symbol=sym,
+                    verdict="ACHAT",
+                    score=75,
+                    comment=f"Thèse {sym}.",
+                    summary=f"Synthèse {sym}.",
+                    strengths=["Solide"],
+                    risks=["Valorisation"],
+                    model="gemini-test",
+                ),
+                updated_at=now,
+                market_updated_at=now,
+                evaluation_updated_at=now,
+            )
+        )
 
     app = create_app(
         store=store,
+        catalog_store=catalog_store,
         market_data=fake_market_data,
         google_oauth_client_id="test-client-id",
         ai_cooldown_seconds=0.0,

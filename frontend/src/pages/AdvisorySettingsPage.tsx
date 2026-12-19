@@ -7,11 +7,13 @@ import type {
   DiversificationSuggestions,
   PortfolioAdvice,
   PortfolioAdviceItem,
+  PortfolioResponse,
   ProfileOut,
 } from '../types/api';
 
 interface AdvisorySettingsPageProps {
   profile: ProfileOut;
+  portfolio: PortfolioResponse | null;
   suggestions: DiversificationSuggestions | null;
   onSuggestionsChange: (suggestions: DiversificationSuggestions | null) => void;
   advice: PortfolioAdvice | null;
@@ -92,6 +94,7 @@ function formatAdviceTarget(
 
 export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   profile,
+  portfolio,
   suggestions,
   onSuggestionsChange,
   advice,
@@ -109,6 +112,17 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   // Advise
   const [adviseLoading, setAdviseLoading] = useState(false);
   const [adviseError, setAdviseError] = useState<string | null>(null);
+
+  const unevaluatedSymbols = (portfolio?.positions ?? [])
+    .filter((pos) => pos.evaluation == null)
+    .map((pos) => pos.symbol);
+  const isPortfolioPendingEval = unevaluatedSymbols.length > 0;
+  const pendingEvalPreview = unevaluatedSymbols.slice(0, 5).join(', ');
+  const pendingEvalSuffix =
+    unevaluatedSymbols.length > 5
+      ? ` (+${unevaluatedSymbols.length - 5} autre${unevaluatedSymbols.length - 5 > 1 ? 's' : ''})`
+      : '';
+  const pendingEvalMessage = `En attente de l'évaluation du portefeuille (${unevaluatedSymbols.length} position${unevaluatedSymbols.length > 1 ? 's' : ''} en cours d'évaluation : ${pendingEvalPreview}${pendingEvalSuffix}).`;
 
   // AlertSettings
   const [alerts, setAlerts] = useState<AlertSettings>(profile.alerts);
@@ -261,12 +275,19 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           <button
             type="button"
             onClick={handleSuggest}
-            disabled={suggestLoading}
+            disabled={suggestLoading || isPortfolioPendingEval}
+            title={isPortfolioPendingEval ? pendingEvalMessage : undefined}
             className="px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
           >
             {suggestLoading ? 'Génération…' : 'Générer 3 idées'}
           </button>
         </div>
+
+        {isPortfolioPendingEval && (
+          <p className="text-xs rounded-lg px-3 py-2 bg-[#F59E0B]/10 text-[#F59E0B] border border-[#F59E0B]/25">
+            {pendingEvalMessage}
+          </p>
+        )}
 
         {suggestError && (
           <p className="text-xs text-[#EF4444]">{suggestError}</p>
@@ -342,12 +363,19 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           />
           <button
             type="submit"
-            disabled={adviseLoading}
+            disabled={adviseLoading || isPortfolioPendingEval}
+            title={isPortfolioPendingEval ? pendingEvalMessage : undefined}
             className="px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
           >
             {adviseLoading ? 'Analyse…' : 'Lancer le diagnostic'}
           </button>
         </form>
+
+        {isPortfolioPendingEval && (
+          <p className="text-xs rounded-lg px-3 py-2 bg-[#F59E0B]/10 text-[#F59E0B] border border-[#F59E0B]/25">
+            {pendingEvalMessage}
+          </p>
+        )}
 
         {adviseError && <p className="text-xs text-[#EF4444]">{adviseError}</p>}
 
