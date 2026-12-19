@@ -29,7 +29,7 @@ const ALLOWED_MIME_TYPES: readonly ImportMimeType[] = [
   'image/jpeg',
   'image/webp',
 ];
-const TICKER_INDEX_STORAGE_KEY = 'pt_ticker_index_v1';
+const TICKER_INDEX_STORAGE_KEY = 'pt_ticker_index_v2';
 const MAX_AUTOCOMPLETE_SUGGESTIONS = 6;
 
 type ModalStep = 'select' | 'analyzing' | 'preview' | 'result';

@@ -2156,8 +2156,8 @@ def test_api_tickers_index_merges_catalog_without_duplicates(
     )
     catalog_store.save_entry(
         CatalogEntry(
-            symbol="RKLB",
-            stock=StockData(symbol="RKLB", name="Rocket Lab USA Inc.", price=22.5),
+            symbol="RKLBTEST",
+            stock=StockData(symbol="RKLBTEST", name="Rocket Lab Test Inc.", price=22.5),
             updated_at=now,
         )
     )
@@ -2183,9 +2183,9 @@ def test_api_tickers_index_merges_catalog_without_duplicates(
     assert len(aapl_entries) == 1
     assert aapl_entries[0]["n"] == "Apple Inc."
 
-    rklb_entries = [item for item in items if item["s"] == "RKLB"]
+    rklb_entries = [item for item in items if item["s"] == "RKLBTEST"]
     assert rklb_entries == [
-        {"s": "RKLB", "n": "Rocket Lab USA Inc.", "e": "", "t": "EQUITY"}
+        {"s": "RKLBTEST", "n": "Rocket Lab Test Inc.", "e": "", "t": "EQUITY"}
     ]
 
 
@@ -2229,13 +2229,13 @@ def test_api_tickers_index_uses_1h_memory_cache_and_refreshes_after_ttl(
     assert resp1.status_code == 200
     assert resp1.headers.get("Cache-Control") == "private, max-age=3600"
     assert list_calls == 1
-    assert all(item["s"] != "ASTS" for item in resp1.json())
+    assert all(item["s"] != "ASTSTEST" for item in resp1.json())
 
     # Ajoute un nouveau titre au catalogue pendant la fenêtre de cache (t = 1500s < 4600s).
     catalog_store.save_entry(
         CatalogEntry(
-            symbol="ASTS",
-            stock=StockData(symbol="ASTS", name="AST SpaceMobile Inc.", price=25.0),
+            symbol="ASTSTEST",
+            stock=StockData(symbol="ASTSTEST", name="AST Test Inc.", price=25.0),
             updated_at=now,
         )
     )
@@ -2244,15 +2244,15 @@ def test_api_tickers_index_uses_1h_memory_cache_and_refreshes_after_ttl(
     assert resp2.status_code == 200
     assert resp2.headers.get("Cache-Control") == "private, max-age=3600"
     assert list_calls == 1
-    assert all(item["s"] != "ASTS" for item in resp2.json())
+    assert all(item["s"] != "ASTSTEST" for item in resp2.json())
 
-    # Après expiration du TTL (3600s), le cache est rechargé avec ASTS.
+    # Après expiration du TTL (3600s), le cache est rechargé avec ASTSTEST.
     current_time = 4600.0
     resp3 = client.get("/api/tickers/index")
     assert resp3.status_code == 200
     assert list_calls == 2
     assert any(
-        item == {"s": "ASTS", "n": "AST SpaceMobile Inc.", "e": "", "t": "EQUITY"}
+        item == {"s": "ASTSTEST", "n": "AST Test Inc.", "e": "", "t": "EQUITY"}
         for item in resp3.json()
     )
 
@@ -2290,8 +2290,8 @@ def test_api_tickers_index_uses_list_entries_without_n_plus_one(
                 updated_at=now,
             ),
             CatalogEntry(
-                symbol="RKLB",
-                stock=StockData(symbol="RKLB", name="Rocket Lab USA Inc.", price=22.5),
+                symbol="RKLBTEST",
+                stock=StockData(symbol="RKLBTEST", name="Rocket Lab Test Inc.", price=22.5),
                 updated_at=now,
             ),
             CatalogEntry(
@@ -2331,7 +2331,7 @@ def test_api_tickers_index_uses_list_entries_without_n_plus_one(
     aapl_entries = [item for item in items if item["s"] == "AAPL"]
     assert len(aapl_entries) == 1
     assert aapl_entries[0]["n"] == "Apple Inc."
-    assert {"s": "RKLB", "n": "Rocket Lab USA Inc.", "e": "", "t": "EQUITY"} in items
+    assert {"s": "RKLBTEST", "n": "Rocket Lab Test Inc.", "e": "", "t": "EQUITY"} in items
     assert {"s": "ZETF.TEST", "n": "Test Global ETF", "e": "", "t": "ETF"} in items
 
 

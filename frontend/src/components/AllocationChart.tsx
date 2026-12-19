@@ -240,8 +240,8 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     return map;
   }, [groups]);
 
-  // Paramètres SVG du donut
-  const radius = 64;
+  // Paramètres SVG du donut (rayon agrandi pour offrir plus d'espace au texte central)
+  const radius = 72;
   const circumference = 2 * Math.PI * radius;
   const gapPx = groups.length > 1 ? 2.4 : 0;
 
@@ -364,21 +364,21 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
         <div
           className={
             viewMode === 'donut'
-              ? 'grid grid-cols-1 md:grid-cols-[228px_1fr] gap-6 items-start'
+              ? 'grid grid-cols-1 md:grid-cols-[244px_1fr] gap-6 items-start'
               : 'flex flex-col gap-5'
           }
         >
           {/* Visualisation principale : Donut SVG ou Treemap proportionnelle */}
           {viewMode === 'donut' ? (
-            <div className="relative mx-auto w-56 h-56 flex items-center justify-center md:sticky md:top-4">
-              <svg viewBox="0 0 180 180" className="w-56 h-56 -rotate-90 overflow-visible">
+            <div className="relative mx-auto w-60 h-60 flex items-center justify-center md:sticky md:top-4">
+              <svg viewBox="0 0 180 180" className="w-60 h-60 -rotate-90 overflow-visible">
                 <circle
                   cx="90"
                   cy="90"
                   r={radius}
                   fill="none"
                   stroke="currentColor"
-                  strokeWidth="20"
+                  strokeWidth="16"
                   className="text-slate-200/80 dark:text-white/[0.06]"
                 />
                 {donutSegments.map(({ group, dashLength, dashOffset }) => {
@@ -393,7 +393,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                       r={radius}
                       fill="none"
                       stroke={group.color}
-                      strokeWidth={isActive ? 25 : 20}
+                      strokeWidth={isActive ? 20 : 16}
                       strokeDasharray={`${dashLength} ${circumference}`}
                       strokeDashoffset={dashOffset}
                       strokeLinecap="butt"
@@ -423,8 +423,8 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
               </svg>
 
               {/* Centre dynamique du donut */}
-              <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-6 pointer-events-none">
-                <span className="max-w-full truncate text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-11 pointer-events-none">
+                <span className="max-w-full line-clamp-2 text-[10px] font-medium uppercase tracking-wider leading-tight text-slate-500 dark:text-[#94A3B8]">
                   {centerTitle}
                 </span>
                 <span

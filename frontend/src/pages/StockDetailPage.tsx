@@ -29,7 +29,7 @@ interface StockDetailPageProps {
   onPortfolioChanged: () => void;
 }
 
-const TICKER_INDEX_STORAGE_KEY = 'pt_ticker_index_v1';
+const TICKER_INDEX_STORAGE_KEY = 'pt_ticker_index_v2';
 const MAX_SUGGESTIONS = 8;
 
 let tickerIndexMemoryCache: TickerIndexEntry[] | null = null;
