@@ -69,21 +69,21 @@ function formatAdviceTarget(
       : null;
 
   if (rec.allocation_pct != null && Number.isFinite(rec.allocation_pct)) {
-    const base = `${formatPctFr(rec.allocation_pct)} % du budget`;
+    const base = `${formatPctFr(rec.allocation_pct)}\u00a0% du budget`;
     return deltaText ? `${base} · ${deltaText}` : base;
   }
 
   if (rec.target_weight_pct != null && Number.isFinite(rec.target_weight_pct)) {
     if (rec.target_weight_pct === 0 || rec.action === 'VENDRE') {
-      const base = `Cible ${formatPctFr(rec.target_weight_pct)} % · tout vendre`;
+      const base = `Cible ${formatPctFr(rec.target_weight_pct)}\u00a0% · tout vendre`;
       return deltaText ? `${base} (${deltaText})` : base;
     }
-    const base = `Cible ${formatPctFr(rec.target_weight_pct)} %`;
+    const base = `Cible ${formatPctFr(rec.target_weight_pct)}\u00a0%`;
     return deltaText ? `${base} · ${deltaText}` : base;
   }
 
   if (rec.action === 'VENDRE') {
-    const base = 'Cible 0 % · tout vendre';
+    const base = 'Cible 0\u00a0% · tout vendre';
     return deltaText ? `${base} (${deltaText})` : base;
   }
 

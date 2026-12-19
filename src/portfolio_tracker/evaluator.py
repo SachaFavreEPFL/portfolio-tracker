@@ -517,25 +517,154 @@ def _account_type_instructions(account_type: AccountType) -> str:
     )
 
 
+_LOW_SCORE_THRESHOLD = 65
+_US_COUNTRY_ALIASES = {"united states", "us", "usa", "états-unis", "etats-unis"}
+_ETF_SP500_OR_US_TICKERS = frozenset(
+    {
+        "ESE",
+        "PE500",
+        "SP5",
+        "PSP5",
+        "SPY",
+        "VOO",
+        "IVV",
+        "CSPX",
+        "VUAA",
+        "SXR8",
+        "SPYL",
+        "QQQ",
+        "QQQM",
+        "PUST",
+        "PANX",
+        "ANX",
+        "EQQQ",
+        "CNDX",
+        "NQSE",
+        "UST",
+        "VTI",
+        "ITOT",
+        "IWM",
+    }
+)
+_ETF_MSCI_WORLD_TICKERS = frozenset(
+    {
+        "CW8",
+        "WPEA",
+        "EWLD",
+        "IWDA",
+        "SWDA",
+        "EUNL",
+        "URTH",
+        "MWRD",
+        "LCWD",
+        "WRD",
+        "XMWO",
+        "DCAM",
+        "SWRD",
+    }
+)
+_ETF_ALL_WORLD_TICKERS = frozenset(
+    {"VWCE", "VWRL", "VT", "ACWI", "SPYI", "FWRA", "IMIE", "WEBN"}
+)
+
+
+def _estimate_etf_us_share(position: SuggestPositionContext) -> float:
+    """Estime la part US (0.0 à 1.0) d'un ETF par heuristique simple sur le ticker, le résumé et le pays."""
+    if position.quote_type != "ETF":
+        return 0.0
+    base_symbol = position.symbol.upper().split(".", maxsplit=1)[0]
+    if base_symbol in _ETF_SP500_OR_US_TICKERS:
+        return 1.0
+    if base_symbol in _ETF_MSCI_WORLD_TICKERS:
+        return 0.70
+    if base_symbol in _ETF_ALL_WORLD_TICKERS:
+        return 0.65
+
+    summary_lower = (position.summary or "").lower()
+    if any(
+        keyword in summary_lower
+        for keyword in (
+            "s&p 500",
+            "s&p500",
+            "sp500",
+            "nasdaq",
+            "russell 2000",
+            "msci usa",
+            "total stock market",
+            "actions américaines",
+            "actions us",
+        )
+    ):
+        return 1.0
+    if "msci world" in summary_lower:
+        return 0.70
+    if any(
+        keyword in summary_lower
+        for keyword in ("acwi", "all-world", "all world", "ftse global")
+    ):
+        return 0.65
+    if any(
+        keyword in summary_lower
+        for keyword in (
+            "euro stoxx",
+            "stoxx 600",
+            "stoxx europe",
+            "msci europe",
+            "cac 40",
+            "dax",
+            "emerging",
+            "émergent",
+            "japan",
+            "japon",
+            "asia",
+            "asie",
+            "china",
+            "chine",
+            "india",
+            "inde",
+        )
+    ):
+        return 0.0
+
+    country_lower = (position.country or "").strip().lower()
+    if country_lower in _US_COUNTRY_ALIASES:
+        return 1.0
+    return 0.0
+
+
 def _compute_advise_signals(
     held_positions: Sequence[SuggestPositionContext],
     *,
     max_position_pct: float,
-) -> tuple[str, str, str, str, set[str], set[str], bool]:
-    """Calcule les alertes déterministes de concentration et de micro-lignes sur les positions détenues."""
+) -> tuple[str, str, str, str, str, set[str], set[str], bool]:
+    """Calcule les alertes déterministes de concentration, micro-lignes et scores faibles."""
     near_limit_threshold = 0.8 * max_position_pct
     exceeding: list[str] = []
     near_limit: list[str] = []
     micro_positions: list[str] = []
+    low_score_entries: list[tuple[int, str, str]] = []
     weights: list[float] = []
     has_etf = False
+    etf_us_weight = 0.0
 
     for pos in held_positions:
         if pos.quote_type == "ETF":
             has_etf = True
+        if pos.score is not None and pos.score < _LOW_SCORE_THRESHOLD:
+            verdict_label = f", {pos.verdict}" if pos.verdict else ""
+            weight_label = f", poids={pos.weight_pct:.1f}%" if pos.weight_pct is not None else ""
+            low_score_entries.append(
+                (
+                    pos.score,
+                    pos.symbol,
+                    f"{pos.symbol} (note={pos.score}/100{verdict_label}{weight_label})",
+                )
+            )
         if pos.weight_pct is None:
             continue
         weights.append(pos.weight_pct)
+        if pos.quote_type == "ETF":
+            etf_us_weight += pos.weight_pct * _estimate_etf_us_share(pos)
         if pos.weight_pct > max_position_pct:
             exceeding.append(f"{pos.symbol} ({pos.weight_pct:.1f}% > {max_position_pct:.1f}%)")
         elif pos.weight_pct >= near_limit_threshold:
@@ -545,14 +674,32 @@ def _compute_advise_signals(
         if 0.0 < pos.weight_pct < 2.0:
             micro_positions.append(f"{pos.symbol} ({pos.weight_pct:.1f}%)")
 
+    low_score_entries.sort(key=lambda item: (item[0], item[1]))
+    low_scores_summary = (
+        ", ".join(label for _, _, label in low_score_entries)
+        if low_score_entries
+        else "aucune"
+    )
+
     top3_weight = sum(sorted(weights, reverse=True)[:3]) if weights else 0.0
     top3_summary = f"{top3_weight:.1f}% (alerte concentration >= 50%)" if top3_weight >= 50.0 else f"{top3_weight:.1f}%"
 
     equity_positions = [pos for pos in held_positions if pos.quote_type != "ETF"]
+    country_weights: dict[str, float] = {}
+    us_label_key: str | None = None
+    for label, weight, _ in _aggregate_exposure(equity_positions, attr="country"):
+        if label == "Non renseigné":
+            continue
+        country_weights[label] = weight
+        if us_label_key is None and label.strip().lower() in _US_COUNTRY_ALIASES:
+            us_label_key = label
+    if etf_us_weight > 0.0:
+        # Transparence approchée des ETF larges pour déclencher l'anti-concentration US dès 50% réel.
+        target_us_label = us_label_key or "United States"
+        country_weights[target_us_label] = country_weights.get(target_us_label, 0.0) + etf_us_weight
+
     overweight_countries = {
-        label
-        for label, weight, _ in _aggregate_exposure(equity_positions, attr="country")
-        if label != "Non renseigné" and weight >= 50.0
+        label for label, weight in country_weights.items() if weight >= 50.0
     }
     overweight_sectors = {
         label
@@ -564,6 +711,7 @@ def _compute_advise_signals(
         ", ".join(exceeding) if exceeding else "aucune",
         ", ".join(near_limit) if near_limit else "aucune",
         ", ".join(micro_positions) if micro_positions else "aucune",
+        low_scores_summary,
         top3_summary,
         overweight_countries,
         overweight_sectors,
@@ -611,6 +759,7 @@ def _build_advise_prompt(
         exceeds_summary,
         near_limit_summary,
         micro_summary,
+        low_scores_summary,
         top3_summary,
         overweight_countries,
         overweight_sectors,
@@ -682,7 +831,8 @@ def _build_advise_prompt(
         f"- Concentration Top 3 : {top3_summary}\n"
         f"- Alertes dépassement seuil max (exceeds_max_weight) : {exceeds_summary}\n"
         f"- Alertes proximité plafond (>= 80% du seuil) : {near_limit_summary}\n"
-        f"- Micro-lignes résiduelles (< 2%) : {micro_summary}\n\n"
+        f"- Micro-lignes résiduelles (< 2%) : {micro_summary}\n"
+        f"- Positions détenues les moins bien notées (< {_LOW_SCORE_THRESHOLD}/100, par score croissant) : {low_scores_summary}\n\n"
         f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
         f"Titres suivis en watchlist (non détenus) :\n{watchlist_block}\n\n"
         "Contraintes impératives :\n"
@@ -690,13 +840,21 @@ def _build_advise_prompt(
         '{"diagnosis": "...", "recommendations": [{"action", "symbol", "name", "sector", "allocation_pct", "target_weight_pct", "rationale"}]}.\n'
         f"- `diagnosis` : UNE seule brève phrase en français ({MAX_DIAGNOSIS_LENGTH} caractères maximum) "
         "expliquant directement ce qui déséquilibre le portefeuille ou ce qu'il faut améliorer.\n"
+        "- Cohérence stricte `diagnosis` <-> `recommendations` : chaque déséquilibre, position proche du plafond "
+        "ou micro-ligne mentionné dans `diagnosis` doit être traité par une recommandation correspondante ou "
+        "brièvement justifié dans `recommendations`.\n"
         "- `recommendations` : entre 3 et 5 recommandations distinctes (aucun symbole en doublon).\n"
         "- Règles strictes pour `action` :\n"
         "  * `RENFORCER` : uniquement pour un symbole déjà présent dans les positions détenues.\n"
-        "  * `ALLEGER` : allègement partiel d'un symbole déjà détenu (traite de façon cohérente toutes les lignes dépassant ou frôlant le plafond).\n"
+        "  * `ALLEGER` : allègement partiel d'un symbole déjà détenu (traite de façon cohérente toutes les lignes dépassant ou frôlant le plafond). "
+        "Si un titre recommandé en `ALLEGER` pour plafonnement a le verdict `ACHAT`, rappelle explicitement son score dans `rationale` "
+        "et examine également les lignes moins bien notées du même pays ou secteur.\n"
         "  * `VENDRE` : liquidation totale d'un symbole déjà détenu (ex. micro-ligne résiduelle ou thèse fondamentale dégradée).\n"
         "  * `INITIER` : uniquement pour un symbole non détenu (en watchlist ou absent du portefeuille).\n"
         "  * `DIVERSIFIER` : uniquement pour une nouvelle idée absente à la fois des positions détenues et de la watchlist.\n"
+        "- Fiscalité et frottements d'arbitrage : distingue le transfert entre enveloppes (CTO/PEA) de la "
+        "fiscalité sur plus-values au sein d'un CTO (PFU 30%). N'écris JAMAIS « sans frottement » lorsqu'un "
+        "achat est financé par la vente d'une position en CTO.\n"
         f"{account_instructions}"
         f"{anti_concentration_block}"
         f"{etf_instructions}"

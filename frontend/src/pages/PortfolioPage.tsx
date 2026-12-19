@@ -22,6 +22,11 @@ interface PortfolioPageProps {
   onSelectSymbol: (symbol: string) => void;
 }
 
+const WEIGHT_PCT_FORMATTER = new Intl.NumberFormat('fr-FR', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
 function formatMoney(value: number, currency: string | null): string {
   const code = currency || 'EUR';
   try {
@@ -329,7 +334,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                       )}
                     </div>
                     <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5">
-                      {pos.shares} actions · Cours{' '}
+                      {pos.shares} {pos.shares === 1 ? 'action' : 'actions'} · Cours{' '}
                       {pos.price != null ? formatMoney(pos.price, pos.currency ?? currency) : '—'}
                       {pos.avg_cost != null &&
                         ` · PRU ${formatMoney(pos.avg_cost, pos.currency ?? currency)}`}
@@ -350,7 +355,9 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                             : 'text-slate-500 dark:text-[#94A3B8]'
                         }`}
                       >
-                        {pos.weight_pct != null ? `${pos.weight_pct.toFixed(1)} %` : '—'}
+                        {pos.weight_pct != null
+                          ? `${WEIGHT_PCT_FORMATTER.format(pos.weight_pct)}\u00a0%`
+                          : '—'}
                       </div>
                     </div>
                     <VerdictBadge

@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from http.client import HTTPMessage
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import ValidationError
@@ -31,7 +31,10 @@ from portfolio_tracker.evaluator import (
     GEMINI_MODEL_ENV_VAR,
     EvaluationError,
     GeminiStockEvaluator,
+    _build_advise_prompt,
     _build_evaluation_prompt,
+    _compute_advise_signals,
+    _estimate_etf_us_share,
     http_post_json,
     resolve_gemini_api_key,
     resolve_gemini_model,
@@ -3293,3 +3296,232 @@ def test_advise_portfolio_validates_target_weight_pct_coherence(
         )
 
     assert expected_fragment in str(exc_info.value)
+
+
+# --- Transparence ETF, scores faibles et règles de cohérence/fiscalité (advise) ---
+
+
+@pytest.mark.parametrize(
+    ("symbol", "quote_type", "summary", "country", "expected"),
+    [
+        ("AAPL", "EQUITY", "S&P 500 component", "United States", 0.0),
+        ("SPY", "ETF", None, None, 1.0),
+        ("ESE.PA", "ETF", None, "France", 1.0),
+        ("CW8.PA", "ETF", None, "France", 0.70),
+        ("WPEA.PA", "ETF", None, None, 0.70),
+        ("VWCE.DE", "ETF", None, None, 0.65),
+        ("CUSTOM.PA", "ETF", "Réplique l'indice S&P 500 couvert.", None, 1.0),
+        ("CUSTOM.PA", "ETF", "ETF MSCI World capitalisant.", None, 0.70),
+        ("CUSTOM.PA", "ETF", "Indice FTSE Global all-world.", None, 0.65),
+        ("CUSTOM.PA", "ETF", "Exposition Euro Stoxx 50.", "United States", 0.0),
+        ("CUSTOM.PA", "ETF", "Marchés émergents Asie.", "United States", 0.0),
+        ("CUSTOM.PA", "ETF", "ETF thématique diversifié.", "United States", 1.0),
+        ("CUSTOM.PA", "ETF", "ETF obligataire global.", "France", 0.0),
+    ],
+)
+def test_estimate_etf_us_share_heuristics_and_edge_cases(
+    symbol: str,
+    quote_type: Literal["EQUITY", "ETF"],
+    summary: str | None,
+    country: str | None,
+    expected: float,
+) -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    pos = SuggestPositionContext(
+        symbol=symbol,
+        quote_type=quote_type,
+        summary=summary,
+        country=country,
+    )
+    assert _estimate_etf_us_share(pos) == pytest.approx(expected)
+
+
+def test_compute_advise_signals_etf_look_through_triggers_us_overweight() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    # 45% actions US directes + 18% ETF MSCI World (~12.6% US) => ~57.6% >= 50%
+    held_with_world_etf = [
+        SuggestPositionContext(
+            symbol="MSFT",
+            weight_pct=45.0,
+            country="United States",
+            sector="Technology",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="WPEA.PA",
+            weight_pct=18.0,
+            country="France",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="MC.PA",
+            weight_pct=37.0,
+            country="France",
+            sector="Consumer Cyclical",
+            quote_type="EQUITY",
+        ),
+    ]
+    signals = _compute_advise_signals(held_with_world_etf, max_position_pct=25.0)
+    (
+        _exceeds,
+        _near_limit,
+        _micro,
+        low_scores_summary,
+        _top3,
+        overweight_countries,
+        overweight_sectors,
+        has_etf,
+    ) = signals
+    assert "United States" in overweight_countries
+    assert "Technology" in overweight_sectors
+    assert has_etf is True
+    assert low_scores_summary == "aucune"
+
+    # Un ETF non-US de même poids ne doit pas gonfler artificiellement l'exposition US
+    held_with_eu_etf = [
+        SuggestPositionContext(
+            symbol="MSFT",
+            weight_pct=45.0,
+            country="United States",
+            sector="Technology",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="MEUD.PA",
+            weight_pct=18.0,
+            country="France",
+            summary="Réplique l'indice Stoxx Europe 600.",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="MC.PA",
+            weight_pct=37.0,
+            country="France",
+            sector="Consumer Cyclical",
+            quote_type="EQUITY",
+        ),
+    ]
+    eu_signals = _compute_advise_signals(held_with_eu_etf, max_position_pct=25.0)
+    assert "United States" not in eu_signals[5]
+    assert eu_signals[7] is True
+
+
+def test_compute_advise_signals_etf_only_us_exposure_uses_united_states_key() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    held_etf_only = [
+        SuggestPositionContext(
+            symbol="ESE.PA",
+            weight_pct=55.0,
+            country="France",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="MC.PA",
+            weight_pct=45.0,
+            country="France",
+            sector="Consumer Cyclical",
+            quote_type="EQUITY",
+        ),
+    ]
+    signals = _compute_advise_signals(held_etf_only, max_position_pct=60.0)
+    assert "United States" in signals[5]
+
+
+def test_compute_advise_signals_low_scores_sorted_and_filtered() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    held = [
+        SuggestPositionContext(symbol="OK65", weight_pct=20.0, score=65, verdict="CONSERVER"),
+        SuggestPositionContext(symbol="HIGH", weight_pct=25.0, score=82, verdict="ACHAT"),
+        SuggestPositionContext(symbol="NONE", weight_pct=15.0, score=None),
+        SuggestPositionContext(symbol="MID", weight_pct=10.0, score=58, verdict="CONSERVER"),
+        SuggestPositionContext(symbol="LOWB", weight_pct=5.0, score=35, verdict="VENDRE"),
+        SuggestPositionContext(symbol="LOWA", weight_pct=None, score=35),
+    ]
+    signals = _compute_advise_signals(held, max_position_pct=30.0)
+    low_scores_summary = signals[3]
+
+    assert low_scores_summary == (
+        "LOWA (note=35/100), "
+        "LOWB (note=35/100, VENDRE, poids=5.0%), "
+        "MID (note=58/100, CONSERVER, poids=10.0%)"
+    )
+    assert "OK65" not in low_scores_summary
+    assert "HIGH" not in low_scores_summary
+    assert "NONE" not in low_scores_summary
+
+
+def test_build_advise_prompt_injects_low_scores_coherence_score_recall_and_cto_tax_rules() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    held = [
+        SuggestPositionContext(
+            symbol="AAPL",
+            weight_pct=45.0,
+            country="United States",
+            sector="Technology",
+            score=80,
+            verdict="ACHAT",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="WPEA.PA",
+            weight_pct=15.0,
+            country="France",
+            score=84,
+            verdict="ACHAT",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="INTC",
+            weight_pct=10.0,
+            country="United States",
+            sector="Technology",
+            score=42,
+            verdict="CONSERVER",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="MSTR",
+            weight_pct=1.0,
+            country="United States",
+            sector="Technology",
+            score=28,
+            verdict="VENDRE",
+            quote_type="EQUITY",
+        ),
+    ]
+
+    prompt = _build_advise_prompt(
+        held_positions=held,
+        watchlist_positions=[],
+        strategy="Qualité long terme",
+        max_position_pct=25.0,
+        has_budget=False,
+        include_etfs=True,
+        account_type="CTO_PEA",
+        analysis_date="2026-04-15",
+    )
+
+    # 1. Bloc scores faibles triés par score croissant
+    assert (
+        "Positions détenues les moins bien notées (< 65/100, par score croissant) : "
+        "MSTR (note=28/100, VENDRE, poids=1.0%), INTC (note=42/100, CONSERVER, poids=10.0%)"
+        in prompt
+    )
+    # 2. Règle anti-concentration déclenchée via transparence ETF (45% + 15%*0.7 = 55.5% US)
+    assert "pays surpondérés (United States)" in prompt
+    # 3. Cohérence diagnosis <-> recommendations
+    assert "Cohérence stricte `diagnosis` <-> `recommendations`" in prompt
+    assert "doit être traité par une recommandation correspondante ou brièvement justifié" in prompt
+    # 4. Rappel du score en cas d'ALLEGER sur un titre ACHAT
+    assert "Si un titre recommandé en `ALLEGER` pour plafonnement a le verdict `ACHAT`" in prompt
+    assert "rappelle explicitement son score dans `rationale`" in prompt
+    assert "lignes moins bien notées du même pays ou secteur" in prompt
+    # 5. Distinction transfert d'enveloppe / fiscalité CTO (PFU 30%) et interdiction de « sans frottement »
+    assert "Fiscalité et frottements d'arbitrage" in prompt
+    assert "PFU 30%" in prompt
+    assert "N'écris JAMAIS « sans frottement »" in prompt
