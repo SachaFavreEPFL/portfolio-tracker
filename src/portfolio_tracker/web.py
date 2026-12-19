@@ -336,6 +336,8 @@ CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR = "PORTFOLIO_CATALOG_MAX_AGE_DAYS"
 CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR = "PORTFOLIO_CATALOG_PRICE_DELTA_PCT"
 CATALOG_GEMINI_MAX_AGE_DAYS = 7
 CATALOG_GEMINI_PRICE_DELTA_PCT = 5.0
+MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR = "MARKET_REFRESH_COOLDOWN_SECONDS"
+DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS = 1800
 MAX_CATALOG_ENTRIES_ENV_VAR = "PORTFOLIO_MAX_CATALOG_ENTRIES"
 PORTFOLIO_FRONTEND_DIR_ENV_VAR = "PORTFOLIO_FRONTEND_DIR"
 TICKER_INDEX_PATH = Path(__file__).resolve().parent / "data" / "ticker_index.json"
@@ -450,9 +452,50 @@ def resolve_catalog_gemini_price_delta_pct(price_delta_pct: float | None = None)
     return delta
 
 
+def resolve_market_refresh_cooldown_seconds(cooldown_seconds: int | None = None) -> int:
+    """Résout le cooldown minimal (en secondes) entre deux appels yfinance pour une même action."""
+    return _resolve_non_negative_int(
+        cooldown_seconds,
+        env_var=MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
+        default=DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS,
+    )
+
+
 def _has_valid_price(stock: StockData) -> bool:
     """Indique si le titre possède un cours fini et positif ou nul."""
     return stock.price is not None and math.isfinite(stock.price) and stock.price >= 0
+
+
+def _is_market_data_fresh(
+    entry: CatalogEntry | None,
+    *,
+    now: datetime,
+    cooldown_seconds: int,
+) -> bool:
+    """Indique si les données marché d'une entrée catalogue sont valides et dans la fenêtre de cooldown."""
+    if entry is None or not _has_valid_price(entry.stock):
+        return False
+    if cooldown_seconds <= 0:
+        return False
+    # Repli sur updated_at pour les entrées legacy sans market_updated_at distinct.
+    market_timestamp = entry.market_updated_at or entry.updated_at
+    return _to_utc(now) - _to_utc(market_timestamp) < timedelta(seconds=cooldown_seconds)
+
+
+def _persist_market_data_entry(
+    catalog_store: StockCatalogStore,
+    *,
+    fresh_stock: StockData,
+    existing: CatalogEntry | None,
+    now: datetime,
+) -> CatalogEntry:
+    """Persiste uniquement les données marché en préservant une éventuelle évaluation Gemini."""
+    if isinstance(catalog_store, _SupportsMarketDataUpdate):
+        # Mise à jour atomique/transactionnelle pour ne pas écraser une évaluation concurrente.
+        return catalog_store.update_market_data(fresh_stock, updated_at=now)
+    entry = merge_catalog_market_data(existing, fresh_stock, updated_at=now)
+    catalog_store.save_entry(entry)
+    return entry
 
 
 def should_refresh_gemini(
@@ -1259,8 +1302,192 @@ def create_app(
         """Sonde de santé Cloud Run."""
         return {"status": "ok"}
 
+    def _ensure_symbol_market_data(
+        symbol: str,
+        *,
+        actor_type: ApiUsageActorType,
+        actor_id: str,
+        operation: str = "market_refresh",
+        catalog_store: StockCatalogStore | None = None,
+        market_provider: MarketDataProvider | None = None,
+        existing_entry: CatalogEntry | None = None,
+        has_existing_entry: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[CatalogEntry | None, bool]:
+        """Garantit des données marché récentes pour un symbole avec cooldown par action.
+
+        Retourne ``(entry, refreshed)`` où ``refreshed`` vaut ``True`` si yfinance a été appelé.
+        """
+        normalized = normalize_symbol(symbol, field_name="symbol")
+        resolved_now = now if now is not None else datetime.now(UTC)
+        try:
+            cooldown_seconds = resolve_market_refresh_cooldown_seconds()
+        except ValueError as cfg_exc:
+            logger.warning(
+                "Configuration %s invalide, défaut appliqué : %s",
+                MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
+                cfg_exc,
+            )
+            cooldown_seconds = DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
+
+        resolved_catalog_store = catalog_store if catalog_store is not None else _get_catalog_store()
+        if has_existing_entry:
+            existing = existing_entry
+        else:
+            try:
+                existing = resolved_catalog_store.get_entry(normalized)
+            except Exception as exc:
+                logger.warning(
+                    "Impossible de lire le catalogue pour %s (%s) : %s",
+                    normalized,
+                    type(exc).__name__,
+                    exc,
+                )
+                existing = None
+
+        if _is_market_data_fresh(existing, now=resolved_now, cooldown_seconds=cooldown_seconds):
+            return existing, False
+
+        resolved_provider = (
+            market_provider
+            if market_provider is not None
+            else _track_market_data(
+                operation=operation,
+                actor_type=actor_type,
+                actor_id=actor_id,
+            )
+        )
+        fresh_stock = resolved_provider.get(normalized, force_refresh=True)
+        if not _has_valid_price(fresh_stock):
+            raise MarketDataError(
+                f"Cours indisponible ou invalide pour le symbole {normalized} : "
+                f"{fresh_stock.price!r}."
+            )
+
+        entry: CatalogEntry
+        try:
+            existing_symbols = {item.strip().upper() for item in resolved_catalog_store.list_symbols()}
+            try:
+                max_catalog_entries = resolve_max_catalog_entries()
+            except ValueError as cfg_exc:
+                logger.warning(
+                    "Configuration %s invalide, défaut appliqué : %s",
+                    MAX_CATALOG_ENTRIES_ENV_VAR,
+                    cfg_exc,
+                )
+                max_catalog_entries = MAX_CATALOG_ENTRIES
+            if normalized not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
+                logger.warning(
+                    "Plafond du catalogue atteint (%d/%d) : %s ne sera pas persisté.",
+                    len(existing_symbols),
+                    max_catalog_entries,
+                    normalized,
+                )
+                entry = merge_catalog_market_data(None, fresh_stock, updated_at=resolved_now)
+            else:
+                entry = _persist_market_data_entry(
+                    resolved_catalog_store,
+                    fresh_stock=fresh_stock,
+                    existing=existing,
+                    now=resolved_now,
+                )
+        except Exception as exc:
+            logger.warning("Impossible de mettre en cache %s : %s", normalized, exc)
+            entry = merge_catalog_market_data(existing, fresh_stock, updated_at=resolved_now)
+
+        return entry, True
+
+    def _ensure_symbol_initial_evaluation(
+        entry: CatalogEntry | None,
+        *,
+        symbol: str,
+        actor_type: ApiUsageActorType,
+        actor_id: str,
+        operation: str = "position_add",
+        catalog_store: StockCatalogStore | None = None,
+        now: datetime | None = None,
+    ) -> tuple[bool, str | None]:
+        """Appelle Gemini en best-effort si l'entrée catalogue n'a pas encore d'évaluation.
+
+        Retourne ``(evaluation_refreshed, evaluation_warning)``.
+        """
+        if entry is None or entry.evaluation is not None:
+            return False, None
+        if not _has_valid_price(entry.stock):
+            return False, None
+
+        resolved_now = now if now is not None else datetime.now(UTC)
+        resolved_catalog_store = catalog_store if catalog_store is not None else _get_catalog_store()
+        market_ts = entry.market_updated_at or entry.updated_at
+
+        try:
+            existing_symbols = {item.strip().upper() for item in resolved_catalog_store.list_symbols()}
+            try:
+                max_catalog_entries = resolve_max_catalog_entries()
+            except ValueError as cfg_exc:
+                logger.warning(
+                    "Configuration %s invalide, défaut appliqué : %s",
+                    MAX_CATALOG_ENTRIES_ENV_VAR,
+                    cfg_exc,
+                )
+                max_catalog_entries = MAX_CATALOG_ENTRIES
+            if symbol not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
+                logger.warning(
+                    "Plafond du catalogue atteint (%d/%d) : évaluation initiale de %s non persistée.",
+                    len(existing_symbols),
+                    max_catalog_entries,
+                    symbol,
+                )
+                return False, None
+        except Exception as exc:
+            logger.warning(
+                "Impossible de vérifier le plafond du catalogue pour %s (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                exc,
+            )
+
+        try:
+            resolved_evaluator = _get_evaluator()
+            evaluation = _call_with_usage_tracking(
+                provider="gemini",
+                operation=operation,
+                actor_type=actor_type,
+                actor_id=actor_id,
+                symbols=[symbol],
+                fn=lambda: resolved_evaluator.evaluate(entry.stock),
+            )
+            if isinstance(resolved_catalog_store, _SupportsEvaluationUpdate):
+                resolved_catalog_store.update_evaluation(
+                    entry.stock,
+                    evaluation,
+                    market_updated_at=market_ts,
+                    updated_at=resolved_now,
+                )
+            else:
+                updated_entry = CatalogEntry(
+                    symbol=symbol,
+                    stock=entry.stock,
+                    evaluation=evaluation,
+                    updated_at=resolved_now,
+                    market_updated_at=market_ts,
+                    evaluation_updated_at=resolved_now,
+                )
+                resolved_catalog_store.save_entry(updated_entry)
+            return True, None
+        except Exception as exc:
+            warning = format_safe_symbol_error(exc)
+            logger.warning(
+                "Impossible d'évaluer initialement %s via Gemini (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                exc,
+            )
+            return False, warning
+
     @application.post("/jobs/refresh-catalog", response_model=None)
     def refresh_catalog(
+        include_gemini: bool = False,
         _auth: None = Depends(_verify_catalog_refresh_auth),
     ) -> dict[str, Any] | JSONResponse:
         """Rafraîchit le catalogue global d'actions actives et purge les symboles orphelins."""
@@ -1274,11 +1501,11 @@ def create_app(
             )
 
         try:
-            return _execute_refresh_catalog()
+            return _execute_refresh_catalog(include_gemini=include_gemini)
         finally:
             catalog_refresh_lock.release()
 
-    def _execute_refresh_catalog() -> dict[str, Any] | JSONResponse:
+    def _execute_refresh_catalog(include_gemini: bool = False) -> dict[str, Any] | JSONResponse:
         try:
             config, _ = _get_store().load_preferences()
         except Exception as exc:
@@ -1293,8 +1520,10 @@ def create_app(
             active_symbols.update(collect_profile_symbols(profile))
 
         try:
-            max_age_days = resolve_catalog_gemini_max_age_days()
-            price_delta_pct = resolve_catalog_gemini_price_delta_pct()
+            max_age_days = resolve_catalog_gemini_max_age_days() if include_gemini else CATALOG_GEMINI_MAX_AGE_DAYS
+            price_delta_pct = (
+                resolve_catalog_gemini_price_delta_pct() if include_gemini else CATALOG_GEMINI_PRICE_DELTA_PCT
+            )
             resolved_catalog_store = _get_catalog_store()
             resolved_market_data = (
                 _track_market_data(
@@ -1305,7 +1534,7 @@ def create_app(
                 if active_symbols
                 else None
             )
-            resolved_evaluator = _get_evaluator() if active_symbols else None
+            resolved_evaluator = _get_evaluator() if (include_gemini and active_symbols) else None
         except Exception as exc:
             logger.error(
                 "Impossible d'initialiser les dépendances de /jobs/refresh-catalog (%s) : %s",
@@ -1316,6 +1545,16 @@ def create_app(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=MONTHLY_DEPENDENCIES_ERROR_MESSAGE,
             ) from exc
+
+        try:
+            cooldown_seconds = resolve_market_refresh_cooldown_seconds()
+        except ValueError as cfg_exc:
+            logger.warning(
+                "Configuration %s invalide, défaut appliqué : %s",
+                MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
+                cfg_exc,
+            )
+            cooldown_seconds = DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
 
         try:
             existing_symbols = resolved_catalog_store.list_symbols()
@@ -1333,12 +1572,15 @@ def create_app(
         obsolete_symbols = sorted(existing_symbols - active_symbols)
         deleted: list[str] = []
         updated: list[str] = []
+        market_updated: list[str] = []
+        market_skipped_cooldown = 0
         gemini_updated: dict[str, int] = {
             "missing": 0,
             "ttl_expired": 0,
             "price_delta": 0,
         }
         gemini_skipped = 0
+        succeeded_count = 0
         previous_entries: dict[str, CatalogEntry | None] = {}
         daily_views: dict[str, CatalogEntry] = {}
         errors: list[str] = []
@@ -1356,7 +1598,7 @@ def create_app(
                     exc,
                 )
 
-        if active_symbols and resolved_market_data is not None and resolved_evaluator is not None:
+        if active_symbols and resolved_market_data is not None and (not include_gemini or resolved_evaluator is not None):
             now = datetime.now(UTC)
             for symbol in sorted(active_symbols):
                 try:
@@ -1372,33 +1614,66 @@ def create_app(
                     continue
                 previous_entries[symbol] = existing
 
-                try:
-                    fresh_stock = resolved_market_data.get(symbol, force_refresh=True)
-                    if not _has_valid_price(fresh_stock):
-                        raise MarketDataError(
-                            f"Cours indisponible ou invalide pour le symbole {symbol} : "
-                            f"{fresh_stock.price!r}."
+                market_was_refreshed = False
+                if _is_market_data_fresh(existing, now=now, cooldown_seconds=cooldown_seconds):
+                    assert existing is not None
+                    market_skipped_cooldown += 1
+                    daily_views[symbol] = existing
+                    if not include_gemini:
+                        succeeded_count += 1
+                        continue
+                    fresh_stock = existing.stock
+                else:
+                    try:
+                        fresh_stock = resolved_market_data.get(symbol, force_refresh=True)
+                        if not _has_valid_price(fresh_stock):
+                            raise MarketDataError(
+                                f"Cours indisponible ou invalide pour le symbole {symbol} : "
+                                f"{fresh_stock.price!r}."
+                            )
+                        market_was_refreshed = True
+                    except (StockNotFoundError, MarketDataError) as exc:
+                        # Garde-fou anti-pollution : aucun appel Gemini ni écriture catalogue si yfinance échoue.
+                        errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
+                        logger.warning(
+                            "Données marché indisponibles pour %s lors du rafraîchissement (%s) : %s",
+                            symbol,
+                            type(exc).__name__,
+                            exc,
                         )
-                except (StockNotFoundError, MarketDataError) as exc:
-                    # Garde-fou anti-pollution : aucun appel Gemini ni écriture catalogue si yfinance échoue.
-                    errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
-                    logger.warning(
-                        "Données marché indisponibles pour %s lors du rafraîchissement (%s) : %s",
-                        symbol,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    continue
-                except Exception as exc:
-                    errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
-                    logger.warning(
-                        "Erreur inattendue de données marché pour %s (%s) : %s",
-                        symbol,
-                        type(exc).__name__,
-                        exc,
-                    )
+                        continue
+                    except Exception as exc:
+                        errors.append(f"{symbol}: {format_safe_symbol_error(exc)}")
+                        logger.warning(
+                            "Erreur inattendue de données marché pour %s (%s) : %s",
+                            symbol,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        continue
+
+                if not include_gemini:
+                    try:
+                        persisted = _persist_market_data_entry(
+                            resolved_catalog_store,
+                            fresh_stock=fresh_stock,
+                            existing=existing,
+                            now=now,
+                        )
+                        market_updated.append(symbol)
+                        daily_views[symbol] = persisted
+                        succeeded_count += 1
+                    except Exception as exc:
+                        errors.append(f"{symbol}: {CATALOG_SAVE_ERROR_MESSAGE}")
+                        logger.warning(
+                            "Échec d'enregistrement des données marché pour %s (%s) : %s",
+                            symbol,
+                            type(exc).__name__,
+                            exc,
+                        )
                     continue
 
+                assert resolved_evaluator is not None
                 needs_gemini, reason = should_refresh_gemini(
                     existing,
                     fresh_stock,
@@ -1409,17 +1684,30 @@ def create_app(
 
                 if not needs_gemini:
                     assert existing is not None
-                    # Journée calme : 0 appel Gemini et 0 écriture disque pour préserver updated_at,
-                    # tout en conservant le cours frais du jour en mémoire pour les règles marché.
-                    daily_views[symbol] = CatalogEntry(
-                        symbol=symbol,
-                        stock=fresh_stock,
-                        evaluation=existing.evaluation,
-                        updated_at=existing.updated_at,
-                        market_updated_at=now,
-                        evaluation_updated_at=existing.evaluation_updated_at,
-                    )
-                    gemini_skipped += 1
+                    if market_was_refreshed:
+                        try:
+                            persisted = _persist_market_data_entry(
+                                resolved_catalog_store,
+                                fresh_stock=fresh_stock,
+                                existing=existing,
+                                now=now,
+                            )
+                            market_updated.append(symbol)
+                            daily_views[symbol] = persisted
+                            gemini_skipped += 1
+                            succeeded_count += 1
+                        except Exception as exc:
+                            errors.append(f"{symbol}: {CATALOG_SAVE_ERROR_MESSAGE}")
+                            logger.warning(
+                                "Échec d'enregistrement des données marché pour %s (%s) : %s",
+                                symbol,
+                                type(exc).__name__,
+                                exc,
+                            )
+                    else:
+                        daily_views[symbol] = existing
+                        gemini_skipped += 1
+                        succeeded_count += 1
                     continue
 
                 try:
@@ -1444,18 +1732,26 @@ def create_app(
                     continue
 
                 try:
+                    market_ts = (
+                        now
+                        if market_was_refreshed or existing is None
+                        else (existing.market_updated_at or existing.updated_at)
+                    )
                     entry = CatalogEntry(
                         symbol=symbol,
                         stock=fresh_stock,
                         evaluation=evaluation,
                         updated_at=now,
-                        market_updated_at=now,
+                        market_updated_at=market_ts,
                         evaluation_updated_at=now,
                     )
                     resolved_catalog_store.save_entry(entry)
                     updated.append(symbol)
+                    if market_was_refreshed:
+                        market_updated.append(symbol)
                     gemini_updated[reason] += 1
                     daily_views[symbol] = entry
+                    succeeded_count += 1
                 except Exception as exc:
                     errors.append(f"{symbol}: {CATALOG_SAVE_ERROR_MESSAGE}")
                     logger.warning(
@@ -1465,8 +1761,7 @@ def create_app(
                         exc,
                     )
 
-        # Un run où tous les titres actifs sont "fresh" (gemini_skipped > 0) reste un succès HTTP 200.
-        succeeded_count = len(updated) + gemini_skipped
+        # Un run où tous les titres actifs sont "fresh" (cooldown ou gemini_skipped) reste un succès HTTP 200.
         all_active_failed = len(active_symbols) > 0 and succeeded_count == 0
         alerts_summary = _dispatch_refresh_alerts(
             profiles=config.profiles,
@@ -1478,8 +1773,11 @@ def create_app(
         )
         payload: dict[str, Any] = {
             "status": "error" if all_active_failed else ("ok" if not errors else "partial_error"),
+            "include_gemini": include_gemini,
             "active_count": len(active_symbols),
             "updated": updated,
+            "market_updated": market_updated,
+            "market_skipped_cooldown": market_skipped_cooldown,
             "gemini_updated": gemini_updated,
             "gemini_skipped": gemini_skipped,
             "deleted": deleted,
@@ -2679,11 +2977,43 @@ def create_app(
 
         _mutate_authenticated_profile(profile.id, _apply, action_label="api_buy")
         assert result_position is not None
-        return {
+        catalog_entry: CatalogEntry | None = None
+        market_refreshed = False
+        market_warning: str | None = None
+        try:
+            catalog_entry, market_refreshed = _ensure_symbol_market_data(
+                symbol,
+                actor_type="user",
+                actor_id=profile.id,
+                operation="position_buy",
+            )
+        except Exception as exc:
+            market_warning = format_safe_symbol_error(exc)
+            logger.warning(
+                "Impossible de rafraîchir les données marché pour %s après achat (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                exc,
+            )
+        evaluation_refreshed, evaluation_warning = _ensure_symbol_initial_evaluation(
+            catalog_entry,
+            symbol=symbol,
+            actor_type="user",
+            actor_id=profile.id,
+            operation="position_add",
+        )
+        response_payload: dict[str, Any] = {
             "status": "ok",
             "message": f"Achat enregistré : +{quantity:g} {symbol}",
             "position": result_position.model_dump(mode="json"),
+            "market_refreshed": market_refreshed,
+            "evaluation_refreshed": evaluation_refreshed,
         }
+        if market_warning is not None:
+            response_payload["market_warning"] = market_warning
+        if evaluation_warning is not None:
+            response_payload["evaluation_warning"] = evaluation_warning
+        return response_payload
 
     @application.post("/api/positions/sell")
     def api_positions_sell(
@@ -2787,11 +3117,43 @@ def create_app(
 
         _mutate_authenticated_profile(profile.id, _apply, action_label="api_watch")
         assert result_position is not None
-        return {
+        catalog_entry: CatalogEntry | None = None
+        market_refreshed = False
+        market_warning: str | None = None
+        try:
+            catalog_entry, market_refreshed = _ensure_symbol_market_data(
+                symbol,
+                actor_type="user",
+                actor_id=profile.id,
+                operation="position_watch",
+            )
+        except Exception as exc:
+            market_warning = format_safe_symbol_error(exc)
+            logger.warning(
+                "Impossible de rafraîchir les données marché pour %s après ajout watchlist (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                exc,
+            )
+        evaluation_refreshed, evaluation_warning = _ensure_symbol_initial_evaluation(
+            catalog_entry,
+            symbol=symbol,
+            actor_type="user",
+            actor_id=profile.id,
+            operation="position_add",
+        )
+        response_payload: dict[str, Any] = {
             "status": "ok",
             "message": f"{symbol} ajouté à la watchlist.",
             "position": result_position.model_dump(mode="json"),
+            "market_refreshed": market_refreshed,
+            "evaluation_refreshed": evaluation_refreshed,
         }
+        if market_warning is not None:
+            response_payload["market_warning"] = market_warning
+        if evaluation_warning is not None:
+            response_payload["evaluation_warning"] = evaluation_warning
+        return response_payload
 
     @application.delete("/api/positions/{symbol}")
     def api_positions_delete(
@@ -2914,12 +3276,17 @@ def create_app(
                 detail=str(exc),
             ) from exc
 
+        now = datetime.now(UTC)
+        catalog_store = _get_catalog_store()
         try:
-            fresh_stock = _track_market_data(
-                operation="search",
+            entry, market_refreshed = _ensure_symbol_market_data(
+                normalized,
                 actor_type="user",
                 actor_id=profile.id,
-            ).get(normalized)
+                operation="search",
+                catalog_store=catalog_store,
+                now=now,
+            )
         except StockNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -2931,41 +3298,8 @@ def create_app(
                 detail=format_safe_symbol_error(exc),
             ) from exc
 
-        now = datetime.now(UTC)
-        catalog_store = _get_catalog_store()
-        entry: CatalogEntry | None = None
-        try:
-            existing_symbols = {item.strip().upper() for item in catalog_store.list_symbols()}
-            try:
-                max_catalog_entries = resolve_max_catalog_entries()
-            except ValueError as cfg_exc:
-                logger.warning(
-                    "Configuration %s invalide, défaut appliqué : %s",
-                    MAX_CATALOG_ENTRIES_ENV_VAR,
-                    cfg_exc,
-                )
-                max_catalog_entries = MAX_CATALOG_ENTRIES
-            if normalized not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
-                logger.warning(
-                    "Plafond du catalogue atteint (%d/%d) : %s ne sera pas persisté.",
-                    len(existing_symbols),
-                    max_catalog_entries,
-                    normalized,
-                )
-                entry = merge_catalog_market_data(None, fresh_stock, updated_at=now)
-            elif isinstance(catalog_store, _SupportsMarketDataUpdate):
-                # Mise à jour atomique/transactionnelle pour ne pas écraser une évaluation concurrente.
-                entry = catalog_store.update_market_data(fresh_stock, updated_at=now)
-            else:
-                existing = _get_catalog_entry_safe(normalized)
-                entry = merge_catalog_market_data(existing, fresh_stock, updated_at=now)
-                catalog_store.save_entry(entry)
-        except Exception as exc:
-            logger.warning("Impossible de mettre en cache %s : %s", normalized, exc)
-            existing = _get_catalog_entry_safe(normalized)
-            entry = merge_catalog_market_data(existing, fresh_stock, updated_at=now)
-
-        market_updated_at = entry.market_updated_at or now
+        assert entry is not None
+        market_updated_at = entry.market_updated_at or entry.updated_at
         existing_eval = entry.evaluation
         eval_updated_at: datetime | None = (
             (entry.evaluation_updated_at or entry.updated_at)
@@ -2981,6 +3315,7 @@ def create_app(
             "evaluation_updated_at": (
                 eval_updated_at.isoformat() if eval_updated_at is not None else None
             ),
+            "market_refreshed": market_refreshed,
         }
 
     @application.post("/api/eval/{symbol}")

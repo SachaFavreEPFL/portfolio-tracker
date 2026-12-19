@@ -584,6 +584,8 @@ def test_business_api_endpoints_and_strict_session_isolation(
     assert buy_resp.status_code == 200
     assert buy_resp.json()["position"]["symbol"] == "ASML.AS"
     assert buy_resp.json()["position"]["shares"] == 2.0
+    assert buy_resp.json()["market_refreshed"] is True
+    assert buy_resp.json()["evaluation_refreshed"] is True
 
     sell_bad = alice_client.post("/api/positions/sell", json={"symbol": "ASML.AS", "quantity": 5})
     assert sell_bad.status_code == 400
@@ -617,9 +619,10 @@ def test_business_api_endpoints_and_strict_session_isolation(
     assert eval_cached.json()["cached"] is True
     assert eval_cached.json()["evaluation"]["score"] == 72
 
+    # ASML.AS a déjà été évalué initialement lors de l'achat d'Alice : hit catalogue partagé.
     eval_fresh = carol_client.post("/api/eval/ASML.AS")
     assert eval_fresh.status_code == 200
-    assert eval_fresh.json()["cached"] is False
+    assert eval_fresh.json()["cached"] is True
     assert eval_fresh.json()["evaluation"]["score"] == 84
 
     eval_missing = alice_client.post("/api/eval/NOPE")
@@ -3739,3 +3742,308 @@ def test_resolve_max_catalog_entries_default_valid_and_invalid(
         monkeypatch.setenv(MAX_CATALOG_ENTRIES_ENV_VAR, bad_value)
         with pytest.raises(ValueError):
             resolve_max_catalog_entries()
+
+
+def test_api_positions_buy_and_watch_fetch_market_and_initial_gemini_when_missing_or_stale(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    fresh_ts = now - timedelta(minutes=5)
+    stale_ts = now - timedelta(minutes=45)
+    old_eval_ts = now - timedelta(days=2)
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-pos-refresh")
+    # NVDA : données marché obsolètes (>= 30 min) mais évaluation déjà présente -> yfinance oui, Gemini non.
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="NVDA",
+            stock=StockData(symbol="NVDA", name="NVIDIA", price=100.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="NVDA",
+                verdict="ACHAT",
+                score=79,
+                comment="Déjà évalué.",
+                summary="Synthèse NVDA.",
+                strengths=["Leader GPU"],
+                risks=["Valorisation"],
+                model="gemini-existing",
+            ),
+            updated_at=stale_ts,
+            market_updated_at=stale_ts,
+            evaluation_updated_at=old_eval_ts,
+        )
+    )
+    # AAPL : données marché fraîches (< 30 min) et évaluation présente -> ni yfinance ni Gemini.
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=195.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=72,
+                comment="Déjà évalué.",
+                summary="Synthèse AAPL.",
+                strengths=["Marges"],
+                risks=["Régulation"],
+                model="gemini-existing",
+            ),
+            updated_at=fresh_ts,
+            market_updated_at=fresh_ts,
+            evaluation_updated_at=old_eval_ts,
+        )
+    )
+    # META : données marché fraîches (< 30 min) mais sans évaluation -> yfinance non, Gemini oui.
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="META",
+            stock=StockData(symbol="META", name="Meta", price=500.0, currency="USD"),
+            evaluation=None,
+            updated_at=fresh_ts,
+            market_updated_at=fresh_ts,
+            evaluation_updated_at=None,
+        )
+    )
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com", positions=[])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    market_data = _FakeMarketDataProvider(
+        {
+            "ASML.AS": StockData(symbol="ASML.AS", name="ASML", price=700.0, currency="EUR"),
+            "NVDA": StockData(symbol="NVDA", name="NVIDIA", price=125.0, currency="USD"),
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=210.0, currency="USD"),
+            "META": StockData(symbol="META", name="Meta", price=520.0, currency="USD"),
+        }
+    )
+    evaluator = _FakeEvaluator()
+    usage_store = InMemoryApiUsageStore()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        api_usage_store=usage_store,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # 1. Achat d'un titre absent du catalogue -> yfinance + Gemini initial.
+    buy_asml = client.post("/api/positions/buy", json={"symbol": "ASML.AS", "quantity": 1})
+    assert buy_asml.status_code == 200
+    body_asml = buy_asml.json()
+    assert body_asml["market_refreshed"] is True
+    assert body_asml["evaluation_refreshed"] is True
+    assert "market_warning" not in body_asml
+    assert "evaluation_warning" not in body_asml
+    assert market_data.calls == [("ASML.AS", True)]
+    assert evaluator.calls == ["ASML.AS"]
+    asml_entry = catalog_store.get_entry("ASML.AS")
+    assert asml_entry is not None
+    assert asml_entry.stock.price == 700.0
+    assert asml_entry.evaluation is not None and asml_entry.evaluation.score == 84
+    assert asml_entry.market_updated_at is not None
+    assert asml_entry.evaluation_updated_at is not None
+
+    # 2. Watchlist d'un titre obsolète mais déjà évalué -> yfinance oui, Gemini non.
+    market_data.calls.clear()
+    evaluator.calls.clear()
+    watch_nvda = client.post("/api/positions/watch", json={"symbol": "NVDA"})
+    assert watch_nvda.status_code == 200
+    body_nvda = watch_nvda.json()
+    assert body_nvda["market_refreshed"] is True
+    assert body_nvda["evaluation_refreshed"] is False
+    assert "market_warning" not in body_nvda
+    assert "evaluation_warning" not in body_nvda
+    assert market_data.calls == [("NVDA", True)]
+    assert evaluator.calls == []
+    nvda_entry = catalog_store.get_entry("NVDA")
+    assert nvda_entry is not None
+    assert nvda_entry.stock.price == 125.0
+    assert nvda_entry.market_updated_at is not None and nvda_entry.market_updated_at > stale_ts
+    assert nvda_entry.evaluation is not None and nvda_entry.evaluation.score == 79
+    assert nvda_entry.evaluation_updated_at == old_eval_ts
+
+    # 3. Watchlist d'un titre frais et déjà évalué -> 0 appel yfinance et 0 appel Gemini.
+    market_data.calls.clear()
+    evaluator.calls.clear()
+    watch_aapl = client.post("/api/positions/watch", json={"symbol": "AAPL"})
+    assert watch_aapl.status_code == 200
+    body_aapl = watch_aapl.json()
+    assert body_aapl["market_refreshed"] is False
+    assert body_aapl["evaluation_refreshed"] is False
+    assert market_data.calls == []
+    assert evaluator.calls == []
+
+    # 4. Achat d'un titre frais mais sans évaluation -> 0 appel yfinance, Gemini initial appelé.
+    market_data.calls.clear()
+    evaluator.calls.clear()
+    buy_meta = client.post("/api/positions/buy", json={"symbol": "META", "quantity": 1})
+    assert buy_meta.status_code == 200
+    body_meta = buy_meta.json()
+    assert body_meta["market_refreshed"] is False
+    assert body_meta["evaluation_refreshed"] is True
+    assert market_data.calls == []
+    assert evaluator.calls == ["META"]
+    meta_entry = catalog_store.get_entry("META")
+    assert meta_entry is not None
+    assert meta_entry.stock.price == 500.0
+    assert meta_entry.market_updated_at == fresh_ts
+    assert meta_entry.evaluation is not None and meta_entry.evaluation.score == 84
+
+    gemini_add_logs = [
+        log
+        for log in usage_store.logs
+        if log.provider == "gemini" and log.operation == "position_add"
+    ]
+    assert [log.symbols for log in gemini_add_logs] == [["ASML.AS"], ["META"]]
+
+
+def test_api_positions_buy_and_watch_are_best_effort_on_yfinance_and_gemini_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    secret_yf = "YF_SECRET_ADD_123"
+    secret_ai = "AIza_SECRET_ADD_456"
+
+    class _FailingMarketProvider:
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            _ = force_refresh
+            if symbol == "FAILYF":
+                raise MarketDataError(f"Erreur yfinance {secret_yf}")
+            return StockData(symbol=symbol, name=f"{symbol} Corp", price=150.0, currency="USD")
+
+    class _FailingGeminiEvaluator:
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            raise EvaluationError(f"Erreur Gemini sur {stock.symbol} ({secret_ai})")
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com", positions=[])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-best-effort")
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FailingMarketProvider(),
+        evaluator=_FailingGeminiEvaluator(),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Échec yfinance sur buy -> HTTP 200, position enregistrée, warning sûr.
+    buy_resp = client.post("/api/positions/buy", json={"symbol": "FAILYF", "quantity": 2})
+    assert buy_resp.status_code == 200
+    assert secret_yf not in buy_resp.text
+    buy_body = buy_resp.json()
+    assert buy_body["position"]["symbol"] == "FAILYF"
+    assert buy_body["market_refreshed"] is False
+    assert buy_body["evaluation_refreshed"] is False
+    assert "market_warning" in buy_body
+    assert "evaluation_warning" not in buy_body
+
+    # Succès yfinance + échec Gemini sur watch -> HTTP 200, watchlist enregistrée, marché persisté.
+    watch_resp = client.post("/api/positions/watch", json={"symbol": "FAILAI"})
+    assert watch_resp.status_code == 200
+    assert secret_ai not in watch_resp.text
+    watch_body = watch_resp.json()
+    assert watch_body["position"]["symbol"] == "FAILAI"
+    assert watch_body["market_refreshed"] is True
+    assert watch_body["evaluation_refreshed"] is False
+    assert "market_warning" not in watch_body
+    assert "evaluation_warning" in watch_body
+
+    saved = catalog_store.get_entry("FAILAI")
+    assert saved is not None
+    assert saved.stock.price == 150.0
+    assert saved.evaluation is None
+
+
+def test_api_search_stock_respects_30min_market_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    fresh_ts = now - timedelta(minutes=10)
+    stale_ts = now - timedelta(minutes=35)
+    old_eval_ts = now - timedelta(days=1)
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-search-cd")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=195.0, currency="USD"),
+            evaluation=None,
+            updated_at=fresh_ts,
+            market_updated_at=fresh_ts,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="MSFT",
+            stock=StockData(symbol="MSFT", name="Microsoft", price=380.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="MSFT",
+                verdict="ACHAT",
+                score=81,
+                comment="Solide.",
+                summary="Synthèse MSFT.",
+                strengths=["Cloud"],
+                risks=["Concurrence"],
+                model="gemini-existing",
+            ),
+            updated_at=stale_ts,
+            market_updated_at=stale_ts,
+            evaluation_updated_at=old_eval_ts,
+        )
+    )
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com", positions=[])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=222.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+        }
+    )
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Entrée fraîche (< 30 min) -> aucun appel yfinance, prix caché renvoyé.
+    resp_fresh = client.post("/api/stocks/AAPL/search")
+    assert resp_fresh.status_code == 200
+    body_fresh = resp_fresh.json()
+    assert body_fresh["market_refreshed"] is False
+    assert body_fresh["stock"]["price"] == 195.0
+    assert market_data.calls == []
+
+    # Entrée obsolète (>= 30 min) -> yfinance appelé, évaluation préservée.
+    resp_stale = client.post("/api/stocks/MSFT/search")
+    assert resp_stale.status_code == 200
+    body_stale = resp_stale.json()
+    assert body_stale["market_refreshed"] is True
+    assert body_stale["stock"]["price"] == 400.0
+    assert body_stale["evaluation"]["score"] == 81
+    assert market_data.calls == [("MSFT", True)]
+
+    msft_entry = catalog_store.get_entry("MSFT")
+    assert msft_entry is not None
+    assert msft_entry.stock.price == 400.0
+    assert msft_entry.market_updated_at is not None and msft_entry.market_updated_at > stale_ts
+    assert msft_entry.evaluation_updated_at == old_eval_ts
+

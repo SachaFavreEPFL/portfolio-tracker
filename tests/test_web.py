@@ -41,8 +41,10 @@ from portfolio_tracker.web import (
     CATALOG_REFRESH_OIDC_AUDIENCE_ENV_VAR,
     CLOUD_RUN_SERVICE_ENV_VAR,
     DEFAULT_AI_COOLDOWN_SECONDS,
+    DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS,
     ENABLE_DOCS_ENV_VAR,
     LOG_LEVEL_ENV_VAR,
+    MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
     MONTHLY_DEPENDENCIES_ERROR_MESSAGE,
     MONTHLY_JOB_OIDC_AUDIENCE_ENV_VAR,
     MONTHLY_JOB_OIDC_EMAIL_ENV_VAR,
@@ -60,6 +62,7 @@ from portfolio_tracker.web import (
     resolve_ai_cooldown_seconds,
     resolve_catalog_gemini_max_age_days,
     resolve_catalog_gemini_price_delta_pct,
+    resolve_market_refresh_cooldown_seconds,
     should_refresh_gemini,
 )
 
@@ -1192,7 +1195,7 @@ def test_refresh_catalog_rejects_unauthenticated_with_403_and_accepts_oidc(
         == 403
     )
     ok_resp = oidc_client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={"Authorization": "Bearer valid-oidc"},
     )
     assert ok_resp.status_code == 200
@@ -1230,7 +1233,7 @@ def test_refresh_catalog_rejects_concurrent_execution_with_409(tmp_path: Path) -
 
     def _run_first() -> None:
         with TestClient(app) as client_one:
-            resp = client_one.post("/jobs/refresh-catalog", headers=headers)
+            resp = client_one.post("/jobs/refresh-catalog?include_gemini=true", headers=headers)
             first_result.append(resp.status_code)
 
     worker = threading.Thread(target=_run_first)
@@ -1292,15 +1295,18 @@ def test_refresh_catalog_unions_profiles_and_purges_only_true_orphans(tmp_path: 
     client = TestClient(app)
 
     response = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: secret},
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
+    assert body["include_gemini"] is True
     assert body["active_count"] == 3
     assert body["updated"] == ["AAPL", "NVDA", "SHARED"]
+    assert body["market_updated"] == ["AAPL", "NVDA", "SHARED"]
+    assert body["market_skipped_cooldown"] == 0
     assert body["deleted"] == ["ORPHAN"]
     assert body["errors"] == []
 
@@ -1369,7 +1375,7 @@ def test_refresh_catalog_zero_pollution_on_yfinance_errors_and_sanitizes_secrets
     client = TestClient(app)
 
     response = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: secret},
     )
 
@@ -1426,7 +1432,7 @@ def test_refresh_catalog_rejects_invalid_or_missing_stock_price_without_gemini_o
     client = TestClient(app)
 
     response = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: secret},
     )
 
@@ -1487,7 +1493,7 @@ def test_refresh_catalog_short_circuits_on_gemini_auth_error_and_returns_500_if_
     client = TestClient(app)
 
     response = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: secret},
     )
 
@@ -1644,7 +1650,7 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
     client = TestClient(app)
 
     response = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: secret},
     )
 
@@ -1652,8 +1658,11 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
     body = response.json()
     assert body == {
         "status": "ok",
+        "include_gemini": True,
         "active_count": 2,
         "updated": [],
+        "market_updated": ["AAPL", "MSFT"],
+        "market_skipped_cooldown": 0,
         "gemini_updated": {"missing": 0, "ttl_expired": 0, "price_delta": 0},
         "gemini_skipped": 2,
         "deleted": [],
@@ -1661,14 +1670,18 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         "alerts": {"sent": 0, "triggered": 2, "skipped": 0, "errors": []},
     }
     assert evaluator.calls == []
-    assert catalog_store.save_calls == []
+    assert catalog_store.save_calls == ["AAPL", "MSFT"]
 
-    # L'updated_at et l'évaluation d'origine restent intacts sur disque.
+    # Les cours frais sont persistés mais l'évaluation et son horodatage restent intacts.
     aapl_entry = catalog_store.get_entry("AAPL")
     msft_entry = catalog_store.get_entry("MSFT")
-    assert aapl_entry is not None and aapl_entry.updated_at == original_aapl_dt
+    assert aapl_entry is not None and aapl_entry.stock.price == 205.0
+    assert aapl_entry.market_updated_at is not None and aapl_entry.market_updated_at > original_aapl_dt
+    assert aapl_entry.evaluation_updated_at == original_aapl_dt
     assert aapl_entry.evaluation is not None and aapl_entry.evaluation.score == 81
-    assert msft_entry is not None and msft_entry.updated_at == original_msft_dt
+    assert msft_entry is not None and msft_entry.stock.price == 384.0
+    assert msft_entry.market_updated_at is not None and msft_entry.market_updated_at > original_msft_dt
+    assert msft_entry.evaluation_updated_at == original_msft_dt
     assert msft_entry.evaluation is not None and msft_entry.evaluation.score == 74
 
 
@@ -1725,15 +1738,18 @@ def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
     client = TestClient(app)
 
     response = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: secret},
     )
 
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
+    assert body["include_gemini"] is True
     assert body["active_count"] == 4
     assert body["updated"] == ["DOWN6", "STALE", "UP5"]
+    assert body["market_updated"] == ["CALM", "DOWN6", "STALE", "UP5"]
+    assert body["market_skipped_cooldown"] == 0
     assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 1, "price_delta": 2}
     assert body["gemini_skipped"] == 1
     assert body["deleted"] == []
@@ -1751,7 +1767,9 @@ def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
     assert down6_entry.evaluation is not None and down6_entry.evaluation.model == "gemini-test"
     assert stale_entry is not None and stale_entry.stock.price == 50.0
     assert stale_entry.updated_at > expired_dt
-    assert calm_entry is not None and calm_entry.updated_at == recent_dt
+    assert calm_entry is not None and calm_entry.stock.price == 102.0
+    assert calm_entry.market_updated_at is not None and calm_entry.market_updated_at > recent_dt
+    assert calm_entry.evaluation_updated_at == recent_dt
     assert calm_entry.evaluation is not None and calm_entry.evaluation.score == 88
 
 
@@ -2143,7 +2161,7 @@ def test_refresh_catalog_uses_dedicated_oidc_audience_and_logs_actual_path(
 
     # Acceptation 200 avec un jeton valide pour l'audience dédiée.
     accepted = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={"Authorization": "Bearer token-for-refresh"},
     )
     assert accepted.status_code == 200
@@ -2927,7 +2945,7 @@ def test_refresh_catalog_records_job_usage_telemetry_and_skips_fresh_gemini(
     )
     client = TestClient(app)
     resp = client.post(
-        "/jobs/refresh-catalog",
+        "/jobs/refresh-catalog?include_gemini=true",
         headers={MONTHLY_JOB_SECRET_HEADER: "job-secret"},
     )
     assert resp.status_code == 200
@@ -3104,3 +3122,197 @@ def test_yfinance_local_cache_hit_does_not_emit_usage_log(tmp_path: Path) -> Non
     provider.get("AAPL")
     assert provider.last_call_was_cache_hit() is True
     assert calls == 1
+
+
+def test_resolve_market_refresh_cooldown_seconds_default_valid_and_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR, raising=False)
+    assert resolve_market_refresh_cooldown_seconds() == DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
+    assert DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS == 1800
+
+    monkeypatch.setenv(MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR, " 600 ")
+    assert resolve_market_refresh_cooldown_seconds() == 600
+
+    monkeypatch.setenv(MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR, "0")
+    assert resolve_market_refresh_cooldown_seconds() == 0
+
+    for invalid in ("-1", "abc", "12.5", "true"):
+        monkeypatch.setenv(MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR, invalid)
+        with pytest.raises(ValueError, match=MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR):
+            resolve_market_refresh_cooldown_seconds()
+
+    for invalid_arg in (True, False, -5):
+        with pytest.raises(ValueError, match=MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR):
+            resolve_market_refresh_cooldown_seconds(invalid_arg)
+
+
+def test_refresh_catalog_default_flex_update_skips_gemini_persists_market_and_respects_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import portfolio_tracker.web as web_module
+
+    def _forbid_gemini(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Gemini ne doit pas être initialisé par défaut sur /jobs/refresh-catalog")
+
+    monkeypatch.setattr(web_module, "GeminiStockEvaluator", _forbid_gemini)
+
+    now = datetime.now(UTC)
+    fresh_ts = now - timedelta(minutes=10)
+    stale_ts = now - timedelta(minutes=45)
+    old_eval_ts = now - timedelta(days=2)
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-flex-update")
+    # FRESH : market_updated_at < 30 min -> aucun appel yfinance.
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="FRESH",
+            stock=StockData(symbol="FRESH", name="Fresh Corp", price=100.0, currency="USD"),
+            evaluation=_sample_catalog_entry("FRESH", price=100.0, score=90).evaluation,
+            updated_at=fresh_ts,
+            market_updated_at=fresh_ts,
+            evaluation_updated_at=old_eval_ts,
+        )
+    )
+    # STALE : market_updated_at >= 30 min -> yfinance appelé, evaluation préservée.
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="STALE",
+            stock=StockData(symbol="STALE", name="Stale Corp", price=50.0, currency="USD"),
+            evaluation=_sample_catalog_entry("STALE", price=50.0, score=77).evaluation,
+            updated_at=stale_ts,
+            market_updated_at=stale_ts,
+            evaluation_updated_at=old_eval_ts,
+        )
+    )
+
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="FRESH", shares=1.0),
+            PortfolioPosition(symbol="STALE", shares=1.0),
+            PortfolioPosition(symbol="NEW", shares=0.0),
+        ]
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "FRESH": StockData(symbol="FRESH", name="Fresh Corp", price=111.0, currency="USD"),
+            "STALE": StockData(symbol="STALE", name="Stale Corp", price=55.0, currency="USD"),
+            "NEW": StockData(symbol="NEW", name="New Corp", price=80.0, currency="USD"),
+        }
+    )
+
+    secret = "refresh-secret-flex"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=None,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    resp = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["include_gemini"] is False
+    assert body["active_count"] == 3
+    assert body["updated"] == []
+    assert body["market_updated"] == ["NEW", "STALE"]
+    assert body["market_skipped_cooldown"] == 1
+    assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 0, "price_delta": 0}
+    assert body["gemini_skipped"] == 0
+    assert body["errors"] == []
+
+    # Seuls NEW et STALE ont déclenché yfinance.
+    assert market_data.requested_calls == [("NEW", True), ("STALE", True)]
+
+    fresh_entry = catalog_store.get_entry("FRESH")
+    assert fresh_entry is not None
+    assert fresh_entry.stock.price == 100.0
+    assert fresh_entry.market_updated_at == fresh_ts
+    assert fresh_entry.evaluation is not None and fresh_entry.evaluation.score == 90
+
+    stale_entry = catalog_store.get_entry("STALE")
+    assert stale_entry is not None
+    assert stale_entry.stock.price == 55.0
+    assert stale_entry.market_updated_at is not None and stale_entry.market_updated_at > stale_ts
+    assert stale_entry.evaluation is not None and stale_entry.evaluation.score == 77
+    assert stale_entry.evaluation_updated_at == old_eval_ts
+
+    new_entry = catalog_store.get_entry("NEW")
+    assert new_entry is not None
+    assert new_entry.stock.price == 80.0
+    assert new_entry.evaluation is None
+
+    # Second run immédiat : les 3 actions sont en cooldown -> HTTP 200 et 0 appel yfinance.
+    market_data.requested_calls.clear()
+    second_resp = client.post(
+        "/jobs/refresh-catalog",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+    assert second_resp.status_code == 200
+    second_body = second_resp.json()
+    assert second_body["status"] == "ok"
+    assert second_body["market_skipped_cooldown"] == 3
+    assert second_body["market_updated"] == []
+    assert market_data.requested_calls == []
+
+
+def test_refresh_catalog_include_gemini_true_respects_market_cooldown(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    fresh_market_ts = now - timedelta(minutes=5)
+    expired_eval_ts = now - timedelta(days=10)
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-include-gemini-cd")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=190.0, currency="USD"),
+            evaluation=_sample_catalog_entry("AAPL", price=190.0, score=70).evaluation,
+            updated_at=expired_eval_ts,
+            market_updated_at=fresh_market_ts,
+            evaluation_updated_at=expired_eval_ts,
+        )
+    )
+    profile = _sample_profile(positions=[PortfolioPosition(symbol="AAPL", shares=1.0)])
+    market_data = _FakeMarketDataProvider(
+        {"AAPL": StockData(symbol="AAPL", name="Apple", price=220.0, currency="USD")}
+    )
+    evaluator = _FakeContextEvaluator()
+    secret = "refresh-secret-gemini-cd"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    resp = client.post(
+        "/jobs/refresh-catalog?include_gemini=true",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["include_gemini"] is True
+    assert body["market_skipped_cooldown"] == 1
+    assert body["market_updated"] == []
+    assert body["updated"] == ["AAPL"]
+    assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 1, "price_delta": 0}
+    assert market_data.requested_calls == []
+    assert evaluator.calls == [("AAPL", None)]
+
+    entry = catalog_store.get_entry("AAPL")
+    assert entry is not None
+    assert entry.stock.price == 190.0
+    assert entry.market_updated_at == fresh_market_ts
+    assert entry.evaluation_updated_at is not None and entry.evaluation_updated_at > expired_eval_ts
+
