@@ -161,8 +161,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const rebalanceAlerts = alerts.filter((a) => a.kind === 'REBALANCE');
   const watchAlerts = alerts.filter((a) => a.kind === 'WATCH');
 
-  const totalPositions = portfolio?.positions.length ?? 0;
-
   const filteredPositions = useMemo(() => {
     if (!portfolio) return [];
     const filtered = portfolio.positions.filter((pos) => {
@@ -338,25 +336,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
             ))}
         </section>
       )}
-
-      {/* KPI compact : valeur totale */}
-      <div className="card-surface px-4 py-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <div className="flex flex-wrap items-baseline gap-2.5">
-          <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-            Valeur totale
-          </span>
-          <p className="text-xl sm:text-2xl font-bold tabular-nums leading-none">
-            {portfolio ? formatMoney(portfolio.total_value, currency) : '—'}
-          </p>
-        </div>
-        {portfolio && (
-          <p className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums">
-            {totalPositions} {totalPositions <= 1 ? 'position' : 'positions'}
-            {portfolio.cash > 0 &&
-              ` · dont ${formatMoney(portfolio.cash, currency)} en liquidités`}
-          </p>
-        )}
-      </div>
 
       {/* Graphique de répartition */}
       {portfolio && (

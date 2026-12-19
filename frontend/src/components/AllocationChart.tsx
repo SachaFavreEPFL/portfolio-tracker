@@ -228,7 +228,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     return () => observer.disconnect();
   }, [viewMode, groups.length]);
 
-  const treemapHeight = 240;
+  const treemapHeight = 280;
   const treemapRects = useMemo(
     () => computeTreemapRects(groups, treemapWidth, treemapHeight),
     [groups, treemapWidth]
@@ -280,7 +280,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   const legendScrollClass = showAllGroups
     ? ''
     : `${
-        viewMode === 'donut' ? 'max-h-[260px] md:max-h-[240px]' : 'max-h-[240px]'
+        viewMode === 'donut' ? 'max-h-[280px]' : 'max-h-[280px]'
       } overflow-y-auto pr-1 [scrollbar-width:thin] [scrollbar-color:rgba(148,163,184,0.45)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300/70 dark:[&::-webkit-scrollbar-thumb]:bg-white/15`;
 
   return (
@@ -364,21 +364,21 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
         <div
           className={
             viewMode === 'donut'
-              ? 'grid grid-cols-1 md:grid-cols-[196px_1fr] gap-6 items-start'
+              ? 'grid grid-cols-1 md:grid-cols-[228px_1fr] gap-6 items-start'
               : 'flex flex-col gap-5'
           }
         >
           {/* Visualisation principale : Donut SVG ou Treemap proportionnelle */}
           {viewMode === 'donut' ? (
-            <div className="relative mx-auto w-48 h-48 flex items-center justify-center md:sticky md:top-4">
-              <svg viewBox="0 0 180 180" className="w-48 h-48 -rotate-90 overflow-visible">
+            <div className="relative mx-auto w-56 h-56 flex items-center justify-center md:sticky md:top-4">
+              <svg viewBox="0 0 180 180" className="w-56 h-56 -rotate-90 overflow-visible">
                 <circle
                   cx="90"
                   cy="90"
                   r={radius}
                   fill="none"
                   stroke="currentColor"
-                  strokeWidth="18"
+                  strokeWidth="20"
                   className="text-slate-200/80 dark:text-white/[0.06]"
                 />
                 {donutSegments.map(({ group, dashLength, dashOffset }) => {
@@ -393,7 +393,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
                       r={radius}
                       fill="none"
                       stroke={group.color}
-                      strokeWidth={isActive ? 23 : 18}
+                      strokeWidth={isActive ? 25 : 20}
                       strokeDasharray={`${dashLength} ${circumference}`}
                       strokeDashoffset={dashOffset}
                       strokeLinecap="butt"
