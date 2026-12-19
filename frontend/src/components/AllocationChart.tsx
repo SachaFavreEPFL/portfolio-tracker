@@ -134,6 +134,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   }, [dimension, viewMode, expandedKey, showAllGroups]);
 
   const treemapRef = useRef<HTMLDivElement | null>(null);
+  const legendScrollRef = useRef<HTMLDivElement | null>(null);
   const legendItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const [treemapWidth, setTreemapWidth] = useState<number>(560);
 
@@ -165,6 +166,22 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     setShowAllGroups(false);
   };
 
+  const scrollLegendItemToTop = (key: string) => {
+    window.requestAnimationFrame(() => {
+      const item = legendItemRefs.current.get(key);
+      if (!item) return;
+      const container = legendScrollRef.current;
+      if (container && container.scrollHeight > container.clientHeight) {
+        const containerRect = container.getBoundingClientRect();
+        const itemRect = item.getBoundingClientRect();
+        const nextTop = container.scrollTop + (itemRect.top - containerRect.top);
+        container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+      } else {
+        item.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  };
+
   const handleGroupClick = (group: AllocationGroup, source: 'chart' | 'legend' = 'legend') => {
     if (group.key === 'CASH') return;
     if (isSymbolView) {
@@ -175,19 +192,20 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
       setExpandedKey((prev) => {
         const next = prev === group.key ? null : group.key;
         if (next && source === 'chart') {
-          window.requestAnimationFrame(() => {
-            legendItemRefs.current.get(next)?.scrollIntoView({
-              behavior: 'smooth',
-              block: 'nearest',
-            });
-          });
+          scrollLegendItemToTop(next);
         }
         return next;
       });
       return;
     }
     if (group.members.length === 0) return;
-    setExpandedKey((prev) => (prev === group.key ? null : group.key));
+    setExpandedKey((prev) => {
+      const next = prev === group.key ? null : group.key;
+      if (next && source === 'chart') {
+        scrollLegendItemToTop(next);
+      }
+      return next;
+    });
   };
 
   // Suit la largeur réelle du conteneur treemap pour conserver des proportions justes.
@@ -519,7 +537,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
 
           {/* Légende interactive & barres horizontales avec dépliage inline */}
           <div className="min-w-0 flex flex-col">
-            <div className={`space-y-1.5 ${legendScrollClass}`}>
+            <div ref={legendScrollRef} className={`space-y-1.5 ${legendScrollClass}`}>
             {groups.map((group) => {
               const isCash = group.key === 'CASH';
               const isSelected = expandedKey === group.key;
