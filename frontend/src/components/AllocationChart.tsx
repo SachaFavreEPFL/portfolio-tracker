@@ -182,14 +182,12 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
         const item = legendItemRefs.current.get(targetKey);
         if (!item) return;
         const container = legendScrollRef.current;
-        if (container && container.scrollHeight > container.clientHeight) {
-          const containerRect = container.getBoundingClientRect();
-          const itemRect = item.getBoundingClientRect();
-          const nextTop = container.scrollTop + (itemRect.top - containerRect.top);
-          container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
-        } else {
-          item.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
+        // Ne scrolle que la liste interne : sans débordement, scrollIntoView déplacerait toute la page.
+        if (!container || container.scrollHeight <= container.clientHeight) return;
+        const containerRect = container.getBoundingClientRect();
+        const itemRect = item.getBoundingClientRect();
+        const nextTop = container.scrollTop + (itemRect.top - containerRect.top);
+        container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
       });
     });
     return () => {
