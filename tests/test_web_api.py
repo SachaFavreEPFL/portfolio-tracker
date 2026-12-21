@@ -4654,5 +4654,44 @@ def test_api_push_endpoints_and_test_alert_send_push(
     assert unsub.json() == {"removed": True}
 
 
+def test_api_alerts_test_and_push_subscribe_rate_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker.web_push import InMemoryPushSubscriptionStore
+
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        alert_inbox_store=InMemoryAlertInboxStore(),
+        push_subscription_store=InMemoryPushSubscriptionStore(),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    for _ in range(5):
+        assert client.post("/api/alerts/test").status_code == 200
+    rate_limited_test = client.post("/api/alerts/test")
+    assert rate_limited_test.status_code == 429
+    assert "Retry-After" in rate_limited_test.headers
+
+    valid_sub = {
+        "endpoint": "https://fcm.googleapis.com/fcm/send/device-rate-limit",
+        "keys": {"p256dh": "p256dh-1", "auth": "auth-1"},
+    }
+    for _ in range(15):
+        assert client.post("/api/push/subscribe", json=valid_sub).status_code == 200
+    rate_limited_sub = client.post("/api/push/subscribe", json=valid_sub)
+    assert rate_limited_sub.status_code == 429
+    assert "Retry-After" in rate_limited_sub.headers
+
+
 
 

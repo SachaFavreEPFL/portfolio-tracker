@@ -245,9 +245,19 @@ def _resolve_ticker_with_lookup(
         return None, None, "ambiguous"
 
     if len(norm_query) >= 3:
+        query_tokens = norm_query.split()
+        query_token_set = set(query_tokens)
         partial_matches: dict[str, str] = {}
         for sym, name, norm_name in normalized_index:
-            if norm_query in norm_name or norm_name in norm_query:
+            name_tokens = norm_name.split()
+            name_token_set = set(name_tokens)
+            if not name_tokens:
+                continue
+            # Comparaison sur mots entiers pour éviter que des tickers/noms courts
+            # (ex. "eni", "dow", "aes", "bp") ne matchent au milieu d'un autre mot.
+            if query_token_set.issubset(name_token_set) or (
+                len(norm_name) >= 3 and name_token_set.issubset(query_token_set)
+            ):
                 partial_matches.setdefault(sym, name)
         if len(partial_matches) == 1:
             sym, name = next(iter(partial_matches.items()))

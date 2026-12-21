@@ -188,6 +188,9 @@ export const App: React.FC = () => {
         setSuggestInProgressRemote(true);
         setSuggestError(err.message);
         void fetchAdvisory();
+      } else if (err instanceof ApiError && err.status === 408) {
+        setSuggestError(err.message);
+        void fetchAdvisory();
       } else {
         setSuggestError(
           err instanceof ApiError
@@ -233,6 +236,9 @@ export const App: React.FC = () => {
       if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 409) {
         setAdviseInProgressRemote(true);
+        setAdviseError(err.message);
+        void fetchAdvisory();
+      } else if (err instanceof ApiError && err.status === 408) {
         setAdviseError(err.message);
         void fetchAdvisory();
       } else {

@@ -532,3 +532,39 @@ class TestImportRateLimitConfig:
         monkeypatch.setenv(IMPORT_RATE_LIMIT_WINDOW_SECONDS_ENV_VAR, "1800")
         assert resolve_import_rate_limit_max() == 12
         assert resolve_import_rate_limit_window_seconds() == 1800.0
+
+
+def test_resolve_ticker_deterministic_avoids_substring_false_positives() -> None:
+    index = [
+        {"symbol": "ENI.MI", "name": "Eni SpA"},
+        {"symbol": "DOW", "name": "Dow Inc."},
+        {"symbol": "AES", "name": "AES Corporation"},
+        {"symbol": "BP.L", "name": "BP plc"},
+        {"symbol": "GOOGL", "name": "Alphabet Class A"},
+    ]
+
+    assert resolve_ticker_deterministic(None, "Enigmatic Corp", index) == (
+        None,
+        None,
+        "not_found",
+    )
+    assert resolve_ticker_deterministic(None, "Shadow Tech", index) == (
+        None,
+        None,
+        "not_found",
+    )
+    assert resolve_ticker_deterministic(None, "Caesars Palace", index) == (
+        None,
+        None,
+        "not_found",
+    )
+    assert resolve_ticker_deterministic(None, "Bpz Energy", index) == (
+        None,
+        None,
+        "not_found",
+    )
+    assert resolve_ticker_deterministic(None, "Alphabet", index) == (
+        "GOOGL",
+        "Alphabet Class A",
+        "matched",
+    )

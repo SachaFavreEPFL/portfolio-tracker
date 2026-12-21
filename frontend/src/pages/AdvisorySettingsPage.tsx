@@ -355,12 +355,25 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       const registration = await navigator.serviceWorker.ready;
       if (pushSubscribed) {
         const existing = await registration.pushManager.getSubscription();
+        let backendError: unknown = null;
         if (existing) {
-          await api.unsubscribePush(existing.endpoint);
-          await existing.unsubscribe();
+          try {
+            await api.unsubscribePush(existing.endpoint);
+          } catch (err) {
+            backendError = err;
+          } finally {
+            await existing.unsubscribe().catch(() => undefined);
+          }
         }
         setPushSubscribed(false);
-        setAlertsMsg({ type: 'ok', text: 'Notifications push désactivées sur cet appareil.' });
+        if (backendError) {
+          setAlertsMsg({
+            type: 'error',
+            text: 'Notifications désactivées sur cet appareil, mais la synchronisation serveur a échoué.',
+          });
+        } else {
+          setAlertsMsg({ type: 'ok', text: 'Notifications push désactivées sur cet appareil.' });
+        }
         return;
       }
 
@@ -387,16 +400,21 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         userVisibleOnly: true,
         applicationServerKey: urlBase64ToUint8Array(keyInfo.public_key),
       });
-      const json = subscription.toJSON();
-      const p256dh = json.keys?.p256dh;
-      const auth = json.keys?.auth;
-      if (!json.endpoint || !p256dh || !auth) {
-        throw new Error('Abonnement push incomplet retourné par le navigateur.');
+      try {
+        const json = subscription.toJSON();
+        const p256dh = json.keys?.p256dh;
+        const auth = json.keys?.auth;
+        if (!json.endpoint || !p256dh || !auth) {
+          throw new Error('Abonnement push incomplet retourné par le navigateur.');
+        }
+        await api.subscribePush({
+          endpoint: json.endpoint,
+          keys: { p256dh, auth },
+        });
+      } catch (err) {
+        await subscription.unsubscribe().catch(() => undefined);
+        throw err;
       }
-      await api.subscribePush({
-        endpoint: json.endpoint,
-        keys: { p256dh, auth },
-      });
       setPushSubscribed(true);
       setAlertsMsg({ type: 'ok', text: 'Notifications push activées sur cet appareil.' });
     } catch (err) {

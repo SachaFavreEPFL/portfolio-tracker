@@ -38,6 +38,21 @@ DEFAULT_PUSH_SUBSCRIPTIONS_SUBCOLLECTION = "push_subscriptions"
 MAX_PUSH_ENDPOINT_LENGTH = 2048
 MAX_PUSH_SUBSCRIPTIONS_PER_PROFILE = 10
 DEFAULT_PUSH_TTL_SECONDS = 86_400
+DEFAULT_PUSH_REQUEST_TIMEOUT_SECONDS = 10
+
+_ALLOWED_PUSH_EXACT_HOSTS = frozenset(
+    {
+        "fcm.googleapis.com",
+        "android.googleapis.com",
+        "updates.push.services.mozilla.com",
+    }
+)
+_ALLOWED_PUSH_HOST_SUFFIXES = (
+    ".push.services.mozilla.com",
+    ".push.apple.com",
+    ".notify.windows.com",
+    ".wns.windows.com",
+)
 
 
 @dataclass(frozen=True)
@@ -54,8 +69,14 @@ def build_subscription_id(endpoint: str) -> str:
     return hashlib.sha256(endpoint.encode("utf-8")).hexdigest()[:24]
 
 
+def _is_allowed_push_hostname(hostname: str) -> bool:
+    if hostname in _ALLOWED_PUSH_EXACT_HOSTS:
+        return True
+    return any(hostname.endswith(suffix) for suffix in _ALLOWED_PUSH_HOST_SUFFIXES)
+
+
 def validate_push_endpoint(endpoint: str) -> str:
-    """Valide qu'un endpoint Web Push est une URL HTTPS publique de taille bornée."""
+    """Valide qu'un endpoint Web Push cible un service Push HTTPS autorisé et de taille bornée."""
     cleaned = endpoint.strip()
     if not cleaned:
         raise ValueError("L'endpoint Web Push ne peut pas être vide.")
@@ -68,17 +89,26 @@ def validate_push_endpoint(endpoint: str) -> str:
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError("L'endpoint Web Push doit utiliser le protocole HTTPS.")
-    hostname = parsed.hostname.strip().lower()
-    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".local"):
-        raise ValueError("L'endpoint Web Push ne peut pas cibler un hôte local.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("L'endpoint Web Push ne doit pas contenir d'identifiants.")
+    hostname = parsed.hostname.strip().lower().rstrip(".")
+    if (
+        hostname in {"localhost", "localhost.localdomain"}
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+        or hostname.endswith(".localhost")
+    ):
+        raise ValueError("L'endpoint Web Push ne peut pas cibler un hôte local ou interne.")
     try:
         ip = ipaddress.ip_address(hostname)
     except ValueError:
         ip = None
-    if ip is not None and (
-        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-    ):
-        raise ValueError("L'endpoint Web Push ne peut pas cibler une adresse IP privée.")
+    if ip is not None:
+        if not ip.is_global:
+            raise ValueError("L'endpoint Web Push ne peut pas cibler une adresse IP non publique.")
+        raise ValueError("L'endpoint Web Push doit cibler un fournisseur Web Push autorisé.")
+    if not _is_allowed_push_hostname(hostname):
+        raise ValueError("L'endpoint Web Push doit cibler un fournisseur Web Push autorisé.")
     return cleaned
 
 
@@ -341,6 +371,7 @@ def send_push_to_profile(
                 vapid_private_key=resolved_config.private_key,
                 vapid_claims={"sub": resolved_config.subject},
                 ttl=DEFAULT_PUSH_TTL_SECONDS,
+                timeout=DEFAULT_PUSH_REQUEST_TIMEOUT_SECONDS,
             )
             sent_count += 1
         except Exception as exc:

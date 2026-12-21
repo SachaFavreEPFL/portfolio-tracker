@@ -2484,6 +2484,14 @@ def create_app(
         _get_position_eval_rate_limit_max,
         _get_position_eval_rate_limit_window_seconds,
     )
+    alerts_test_rate_limiter = _SlidingWindowRateLimiter(
+        lambda: 5,
+        lambda: 60.0,
+    )
+    push_subscribe_rate_limiter = _SlidingWindowRateLimiter(
+        lambda: 15,
+        lambda: 60.0,
+    )
 
     def _enforce_rate_limit(
         limiter: _SlidingWindowRateLimiter,
@@ -4625,6 +4633,11 @@ def create_app(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
         """Enregistre ou met à jour un abonnement Web Push pour le profil authentifié."""
+        _enforce_rate_limit(
+            push_subscribe_rate_limiter,
+            profile.id,
+            "Trop de requêtes d'abonnement push.",
+        )
         try:
             endpoint = validate_push_endpoint(payload.endpoint)
         except ValueError as exc:
@@ -4683,6 +4696,11 @@ def create_app(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
         """Crée une alerte de test dans l'inbox et envoie une notification Web Push si active."""
+        _enforce_rate_limit(
+            alerts_test_rate_limiter,
+            profile.id,
+            "Trop d'alertes de test envoyées.",
+        )
         alert_kind: AlertKind = (
             "REBALANCE" if profile.alerts.notify_rebalance else "WATCH"
         )

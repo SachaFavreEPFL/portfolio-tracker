@@ -51,17 +51,52 @@ export function setOnUnauthorized(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const AI_REQUEST_TIMEOUT_MS = 90_000;
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<T> {
   const headers = new Headers(options.headers);
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(path, {
-    ...options,
-    credentials: 'include',
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      credentials: 'include',
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError(408, 'La requête a expiré. Veuillez réessayer.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
 
   if (!response.ok) {
     if (response.status === 401 && !UNAUTHORIZED_IGNORED_PATHS.has(path)) {
@@ -133,19 +168,31 @@ export const api = {
 
   previewPortfolioImport: (
     payload: ImportPreviewRequest,
+    signal?: AbortSignal,
   ): Promise<ImportPreviewResponse> =>
-    request('/api/portfolio/import/preview', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request(
+      '/api/portfolio/import/preview',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      },
+      AI_REQUEST_TIMEOUT_MS,
+    ),
 
   commitPortfolioImport: (
     payload: ImportCommitRequest,
+    signal?: AbortSignal,
   ): Promise<ImportCommitResponse> =>
-    request('/api/portfolio/import/commit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request(
+      '/api/portfolio/import/commit',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      },
+      AI_REQUEST_TIMEOUT_MS,
+    ),
 
   buyPosition: (payload: TradeRequest): Promise<PositionMutationResponse> =>
     request('/api/positions/buy', {
@@ -179,22 +226,30 @@ export const api = {
     request('/api/tickers/index'),
 
   evaluateSymbol: (symbol: string): Promise<EvalResponse> =>
-    request(`/api/eval/${encodeURIComponent(symbol)}`, {
-      method: 'POST',
-    }),
+    request(
+      `/api/eval/${encodeURIComponent(symbol)}`,
+      {
+        method: 'POST',
+      },
+      AI_REQUEST_TIMEOUT_MS,
+    ),
 
   getAdvisory: (): Promise<AdvisoryStateResponse> => request('/api/advisory'),
 
   suggestDiversification: (): Promise<DiversificationSuggestions> =>
-    request('/api/suggest', { method: 'POST' }),
+    request('/api/suggest', { method: 'POST' }, AI_REQUEST_TIMEOUT_MS),
 
   advisePortfolio: (budgetAmount?: number | null): Promise<PortfolioAdvice> =>
-    request('/api/advise', {
-      method: 'POST',
-      body: JSON.stringify(
-        budgetAmount != null ? { budget_amount: budgetAmount } : {},
-      ),
-    }),
+    request(
+      '/api/advise',
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          budgetAmount != null ? { budget_amount: budgetAmount } : {},
+        ),
+      },
+      AI_REQUEST_TIMEOUT_MS,
+    ),
 
   updateProfile: (payload: UpdateProfileRequest): Promise<ProfileOut> =>
     request('/api/profile', {

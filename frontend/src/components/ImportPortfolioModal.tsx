@@ -226,9 +226,14 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fileReadSeqRef = useRef(0);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      analyzeAbortRef.current?.abort();
+      analyzeAbortRef.current = null;
+      return;
+    }
     // Réinitialise l'état à chaque ouverture et invalide toute lecture de fichier en vol
     fileReadSeqRef.current += 1;
     setStep('select');
@@ -398,19 +403,36 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
     }
   };
 
+  const handleCancelAnalyze = () => {
+    if (analyzeAbortRef.current) {
+      analyzeAbortRef.current.abort();
+      analyzeAbortRef.current = null;
+    }
+    setStep('select');
+    setError(null);
+  };
+
   const handleAnalyze = async () => {
     if (!imageBase64 || !mimeType) {
       setError('Veuillez sélectionner une image avant de lancer l’analyse.');
       return;
     }
+    analyzeAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
     setError(null);
     setStep('analyzing');
     try {
-      const response = await api.previewPortfolioImport({
-        image_base64: imageBase64,
-        mime_type: mimeType,
-        mode,
-      });
+      const response = await api.previewPortfolioImport(
+        {
+          image_base64: imageBase64,
+          mime_type: mimeType,
+          mode,
+        },
+        controller.signal,
+      );
+      if (analyzeAbortRef.current !== controller) return;
+      analyzeAbortRef.current = null;
       setPreviewData(response);
       setRows(
         response.rows.map((r) => ({
@@ -420,6 +442,16 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
       );
       setStep('preview');
     } catch (err) {
+      if (controller.signal.aborted && analyzeAbortRef.current !== controller) {
+        return;
+      }
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null;
+      }
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setStep('select');
+        return;
+      }
       setStep('select');
       setError(
         err instanceof ApiError
@@ -680,6 +712,13 @@ export const ImportPortfolioModal: React.FC<ImportPortfolioModalProps> = ({
                   Cela peut prendre quelques secondes.
                 </p>
               </div>
+              <button
+                type="button"
+                onClick={handleCancelAnalyze}
+                className="mt-2 px-4 py-2 rounded-xl border border-slate-200 dark:border-white/[0.12] text-xs font-semibold text-slate-700 dark:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors"
+              >
+                Annuler
+              </button>
             </div>
           )}
 

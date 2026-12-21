@@ -1,4 +1,17 @@
 // Listener Web Push chargé via workbox.importScripts depuis le Service Worker PWA.
+function sanitizePushUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return '/';
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/\\')
+  ) {
+    return '/';
+  }
+  return trimmed;
+}
+
 self.addEventListener('push', (event) => {
   let payload = {
     title: 'Portfolio Tracker',
@@ -17,8 +30,8 @@ self.addEventListener('push', (event) => {
         if (typeof parsed.body === 'string' && parsed.body.trim()) {
           payload.body = parsed.body;
         }
-        if (typeof parsed.url === 'string' && parsed.url.startsWith('/')) {
-          payload.url = parsed.url;
+        if (typeof parsed.url === 'string') {
+          payload.url = sanitizePushUrl(parsed.url);
         }
         if (typeof parsed.tag === 'string' && parsed.tag.trim()) {
           payload.tag = parsed.tag;
@@ -45,10 +58,9 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl =
-    event.notification.data && typeof event.notification.data.url === 'string'
-      ? event.notification.data.url
-      : '/';
+  const targetUrl = sanitizePushUrl(
+    event.notification.data ? event.notification.data.url : '/',
+  );
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
