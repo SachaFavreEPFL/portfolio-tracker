@@ -496,6 +496,7 @@ export const App: React.FC = () => {
             <LoginOnboardingPage
               profile={profile}
               onAuthenticated={handleAuthenticated}
+              onProfileUpdated={setProfile}
               onLoggedOut={handleLoggedOut}
             />
           ) : activeTab === 'portfolio' ? (
@@ -530,9 +531,7 @@ export const App: React.FC = () => {
               adviseLoading={adviseBusy}
               adviseError={adviseError}
               onRunAdvise={() => void handleAdvise()}
-              onProfileUpdated={setProfile}
               onSelectSymbol={handleSelectSymbol}
-              onLoggedOut={handleLoggedOut}
             />
           )}
         </div>
