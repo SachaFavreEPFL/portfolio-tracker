@@ -108,6 +108,24 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     void loadAlerts();
   }, [profile.id, portfolio?.updated_at, loadAlerts]);
 
+  useEffect(() => {
+    let lastRefreshAt = Date.now();
+    const refreshIfVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      // Évite le double appel lorsque focus et visibilitychange se déclenchent ensemble.
+      if (now - lastRefreshAt < 2_000) return;
+      lastRefreshAt = now;
+      void loadAlerts();
+    };
+    window.addEventListener('focus', refreshIfVisible);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      window.removeEventListener('focus', refreshIfVisible);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
+  }, [loadAlerts]);
+
   const handleAckAll = async () => {
     // Invalide tout GET /api/alerts déjà en vol pour éviter de réafficher des alertes acquittées.
     alertsRequestSeqRef.current += 1;
