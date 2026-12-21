@@ -31,6 +31,38 @@ interface AdvisorySettingsPageProps {
 }
 
 const CRITICAL_SELL_SCORE_MAX = 39;
+const SW_READY_TIMEOUT_MS = 10_000;
+const PUSH_SUBSCRIBE_TIMEOUT_MS = 15_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timerId = window.setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timerId);
+        resolve(value);
+      },
+      (err: unknown) => {
+        window.clearTimeout(timerId);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function getActiveServiceWorkerRegistration(): Promise<ServiceWorkerRegistration> {
+  const existing = await navigator.serviceWorker.getRegistration();
+  if (existing?.active) {
+    return existing;
+  }
+  return withTimeout(
+    navigator.serviceWorker.ready,
+    SW_READY_TIMEOUT_MS,
+    "Le service de notifications n'est pas encore prêt. Fermez puis rouvrez l'application et réessayez.",
+  );
+}
 
 function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -193,6 +225,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   const [pushLoading, setPushLoading] = useState(false);
   const [pushSubscribed, setPushSubscribed] = useState(false);
   const [pushAvailable, setPushAvailable] = useState<boolean | null>(null);
+  const [pushPublicKey, setPushPublicKey] = useState<string | null>(null);
   const [alertsMsg, setAlertsMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // Profile / Strategy
@@ -225,8 +258,9 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         const keyInfo = await api.getPushPublicKey();
         if (cancelled) return;
         setPushAvailable(keyInfo.enabled);
+        setPushPublicKey(keyInfo.enabled ? keyInfo.public_key : null);
         if (keyInfo.enabled) {
-          const registration = await navigator.serviceWorker.ready;
+          const registration = await getActiveServiceWorkerRegistration();
           const existing = await registration.pushManager.getSubscription();
           if (!cancelled) setPushSubscribed(existing !== null);
         }
@@ -352,8 +386,8 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     }
     setPushLoading(true);
     try {
-      const registration = await navigator.serviceWorker.ready;
       if (pushSubscribed) {
+        const registration = await getActiveServiceWorkerRegistration();
         const existing = await registration.pushManager.getSubscription();
         let backendError: unknown = null;
         if (existing) {
@@ -377,16 +411,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         return;
       }
 
-      const keyInfo = await api.getPushPublicKey();
-      if (!keyInfo.enabled || !keyInfo.public_key) {
-        setPushAvailable(false);
-        setAlertsMsg({
-          type: 'error',
-          text: 'Les notifications push ne sont pas encore configurées côté serveur.',
-        });
-        return;
-      }
-
+      // Demander la permission immédiatement dans le geste utilisateur (requis sur iOS Safari).
       const permission = await Notification.requestPermission();
       if (permission !== 'granted') {
         setAlertsMsg({
@@ -396,10 +421,30 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         return;
       }
 
-      const subscription = await registration.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(keyInfo.public_key),
-      });
+      let activePublicKey = pushPublicKey;
+      if (!activePublicKey) {
+        const keyInfo = await api.getPushPublicKey();
+        if (!keyInfo.enabled || !keyInfo.public_key) {
+          setPushAvailable(false);
+          setAlertsMsg({
+            type: 'error',
+            text: 'Les notifications push ne sont pas encore configurées côté serveur.',
+          });
+          return;
+        }
+        activePublicKey = keyInfo.public_key;
+        setPushPublicKey(activePublicKey);
+      }
+
+      const registration = await getActiveServiceWorkerRegistration();
+      const subscription = await withTimeout(
+        registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(activePublicKey),
+        }),
+        PUSH_SUBSCRIBE_TIMEOUT_MS,
+        "L'abonnement aux notifications a expiré. Vérifiez votre connexion puis réessayez.",
+      );
       try {
         const json = subscription.toJSON();
         const p256dh = json.keys?.p256dh;
