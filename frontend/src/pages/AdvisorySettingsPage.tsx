@@ -32,6 +32,38 @@ interface AdvisorySettingsPageProps {
 
 const CRITICAL_SELL_SCORE_MAX = 39;
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function isIosDevice(): boolean {
+  return /iphone|ipad|ipod/i.test(window.navigator.userAgent);
+}
+
+function isStandaloneMode(): boolean {
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
+
+function supportsWebPush(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+  );
+}
+
 const ACTION_BADGE: Record<string, string> = {
   RENFORCER: 'bg-[#10B981]/15 text-[#10B981]',
   INITIER: 'bg-[#10B981]/15 text-[#10B981]',
@@ -158,6 +190,9 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   const [cooldownInput, setCooldownInput] = useState(String(profile.alerts.cooldown_hours));
   const [alertsSaving, setAlertsSaving] = useState(false);
   const [alertsTesting, setAlertsTesting] = useState(false);
+  const [pushLoading, setPushLoading] = useState(false);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushAvailable, setPushAvailable] = useState<boolean | null>(null);
   const [alertsMsg, setAlertsMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // Profile / Strategy
@@ -175,6 +210,35 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     setScoreDropInput(String(profile.alerts.score_drop_threshold));
     setCooldownInput(String(profile.alerts.cooldown_hours));
   }, [profile.alerts]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const initPushStatus = async () => {
+      if (!supportsWebPush()) {
+        if (!cancelled) {
+          setPushAvailable(false);
+          setPushSubscribed(false);
+        }
+        return;
+      }
+      try {
+        const keyInfo = await api.getPushPublicKey();
+        if (cancelled) return;
+        setPushAvailable(keyInfo.enabled);
+        if (keyInfo.enabled) {
+          const registration = await navigator.serviceWorker.ready;
+          const existing = await registration.pushManager.getSubscription();
+          if (!cancelled) setPushSubscribed(existing !== null);
+        }
+      } catch {
+        if (!cancelled) setPushAvailable(false);
+      }
+    };
+    void initPushStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     setName(profile.name);
@@ -255,10 +319,15 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     setAlertsMsg(null);
     setAlertsTesting(true);
     try {
-      await api.sendTestAlert();
+      const res = await api.sendTestAlert();
+      const pushSuffix = res.push.enabled
+        ? res.push.sent > 0
+          ? ` Notification push envoyée sur ${res.push.sent} appareil${res.push.sent > 1 ? 's' : ''}.`
+          : ' Aucun appareil abonné au push pour ce profil.'
+        : '';
       setAlertsMsg({
         type: 'ok',
-        text: 'Alerte de test envoyée : consultez l’onglet Portefeuille pour la voir et l’acquitter.',
+        text: `Alerte de test envoyée dans l’onglet Portefeuille.${pushSuffix}`,
       });
     } catch (err) {
       setAlertsMsg({
@@ -267,6 +336,80 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       });
     } finally {
       setAlertsTesting(false);
+    }
+  };
+
+  const handleTogglePush = async () => {
+    setAlertsMsg(null);
+    if (!supportsWebPush()) {
+      setAlertsMsg({
+        type: 'error',
+        text: isIosDevice() && !isStandaloneMode()
+          ? 'Sur iPhone, ajoutez d’abord l’app à l’écran d’accueil (Partager → Sur l’écran d’accueil), puis ouvrez-la depuis l’icône.'
+          : 'Les notifications push ne sont pas supportées sur ce navigateur.',
+      });
+      return;
+    }
+    setPushLoading(true);
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      if (pushSubscribed) {
+        const existing = await registration.pushManager.getSubscription();
+        if (existing) {
+          await api.unsubscribePush(existing.endpoint);
+          await existing.unsubscribe();
+        }
+        setPushSubscribed(false);
+        setAlertsMsg({ type: 'ok', text: 'Notifications push désactivées sur cet appareil.' });
+        return;
+      }
+
+      const keyInfo = await api.getPushPublicKey();
+      if (!keyInfo.enabled || !keyInfo.public_key) {
+        setPushAvailable(false);
+        setAlertsMsg({
+          type: 'error',
+          text: 'Les notifications push ne sont pas encore configurées côté serveur.',
+        });
+        return;
+      }
+
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setAlertsMsg({
+          type: 'error',
+          text: 'Permission de notification refusée dans le navigateur.',
+        });
+        return;
+      }
+
+      const subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(keyInfo.public_key),
+      });
+      const json = subscription.toJSON();
+      const p256dh = json.keys?.p256dh;
+      const auth = json.keys?.auth;
+      if (!json.endpoint || !p256dh || !auth) {
+        throw new Error('Abonnement push incomplet retourné par le navigateur.');
+      }
+      await api.subscribePush({
+        endpoint: json.endpoint,
+        keys: { p256dh, auth },
+      });
+      setPushSubscribed(true);
+      setAlertsMsg({ type: 'ok', text: 'Notifications push activées sur cet appareil.' });
+    } catch (err) {
+      setAlertsMsg({
+        type: 'error',
+        text: err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Erreur lors de la configuration des notifications push.',
+      });
+    } finally {
+      setPushLoading(false);
     }
   };
 
@@ -629,7 +772,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="submit"
-              disabled={alertsSaving || alertsTesting}
+              disabled={alertsSaving || alertsTesting || pushLoading}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
             >
               <Save className="w-3.5 h-3.5" />
@@ -637,14 +780,34 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             </button>
             <button
               type="button"
+              onClick={handleTogglePush}
+              disabled={alertsSaving || alertsTesting || pushLoading || pushAvailable === false}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              {pushLoading
+                ? 'Configuration…'
+                : pushSubscribed
+                  ? 'Désactiver le push'
+                  : 'Activer le push'}
+            </button>
+            <button
+              type="button"
               onClick={handleSendTestAlert}
-              disabled={alertsSaving || alertsTesting}
+              disabled={alertsSaving || alertsTesting || pushLoading}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors disabled:opacity-50"
             >
               <Bell className="w-3.5 h-3.5" />
               {alertsTesting ? 'Envoi…' : 'Tester une alerte'}
             </button>
           </div>
+          {isIosDevice() && !isStandaloneMode() && (
+            <p className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
+              Sur iPhone, ajoutez d&apos;abord l&apos;app à l&apos;écran d&apos;accueil
+              (Partager → Sur l&apos;écran d&apos;accueil), puis ouvrez-la depuis l&apos;icône
+              pour activer les notifications push.
+            </p>
+          )}
         </form>
 
         <form onSubmit={handleSaveProfile} className="card-surface p-5 space-y-4">

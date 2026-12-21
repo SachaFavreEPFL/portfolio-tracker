@@ -17,11 +17,13 @@ import type {
   PortfolioResponse,
   PositionMutationResponse,
   ProfileOut,
+  PushPublicKeyResponse,
+  PushSubscriptionPayload,
   RegisterRequest,
   StockSearchResponse,
+  TestAlertResponse,
   TickerIndexEntry,
   TradeRequest,
-  UnreadAlert,
   UpdateProfileRequest,
   WatchRequest,
 } from '../types/api';
@@ -216,8 +218,23 @@ export const api = {
       ),
     }),
 
-  sendTestAlert: (): Promise<{ alert: UnreadAlert }> =>
+  sendTestAlert: (): Promise<TestAlertResponse> =>
     request('/api/alerts/test', {
       method: 'POST',
+    }),
+
+  getPushPublicKey: (): Promise<PushPublicKeyResponse> =>
+    request('/api/push/public-key'),
+
+  subscribePush: (payload: PushSubscriptionPayload): Promise<{ subscribed: boolean; id: string }> =>
+    request('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  unsubscribePush: (endpoint: string): Promise<{ removed: boolean }> =>
+    request('/api/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
     }),
 };

@@ -293,6 +293,9 @@ from portfolio_tracker.contracts import (
     PortfolioStore,
     PortfolioValuation,
     PreferencesConfig,
+    PushSubscriptionKeys,
+    PushSubscriptionRecord,
+    PushSubscriptionStore,
     RawExtractedPosition,
     StockAdvisor,
     StockAlert,
@@ -345,6 +348,14 @@ from portfolio_tracker.portfolio_import import (
     validate_and_decode_image,
 )
 from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
+from portfolio_tracker.web_push import (
+    PushSenderFn,
+    build_subscription_id,
+    create_push_subscription_store,
+    resolve_web_push_config,
+    send_push_to_profile,
+    validate_push_endpoint,
+)
 
 MAX_SYNC_EVAL_PER_IMPORT = 10
 MAX_BACKGROUND_EVAL_PER_IMPORT = 10
@@ -811,19 +822,29 @@ def _dispatch_refresh_alerts(
     current_entries: Mapping[str, CatalogEntry],
     get_alert_state_store: Callable[[], AlertStateStore],
     get_alert_inbox_store: Callable[[], AlertInboxStore] | None = None,
+    get_push_subscription_store: Callable[[], PushSubscriptionStore] | None = None,
+    push_sender: PushSenderFn | None = None,
     market_data: MarketDataProvider | None = None,
 ) -> dict[str, Any]:
     """Évalue et enregistre l'état des alertes passives par profil sans faire échouer le job."""
     triggered_count = 0
     skipped_count = 0
+    push_sent_count = 0
     alert_errors: list[str] = []
 
     if not current_entries:
-        return {"sent": 0, "triggered": triggered_count, "skipped": skipped_count, "errors": alert_errors}
+        return {
+            "sent": push_sent_count,
+            "triggered": triggered_count,
+            "skipped": skipped_count,
+            "errors": alert_errors,
+        }
 
     now = datetime.now(UTC)
     resolved_alert_store: AlertStateStore | None = None
     resolved_inbox_store: AlertInboxStore | None = None
+    resolved_push_store: PushSubscriptionStore | None = None
+    push_config = resolve_web_push_config() if get_push_subscription_store is not None else None
 
     for profile in profiles:
         if not profile.alerts.enabled:
@@ -858,6 +879,27 @@ def _dispatch_refresh_alerts(
                 if resolved_inbox_store is None:
                     resolved_inbox_store = get_alert_inbox_store()
                 resolved_inbox_store.append_alerts(profile.id, triggered, now=now)
+            if get_push_subscription_store is not None and push_config is not None:
+                if resolved_push_store is None:
+                    resolved_push_store = get_push_subscription_store()
+                if len(triggered) == 1:
+                    first = triggered[0]
+                    push_title = first.title
+                    push_body = first.detail
+                else:
+                    push_title = f"{len(triggered)} nouvelles alertes portefeuille"
+                    push_body = ", ".join(item.symbol for item in triggered[:5])
+                sent_for_profile, _ = send_push_to_profile(
+                    resolved_push_store,
+                    profile.id,
+                    title=push_title,
+                    body=push_body,
+                    url="/",
+                    tag=f"portfolio-alerts-{profile.id}",
+                    config=push_config,
+                    sender=push_sender,
+                )
+                push_sent_count += sent_for_profile
             triggered_count += len(triggered)
         except Exception as exc:
             logger.warning(
@@ -868,7 +910,12 @@ def _dispatch_refresh_alerts(
             )
             alert_errors.append(f"{profile.id}: échec d'évaluation des alertes")
 
-    return {"sent": 0, "triggered": triggered_count, "skipped": skipped_count, "errors": alert_errors}
+    return {
+        "sent": push_sent_count,
+        "triggered": triggered_count,
+        "skipped": skipped_count,
+        "errors": alert_errors,
+    }
 
 
 def _resolve_frontend_dir(frontend_dir: str | Path | None = None) -> Path | None:
@@ -1086,12 +1133,28 @@ class _AlertAckRequest(BaseModel):
     alert_ids: list[str] | None = Field(default=None, max_length=100)
 
 
+class _PushSubscriptionKeysRequest(BaseModel):
+    p256dh: str = Field(min_length=1, max_length=512)
+    auth: str = Field(min_length=1, max_length=256)
+
+
+class _PushSubscribeRequest(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=2048)
+    keys: _PushSubscriptionKeysRequest
+
+
+class _PushUnsubscribeRequest(BaseModel):
+    endpoint: str = Field(min_length=1, max_length=2048)
+
+
 def create_app(
     *,
     store: PortfolioStore | None = None,
     catalog_store: StockCatalogStore | None = None,
     alert_state_store: AlertStateStore | None = None,
     alert_inbox_store: AlertInboxStore | None = None,
+    push_subscription_store: PushSubscriptionStore | None = None,
+    push_sender: PushSenderFn | None = None,
     api_usage_store: ApiUsageStore | None = None,
     advisory_state_store: AdvisoryStateStore | None = None,
     market_data: MarketDataProvider | None = None,
@@ -1234,6 +1297,7 @@ def create_app(
     cached_catalog_store: StockCatalogStore | None = catalog_store
     cached_alert_state_store: AlertStateStore | None = alert_state_store
     cached_alert_inbox_store: AlertInboxStore | None = alert_inbox_store
+    cached_push_subscription_store: PushSubscriptionStore | None = push_subscription_store
     cached_api_usage_store: ApiUsageStore | None = api_usage_store
     cached_advisory_state_store: AdvisoryStateStore | None = advisory_state_store
     cached_market_data: MarketDataProvider | None = market_data
@@ -1275,6 +1339,13 @@ def create_app(
             if cached_alert_inbox_store is None:
                 cached_alert_inbox_store = create_alert_inbox_store()
             return cached_alert_inbox_store
+
+    def _get_push_subscription_store() -> PushSubscriptionStore:
+        nonlocal cached_push_subscription_store
+        with deps_lock:
+            if cached_push_subscription_store is None:
+                cached_push_subscription_store = create_push_subscription_store()
+            return cached_push_subscription_store
 
     def _get_api_usage_store() -> ApiUsageStore:
         nonlocal cached_api_usage_store
@@ -2104,6 +2175,8 @@ def create_app(
             current_entries=daily_views,
             get_alert_state_store=_get_alert_state_store,
             get_alert_inbox_store=_get_alert_inbox_store,
+            get_push_subscription_store=_get_push_subscription_store,
+            push_sender=push_sender,
             market_data=resolved_market_data,
         )
         payload: dict[str, Any] = {
@@ -4536,11 +4609,80 @@ def create_app(
             ]
         }
 
+    @application.get("/api/push/public-key")
+    def api_push_public_key(
+        _profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Retourne la clé publique VAPID si les notifications Web Push sont configurées."""
+        config = resolve_web_push_config()
+        if config is None:
+            return {"enabled": False, "public_key": None}
+        return {"enabled": True, "public_key": config.public_key}
+
+    @application.post("/api/push/subscribe")
+    def api_push_subscribe(
+        payload: _PushSubscribeRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Enregistre ou met à jour un abonnement Web Push pour le profil authentifié."""
+        try:
+            endpoint = validate_push_endpoint(payload.endpoint)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+        now = datetime.now(UTC)
+        record = PushSubscriptionRecord(
+            id=build_subscription_id(endpoint),
+            endpoint=endpoint,
+            keys=PushSubscriptionKeys(p256dh=payload.keys.p256dh, auth=payload.keys.auth),
+            created_at=now,
+            updated_at=now,
+        )
+        try:
+            saved = _get_push_subscription_store().upsert(profile.id, record)
+        except Exception as exc:
+            logger.error(
+                "Erreur lors de l'enregistrement de l'abonnement push (%s) : %s",
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stockage des abonnements push indisponible.",
+            ) from exc
+        return {"subscribed": True, "id": saved.id}
+
+    @application.post("/api/push/unsubscribe")
+    def api_push_unsubscribe(
+        payload: _PushUnsubscribeRequest,
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, bool]:
+        """Supprime l'abonnement Web Push correspondant à l'endpoint fourni."""
+        try:
+            removed = _get_push_subscription_store().delete_by_endpoint(
+                profile.id,
+                payload.endpoint,
+            )
+        except Exception as exc:
+            logger.error(
+                "Erreur lors de la suppression de l'abonnement push (%s) : %s",
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Stockage des abonnements push indisponible.",
+            ) from exc
+        return {"removed": removed}
+
     @application.post("/api/alerts/test")
     def api_alerts_test(
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
-        """Crée une alerte de test dans la boîte de réception du profil authentifié."""
+        """Crée une alerte de test dans l'inbox et envoie une notification Web Push si active."""
         alert_kind: AlertKind = (
             "REBALANCE" if profile.alerts.notify_rebalance else "WATCH"
         )
@@ -4562,6 +4704,20 @@ def create_app(
             action_label="api_alerts_test",
         )
         item = created[0]
+        push_config = resolve_web_push_config()
+        push_sent = 0
+        push_removed = 0
+        if push_config is not None:
+            push_sent, push_removed = send_push_to_profile(
+                _get_push_subscription_store(),
+                profile.id,
+                title=item.title,
+                body=item.detail,
+                url="/",
+                tag="portfolio-tracker-test",
+                config=push_config,
+                sender=push_sender,
+            )
         return {
             "alert": {
                 "id": item.id,
@@ -4570,7 +4726,12 @@ def create_app(
                 "title": item.title,
                 "detail": item.detail,
                 "created_at": item.created_at.isoformat(),
-            }
+            },
+            "push": {
+                "enabled": push_config is not None,
+                "sent": push_sent,
+                "removed": push_removed,
+            },
         }
 
     @application.post("/api/alerts/ack")
@@ -4600,7 +4761,7 @@ def create_app(
             )
         index_html = resolved_frontend_dir / "index.html"
 
-        no_cache_filenames = {"index.html", "sw.js", "manifest.webmanifest"}
+        no_cache_filenames = {"index.html", "sw.js", "sw-push.js", "manifest.webmanifest"}
 
         def _build_spa_file_response(file_path: Path) -> FileResponse:
             headers = (

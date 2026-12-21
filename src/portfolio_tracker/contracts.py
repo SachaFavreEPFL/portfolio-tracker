@@ -397,6 +397,60 @@ class AlertStateStore(Protocol):
     def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None: ...
 
 
+class PushSubscriptionKeys(BaseModel):
+    """Clés cryptographiques d'un abonnement Web Push navigateur."""
+
+    model_config = ConfigDict(frozen=True)
+
+    p256dh: str
+    auth: str
+
+    @field_validator("p256dh", "auth", mode="before")
+    @classmethod
+    def _validate_non_empty_key(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+
+class PushSubscriptionRecord(BaseModel):
+    """Abonnement Web Push persisté pour un appareil d'un profil."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str
+    endpoint: str
+    keys: PushSubscriptionKeys
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("id", "endpoint", mode="before")
+    @classmethod
+    def _validate_non_empty_fields(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("created_at", "updated_at", mode="after")
+    @classmethod
+    def _normalize_timestamps(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+
+class PushSubscriptionStore(Protocol):
+    """Contrat de stockage des abonnements Web Push par profil."""
+
+    def list_for_profile(self, profile_id: str) -> list[PushSubscriptionRecord]: ...
+
+    def upsert(
+        self,
+        profile_id: str,
+        record: PushSubscriptionRecord,
+    ) -> PushSubscriptionRecord: ...
+
+    def delete(self, profile_id: str, subscription_id: str) -> bool: ...
+
+    def delete_by_endpoint(self, profile_id: str, endpoint: str) -> bool: ...
+
+
 class PortfolioProfile(BaseModel):
     """Profil utilisateur complet incluant stratégie et snapshot."""
 

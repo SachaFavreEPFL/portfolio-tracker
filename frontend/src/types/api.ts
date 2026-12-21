@@ -319,6 +319,28 @@ export interface ImportSymbolResult {
   error?: string | null;
 }
 
+export interface PushPublicKeyResponse {
+  enabled: boolean;
+  public_key: string | null;
+}
+
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+}
+
+export interface TestAlertResponse {
+  alert: UnreadAlert;
+  push: {
+    enabled: boolean;
+    sent: number;
+    removed: number;
+  };
+}
+
 export interface ImportCommitResponse {
   status: 'ok';
   mode: ImportMode;

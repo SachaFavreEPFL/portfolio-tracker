@@ -4575,5 +4575,84 @@ def test_api_alerts_test_creates_unread_alert_and_supports_ack(
     assert acked.json() == {"acked": 1, "remaining": 0}
 
 
+def test_api_push_endpoints_and_test_alert_send_push(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from portfolio_tracker.web_push import InMemoryPushSubscriptionStore
+
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    inbox = InMemoryAlertInboxStore()
+    push_store = InMemoryPushSubscriptionStore()
+    sent_calls: list[dict[str, Any]] = []
+
+    def fake_push_sender(**kwargs: Any) -> None:
+        sent_calls.append(kwargs)
+
+    monkeypatch.delenv("VAPID_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("VAPID_PRIVATE_KEY", raising=False)
+    monkeypatch.delenv("VAPID_SUBJECT", raising=False)
+
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        alert_inbox_store=inbox,
+        push_subscription_store=push_store,
+        push_sender=fake_push_sender,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Sans clés VAPID : enabled=False mais l'alerte in-app reste créée.
+    assert client.get("/api/push/public-key").json() == {"enabled": False, "public_key": None}
+    no_vapid_test = client.post("/api/alerts/test")
+    assert no_vapid_test.status_code == 200
+    assert no_vapid_test.json()["push"] == {"enabled": False, "sent": 0, "removed": 0}
+
+    # Avec clés VAPID configurées : subscribe -> test alert envoie un push -> unsubscribe.
+    monkeypatch.setenv("VAPID_PUBLIC_KEY", "pub-key-123")
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "priv-key-456")
+    monkeypatch.setenv("VAPID_SUBJECT", "mailto:alice@example.com")
+
+    assert client.get("/api/push/public-key").json() == {
+        "enabled": True,
+        "public_key": "pub-key-123",
+    }
+
+    bad_sub = client.post(
+        "/api/push/subscribe",
+        json={"endpoint": "http://insecure.example.com/push", "keys": {"p256dh": "k", "auth": "a"}},
+    )
+    assert bad_sub.status_code == 422
+
+    sub = client.post(
+        "/api/push/subscribe",
+        json={
+            "endpoint": "https://fcm.googleapis.com/fcm/send/device-1",
+            "keys": {"p256dh": "p256dh-1", "auth": "auth-1"},
+        },
+    )
+    assert sub.status_code == 200
+    assert sub.json()["subscribed"] is True
+
+    test_with_push = client.post("/api/alerts/test")
+    assert test_with_push.status_code == 200
+    assert test_with_push.json()["push"] == {"enabled": True, "sent": 1, "removed": 0}
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["subscription_info"]["endpoint"] == "https://fcm.googleapis.com/fcm/send/device-1"
+
+    unsub = client.post(
+        "/api/push/unsubscribe",
+        json={"endpoint": "https://fcm.googleapis.com/fcm/send/device-1"},
+    )
+    assert unsub.status_code == 200
+    assert unsub.json() == {"removed": True}
+
+
 
 
