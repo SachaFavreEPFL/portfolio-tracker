@@ -534,11 +534,11 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
             Stratégie
           </label>
           <textarea
-            rows={2}
+            rows={5}
             required
             value={strategy}
             onChange={(e) => setStrategy(e.target.value)}
-            className="input-surface w-full px-3 py-2 text-sm"
+            className="input-surface w-full px-3 py-2 text-sm resize-y"
           />
         </div>
 
@@ -816,10 +816,10 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
               </label>
               <textarea
                 required
-                rows={2}
+                rows={4}
                 value={strategy}
                 onChange={(e) => setStrategy(e.target.value)}
-                className="input-surface w-full px-3.5 py-2.5 text-sm"
+                className="input-surface w-full px-3.5 py-2.5 text-sm resize-y"
               />
             </div>
 
