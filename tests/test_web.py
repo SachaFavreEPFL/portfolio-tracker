@@ -1896,7 +1896,14 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         "updated": [],
         "market_updated": ["AAPL", "MSFT"],
         "market_skipped_cooldown": 0,
-        "gemini_updated": {"missing": 0, "ttl_expired": 0, "price_delta": 0},
+        "gemini_updated": {
+            "missing": 0,
+            "ttl_expired": 0,
+            "earnings_passed": 0,
+            "price_delta": 0,
+            "forward_pe_delta": 0,
+            "growth_delta": 0,
+        },
         "gemini_skipped": 2,
         "deleted": [],
         "errors": [],
@@ -1983,7 +1990,14 @@ def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
     assert body["updated"] == ["DOWN6", "STALE", "UP5"]
     assert body["market_updated"] == ["CALM", "DOWN6", "STALE", "UP5"]
     assert body["market_skipped_cooldown"] == 0
-    assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 1, "price_delta": 2}
+    assert body["gemini_updated"] == {
+        "missing": 0,
+        "ttl_expired": 1,
+        "earnings_passed": 0,
+        "price_delta": 2,
+        "forward_pe_delta": 0,
+        "growth_delta": 0,
+    }
     assert body["gemini_skipped"] == 1
     assert body["deleted"] == []
     assert body["errors"] == []
@@ -2004,6 +2018,122 @@ def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
     assert calm_entry.market_updated_at is not None and calm_entry.market_updated_at > recent_dt
     assert calm_entry.evaluation_updated_at == recent_dt
     assert calm_entry.evaluation is not None and calm_entry.evaluation.score == 88
+
+
+def test_refresh_catalog_counts_earnings_forward_pe_and_growth_reasons(
+    tmp_path: Path,
+) -> None:
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-fundamental-triggers")
+    now = datetime.now(UTC)
+    recent_dt = now - timedelta(days=2)
+    earnings_passed_dt = now - timedelta(hours=6)
+
+    base_eval = _sample_catalog_entry("EARN", price=100.0, score=72, updated_at=recent_dt).evaluation
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="EARN",
+            stock=StockData(
+                symbol="EARN",
+                name="Earn Corp",
+                price=100.0,
+                earnings_date=earnings_passed_dt,
+            ),
+            evaluation=base_eval,
+            updated_at=recent_dt,
+            market_updated_at=recent_dt,
+            evaluation_updated_at=recent_dt,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="PEJUMP",
+            stock=StockData(
+                symbol="PEJUMP",
+                name="PE Jump Corp",
+                price=100.0,
+                forward_pe=20.0,
+            ),
+            evaluation=base_eval,
+            updated_at=recent_dt,
+            market_updated_at=recent_dt,
+            evaluation_updated_at=recent_dt,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="GROW",
+            stock=StockData(
+                symbol="GROW",
+                name="Grow Corp",
+                price=100.0,
+                revenue_growth=0.10,
+            ),
+            evaluation=base_eval,
+            updated_at=recent_dt,
+            market_updated_at=recent_dt,
+            evaluation_updated_at=recent_dt,
+        )
+    )
+
+    profile = _sample_profile(
+        positions=[
+            PortfolioPosition(symbol="EARN", shares=1.0),
+            PortfolioPosition(symbol="PEJUMP", shares=1.0),
+            PortfolioPosition(symbol="GROW", shares=1.0),
+        ]
+    )
+    market_data = _FakeMarketDataProvider(
+        {
+            "EARN": StockData(
+                symbol="EARN",
+                name="Earn Corp",
+                price=100.0,
+                earnings_date=earnings_passed_dt,
+            ),
+            "PEJUMP": StockData(
+                symbol="PEJUMP",
+                name="PE Jump Corp",
+                price=100.0,
+                forward_pe=30.0,
+            ),
+            "GROW": StockData(
+                symbol="GROW",
+                name="Grow Corp",
+                price=100.0,
+                revenue_growth=0.25,
+            ),
+        }
+    )
+    evaluator = _FakeContextEvaluator()
+    secret = "refresh-secret-fundamental-triggers"
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[profile])),
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_job_secret=secret,
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/jobs/refresh-catalog?include_gemini=true",
+        headers={MONTHLY_JOB_SECRET_HEADER: secret},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["updated"] == ["EARN", "GROW", "PEJUMP"]
+    assert body["gemini_updated"] == {
+        "missing": 0,
+        "ttl_expired": 0,
+        "earnings_passed": 1,
+        "price_delta": 0,
+        "forward_pe_delta": 1,
+        "growth_delta": 1,
+    }
+    assert body["gemini_skipped"] == 0
+    assert body["errors"] == []
 
 
 def test_monthly_run_uses_catalog_cache_hit_with_zero_market_and_gemini_calls(
@@ -3529,7 +3659,14 @@ def test_refresh_catalog_default_flex_update_skips_gemini_persists_market_and_re
     assert body["updated"] == []
     assert body["market_updated"] == ["NEW", "STALE"]
     assert body["market_skipped_cooldown"] == 1
-    assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 0, "price_delta": 0}
+    assert body["gemini_updated"] == {
+        "missing": 0,
+        "ttl_expired": 0,
+        "earnings_passed": 0,
+        "price_delta": 0,
+        "forward_pe_delta": 0,
+        "growth_delta": 0,
+    }
     assert body["gemini_skipped"] == 0
     assert body["errors"] == []
 
@@ -3611,7 +3748,14 @@ def test_refresh_catalog_include_gemini_true_respects_market_cooldown(
     assert body["market_skipped_cooldown"] == 1
     assert body["market_updated"] == []
     assert body["updated"] == ["AAPL"]
-    assert body["gemini_updated"] == {"missing": 0, "ttl_expired": 1, "price_delta": 0}
+    assert body["gemini_updated"] == {
+        "missing": 0,
+        "ttl_expired": 1,
+        "earnings_passed": 0,
+        "price_delta": 0,
+        "forward_pe_delta": 0,
+        "growth_delta": 0,
+    }
     assert market_data.requested_calls == []
     assert evaluator.calls == [("AAPL", None)]
 

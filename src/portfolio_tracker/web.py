@@ -1893,7 +1893,10 @@ def create_app(
         gemini_updated: dict[str, int] = {
             "missing": 0,
             "ttl_expired": 0,
+            "earnings_passed": 0,
             "price_delta": 0,
+            "forward_pe_delta": 0,
+            "growth_delta": 0,
         }
         gemini_skipped = 0
         succeeded_count = 0
@@ -2079,7 +2082,7 @@ def create_app(
                     updated.append(symbol)
                     if market_was_refreshed:
                         market_updated.append(symbol)
-                    gemini_updated[reason] += 1
+                    gemini_updated[reason] = gemini_updated.get(reason, 0) + 1
                     daily_views[symbol] = entry
                     succeeded_count += 1
                 except Exception as exc:
