@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -320,6 +320,7 @@ class YFinanceMarketDataProvider:
                 operating_cash_flow=_to_float(info.get("operatingCashflow")),
                 return_on_equity=_to_float(info.get("returnOnEquity")),
                 earnings_growth=_to_float(info.get("earningsGrowth")),
+                earnings_date=_extract_earnings_date(info),
                 quote_type=_extract_quote_type(info.get("quoteType")),
             )
         except ValidationError as exc:
@@ -444,6 +445,20 @@ def _to_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return result if math.isfinite(result) else None
+
+
+def _extract_earnings_date(info: Mapping[str, Any]) -> datetime | None:
+    """Extrait la date de résultats en UTC depuis ticker.info (best-effort, sans appel réseau)."""
+    for key in ("earningsTimestamp", "earningsTimestampStart"):
+        raw = info.get(key)
+        ts = _to_float(raw)
+        if ts is None or ts <= 0:
+            continue
+        try:
+            return datetime.fromtimestamp(ts, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            continue
+    return None
 
 
 def _call_with_timeout(

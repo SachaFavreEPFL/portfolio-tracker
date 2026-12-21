@@ -278,6 +278,7 @@ from portfolio_tracker.contracts import (
     ApiUsageStatus,
     ApiUsageStore,
     CatalogEntry,
+    EvaluationBaseline,
     ImportCommitRequest,
     ImportCommitResponse,
     ImportPreviewRequest,
@@ -375,9 +376,19 @@ class _SupportsEvaluationUpdate(Protocol):
     ) -> CatalogEntry: ...
 
 CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR = "PORTFOLIO_CATALOG_MAX_AGE_DAYS"
+CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR = "PORTFOLIO_CATALOG_ETF_MAX_AGE_DAYS"
 CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR = "PORTFOLIO_CATALOG_PRICE_DELTA_PCT"
-CATALOG_GEMINI_MAX_AGE_DAYS = 7
+CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR = "PORTFOLIO_CATALOG_FORWARD_PE_DELTA_PCT"
+CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR = "PORTFOLIO_CATALOG_GROWTH_DELTA_PTS"
+CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS_ENV_VAR = "PORTFOLIO_CATALOG_MIN_EVAL_INTERVAL_HOURS"
+CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT_ENV_VAR = "PORTFOLIO_CATALOG_CRASH_PRICE_DELTA_PCT"
+CATALOG_GEMINI_MAX_AGE_DAYS = 15
+CATALOG_GEMINI_ETF_MAX_AGE_DAYS = 60
 CATALOG_GEMINI_PRICE_DELTA_PCT = 5.0
+CATALOG_GEMINI_FORWARD_PE_DELTA_PCT = 15.0
+CATALOG_GEMINI_GROWTH_DELTA_PTS = 5.0
+CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS = 24.0
+CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT = 15.0
 MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR = "MARKET_REFRESH_COOLDOWN_SECONDS"
 DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS = 1800
 MAX_CATALOG_ENTRIES_ENV_VAR = "PORTFOLIO_MAX_CATALOG_ENTRIES"
@@ -411,87 +422,157 @@ def resolve_max_catalog_entries(max_entries: int | None = None) -> int:
     return resolved
 
 
-def resolve_catalog_gemini_max_age_days(max_age_days: int | None = None) -> int:
-    """Résout le TTL maximal (en jours) avant réévaluation Gemini depuis l'argument, l'env ou le défaut."""
-    if max_age_days is not None:
-        if isinstance(max_age_days, bool) or not isinstance(max_age_days, int) or max_age_days <= 0:
+def _resolve_positive_days(
+    value: int | None,
+    *,
+    env_var: str,
+    default: int,
+) -> int:
+    """Résout un TTL entier strictement positif (en jours) depuis l'argument, l'env ou le défaut."""
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(
-                f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} doit être un entier strictement positif "
-                f"(reçu : {max_age_days!r})."
+                f"{env_var} doit être un entier strictement positif (reçu : {value!r})."
             )
         try:
-            timedelta(days=max_age_days)
+            timedelta(days=value)
         except OverflowError as exc:
             raise ValueError(
-                f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} dépasse la durée maximale supportée "
-                f"(reçu : {max_age_days!r})."
+                f"{env_var} dépasse la durée maximale supportée (reçu : {value!r})."
             ) from exc
-        return max_age_days
+        return value
 
-    raw_days = os.environ.get(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, "").strip()
+    raw_days = os.environ.get(env_var, "").strip()
     if not raw_days:
-        return CATALOG_GEMINI_MAX_AGE_DAYS
+        return default
 
     try:
         days = int(raw_days)
     except ValueError as exc:
         raise ValueError(
-            f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} doit être un entier strictement positif "
-            f"(reçu : {raw_days!r})."
+            f"{env_var} doit être un entier strictement positif (reçu : {raw_days!r})."
         ) from exc
 
     if days <= 0:
         raise ValueError(
-            f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} doit être un entier strictement positif "
-            f"(reçu : {raw_days!r})."
+            f"{env_var} doit être un entier strictement positif (reçu : {raw_days!r})."
         )
 
     try:
         timedelta(days=days)
     except OverflowError as exc:
         raise ValueError(
-            f"{CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR} dépasse la durée maximale supportée "
-            f"(reçu : {raw_days!r})."
+            f"{env_var} dépasse la durée maximale supportée (reçu : {raw_days!r})."
         ) from exc
 
     return days
 
 
-def resolve_catalog_gemini_price_delta_pct(price_delta_pct: float | None = None) -> float:
-    """Résout le seuil de variation de cours (%) déclenchant Gemini depuis l'argument, l'env ou le défaut."""
-    if price_delta_pct is not None:
-        if isinstance(price_delta_pct, bool) or not isinstance(price_delta_pct, (int, float)):
+def _resolve_non_negative_threshold(
+    value: float | None,
+    *,
+    env_var: str,
+    default: float,
+) -> float:
+    """Résout un seuil flottant fini >= 0 depuis l'argument, l'env ou le défaut."""
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(
-                f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
-                f"(reçu : {price_delta_pct!r})."
+                f"{env_var} doit être un nombre fini >= 0 (reçu : {value!r})."
             )
-        delta = float(price_delta_pct)
-        if not math.isfinite(delta) or delta < 0.0:
+        parsed = float(value)
+        if not math.isfinite(parsed) or parsed < 0.0:
             raise ValueError(
-                f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
-                f"(reçu : {price_delta_pct!r})."
+                f"{env_var} doit être un nombre fini >= 0 (reçu : {value!r})."
             )
-        return delta
+        return parsed
 
-    raw_delta = os.environ.get(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, "").strip()
-    if not raw_delta:
-        return CATALOG_GEMINI_PRICE_DELTA_PCT
+    raw_value = os.environ.get(env_var, "").strip()
+    if not raw_value:
+        return default
 
     try:
-        delta = float(raw_delta)
+        parsed = float(raw_value)
     except ValueError as exc:
         raise ValueError(
-            f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
-            f"(reçu : {raw_delta!r})."
+            f"{env_var} doit être un nombre fini >= 0 (reçu : {raw_value!r})."
         ) from exc
 
-    if not math.isfinite(delta) or delta < 0.0:
+    if not math.isfinite(parsed) or parsed < 0.0:
         raise ValueError(
-            f"{CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR} doit être un nombre fini >= 0 "
-            f"(reçu : {raw_delta!r})."
+            f"{env_var} doit être un nombre fini >= 0 (reçu : {raw_value!r})."
         )
 
-    return delta
+    return parsed
+
+
+def resolve_catalog_gemini_max_age_days(max_age_days: int | None = None) -> int:
+    """Résout le TTL maximal (en jours) avant réévaluation Gemini pour les actions."""
+    return _resolve_positive_days(
+        max_age_days,
+        env_var=CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR,
+        default=CATALOG_GEMINI_MAX_AGE_DAYS,
+    )
+
+
+def resolve_catalog_gemini_etf_max_age_days(etf_max_age_days: int | None = None) -> int:
+    """Résout le TTL maximal (en jours) avant réévaluation Gemini pour les ETF."""
+    return _resolve_positive_days(
+        etf_max_age_days,
+        env_var=CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR,
+        default=CATALOG_GEMINI_ETF_MAX_AGE_DAYS,
+    )
+
+
+def resolve_catalog_gemini_price_delta_pct(price_delta_pct: float | None = None) -> float:
+    """Résout le seuil de variation de cours (%) déclenchant Gemini."""
+    return _resolve_non_negative_threshold(
+        price_delta_pct,
+        env_var=CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR,
+        default=CATALOG_GEMINI_PRICE_DELTA_PCT,
+    )
+
+
+def resolve_catalog_gemini_forward_pe_delta_pct(
+    forward_pe_delta_pct: float | None = None,
+) -> float:
+    """Résout le seuil de variation relative du PER fwd (%) déclenchant Gemini."""
+    return _resolve_non_negative_threshold(
+        forward_pe_delta_pct,
+        env_var=CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR,
+        default=CATALOG_GEMINI_FORWARD_PE_DELTA_PCT,
+    )
+
+
+def resolve_catalog_gemini_growth_delta_pts(growth_delta_pts: float | None = None) -> float:
+    """Résout le seuil de variation absolue de croissance (points de %) déclenchant Gemini."""
+    return _resolve_non_negative_threshold(
+        growth_delta_pts,
+        env_var=CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR,
+        default=CATALOG_GEMINI_GROWTH_DELTA_PTS,
+    )
+
+
+def resolve_catalog_gemini_min_eval_interval_hours(
+    min_eval_interval_hours: float | None = None,
+) -> float:
+    """Résout le cooldown minimal (en heures) entre deux réévaluations IA déclenchées par le marché."""
+    return _resolve_non_negative_threshold(
+        min_eval_interval_hours,
+        env_var=CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS_ENV_VAR,
+        default=CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS,
+    )
+
+
+def resolve_catalog_gemini_crash_price_delta_pct(
+    crash_price_delta_pct: float | None = None,
+) -> float:
+    """Résout le seuil de variation de cours (%) contournant le cooldown IA en cas de krach."""
+    return _resolve_non_negative_threshold(
+        crash_price_delta_pct,
+        env_var=CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT_ENV_VAR,
+        default=CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT,
+    )
 
 
 def resolve_market_refresh_cooldown_seconds(cooldown_seconds: int | None = None) -> int:
@@ -545,34 +626,101 @@ def should_refresh_gemini(
     fresh_stock: StockData,
     now: datetime,
     max_age_days: int = CATALOG_GEMINI_MAX_AGE_DAYS,
+    etf_max_age_days: int = CATALOG_GEMINI_ETF_MAX_AGE_DAYS,
     price_delta_pct: float = CATALOG_GEMINI_PRICE_DELTA_PCT,
+    forward_pe_delta_pct: float = CATALOG_GEMINI_FORWARD_PE_DELTA_PCT,
+    growth_delta_pts: float = CATALOG_GEMINI_GROWTH_DELTA_PTS,
+    min_eval_interval_hours: float = CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS,
+    crash_price_delta_pct: float = CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT,
 ) -> tuple[bool, str]:
     """Détermine si un titre nécessite une réévaluation Gemini et retourne ``(needs_refresh, reason)``.
 
-    Motifs possibles : ``"missing"``, ``"ttl_expired"``, ``"price_delta"`` ou ``"fresh"``.
+    Motifs possibles : ``"missing"``, ``"ttl_expired"``, ``"earnings_passed"``,
+    ``"price_delta"``, ``"forward_pe_delta"``, ``"growth_delta"`` ou ``"fresh"``.
     """
     resolved_max_age_days = resolve_catalog_gemini_max_age_days(max_age_days)
+    resolved_etf_max_age_days = resolve_catalog_gemini_etf_max_age_days(etf_max_age_days)
     resolved_price_delta_pct = resolve_catalog_gemini_price_delta_pct(price_delta_pct)
+    resolved_forward_pe_delta_pct = resolve_catalog_gemini_forward_pe_delta_pct(
+        forward_pe_delta_pct
+    )
+    resolved_growth_delta_pts = resolve_catalog_gemini_growth_delta_pts(growth_delta_pts)
+    resolved_min_eval_interval_hours = resolve_catalog_gemini_min_eval_interval_hours(
+        min_eval_interval_hours
+    )
+    resolved_crash_price_delta_pct = resolve_catalog_gemini_crash_price_delta_pct(
+        crash_price_delta_pct
+    )
 
     if existing is None or existing.evaluation is None:
         return True, "missing"
 
+    effective_type = fresh_stock.quote_type or existing.stock.quote_type
+    is_etf = effective_type == "ETF"
+    effective_max_age_days = resolved_etf_max_age_days if is_etf else resolved_max_age_days
+
     # Normalisation UTC pour comparer sans erreur des datetimes naïfs ou avec fuseau.
-    eval_timestamp = existing.evaluation_updated_at or existing.updated_at
-    if _to_utc(now) - _to_utc(eval_timestamp) >= timedelta(days=resolved_max_age_days):
+    now_utc = _to_utc(now)
+    eval_ts_utc = _to_utc(existing.evaluation_updated_at or existing.updated_at)
+    if now_utc - eval_ts_utc >= timedelta(days=effective_max_age_days):
         return True, "ttl_expired"
+
+    # Cooldown par titre pour éviter les allers-retours intraday (sauf krach >= crash_price_delta_pct ou earnings_passed).
+    in_cooldown = (
+        resolved_min_eval_interval_hours > 0.0
+        and (now_utc - eval_ts_utc) < timedelta(hours=resolved_min_eval_interval_hours)
+    )
+
+    # Repli sur existing.stock pour les entrées antérieures à l'introduction d'evaluation_baseline.
+    baseline = existing.evaluation_baseline or EvaluationBaseline.from_stock(existing.stock)
+
+    if not is_etf:
+        earnings_dt = baseline.earnings_date or fresh_stock.earnings_date
+        if earnings_dt is not None:
+            earnings_utc = _to_utc(earnings_dt)
+            if eval_ts_utc < earnings_utc <= now_utc:
+                return True, "earnings_passed"
 
     # Un cours de référence <= 0 ou non fini empêche le calcul d'un écart relatif valide.
     if (
-        existing.stock.price is not None
+        baseline.price is not None
         and fresh_stock.price is not None
-        and existing.stock.price > 0
-        and math.isfinite(existing.stock.price)
+        and baseline.price > 0
+        and math.isfinite(baseline.price)
         and math.isfinite(fresh_stock.price)
     ):
-        delta_pct = abs(fresh_stock.price - existing.stock.price) / existing.stock.price * 100.0
-        if delta_pct >= resolved_price_delta_pct:
+        delta_pct = abs(fresh_stock.price - baseline.price) / baseline.price * 100.0
+        if delta_pct >= resolved_crash_price_delta_pct:
             return True, "price_delta"
+        if not in_cooldown and delta_pct >= resolved_price_delta_pct:
+            return True, "price_delta"
+
+    if not is_etf and not in_cooldown:
+        if (
+            baseline.forward_pe is not None
+            and fresh_stock.forward_pe is not None
+            and baseline.forward_pe > 0
+            and fresh_stock.forward_pe > 0
+            and math.isfinite(baseline.forward_pe)
+            and math.isfinite(fresh_stock.forward_pe)
+        ):
+            pe_delta_pct = (
+                abs(fresh_stock.forward_pe - baseline.forward_pe) / baseline.forward_pe * 100.0
+            )
+            if pe_delta_pct >= resolved_forward_pe_delta_pct:
+                return True, "forward_pe_delta"
+
+        for field_name in ("revenue_growth", "earnings_growth"):
+            base_val = getattr(baseline, field_name)
+            fresh_val = getattr(fresh_stock, field_name)
+            if (
+                base_val is not None
+                and fresh_val is not None
+                and math.isfinite(base_val)
+                and math.isfinite(fresh_val)
+                and abs(fresh_val - base_val) * 100.0 + 1e-9 >= resolved_growth_delta_pts
+            ):
+                return True, "growth_delta"
 
     return False, "fresh"
 
@@ -1611,6 +1759,7 @@ def create_app(
                     symbol=symbol,
                     stock=entry.stock,
                     evaluation=evaluation,
+                    evaluation_baseline=EvaluationBaseline.from_stock(entry.stock),
                     updated_at=resolved_now,
                     market_updated_at=market_ts,
                     evaluation_updated_at=resolved_now,
@@ -1663,8 +1812,33 @@ def create_app(
 
         try:
             max_age_days = resolve_catalog_gemini_max_age_days() if include_gemini else CATALOG_GEMINI_MAX_AGE_DAYS
+            etf_max_age_days = (
+                resolve_catalog_gemini_etf_max_age_days()
+                if include_gemini
+                else CATALOG_GEMINI_ETF_MAX_AGE_DAYS
+            )
             price_delta_pct = (
                 resolve_catalog_gemini_price_delta_pct() if include_gemini else CATALOG_GEMINI_PRICE_DELTA_PCT
+            )
+            forward_pe_delta_pct = (
+                resolve_catalog_gemini_forward_pe_delta_pct()
+                if include_gemini
+                else CATALOG_GEMINI_FORWARD_PE_DELTA_PCT
+            )
+            growth_delta_pts = (
+                resolve_catalog_gemini_growth_delta_pts()
+                if include_gemini
+                else CATALOG_GEMINI_GROWTH_DELTA_PTS
+            )
+            min_eval_interval_hours = (
+                resolve_catalog_gemini_min_eval_interval_hours()
+                if include_gemini
+                else CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS
+            )
+            crash_price_delta_pct = (
+                resolve_catalog_gemini_crash_price_delta_pct()
+                if include_gemini
+                else CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT
             )
             resolved_catalog_store = _get_catalog_store()
             resolved_market_data = (
@@ -1821,7 +1995,12 @@ def create_app(
                     fresh_stock,
                     now=now,
                     max_age_days=max_age_days,
+                    etf_max_age_days=etf_max_age_days,
                     price_delta_pct=price_delta_pct,
+                    forward_pe_delta_pct=forward_pe_delta_pct,
+                    growth_delta_pts=growth_delta_pts,
+                    min_eval_interval_hours=min_eval_interval_hours,
+                    crash_price_delta_pct=crash_price_delta_pct,
                 )
 
                 if not needs_gemini:
@@ -1883,6 +2062,7 @@ def create_app(
                         symbol=symbol,
                         stock=fresh_stock,
                         evaluation=evaluation,
+                        evaluation_baseline=EvaluationBaseline.from_stock(fresh_stock),
                         updated_at=now,
                         market_updated_at=market_ts,
                         evaluation_updated_at=now,
@@ -2112,6 +2292,7 @@ def create_app(
                             symbol=symbol,
                             stock=stock,
                             evaluation=evaluation,
+                            evaluation_baseline=EvaluationBaseline.from_stock(stock),
                             updated_at=eval_now,
                             market_updated_at=eval_now,
                             evaluation_updated_at=eval_now,
@@ -3196,6 +3377,7 @@ def create_app(
                 symbol=symbol,
                 stock=stock,
                 evaluation=evaluation,
+                evaluation_baseline=EvaluationBaseline.from_stock(stock),
                 updated_at=now,
                 market_updated_at=now,
                 evaluation_updated_at=now,
@@ -3949,6 +4131,7 @@ def create_app(
                 symbol=normalized,
                 stock=stock,
                 evaluation=evaluation,
+                evaluation_baseline=EvaluationBaseline.from_stock(stock),
                 updated_at=eval_updated_at,
                 market_updated_at=market_fetched_at,
                 evaluation_updated_at=eval_updated_at,

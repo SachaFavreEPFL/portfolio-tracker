@@ -1375,3 +1375,47 @@ def test_get_falls_back_when_current_price_is_zero_or_negative(tmp_path: Path) -
 
     stock = provider.get("ZETF.PA")
     assert stock.price == 123.45
+
+
+def test_get_extracts_earnings_date_and_ignores_invalid_values(tmp_path: Path) -> None:
+    expected_dt = datetime(2026, 7, 29, 20, 0, tzinfo=UTC)
+    ts = int(expected_dt.timestamp())
+
+    # earningsTimestamp prioritaire.
+    provider1 = YFinanceMarketDataProvider(
+        cache_path=tmp_path / "c1.json",
+        ticker_factory=MagicMock(
+            return_value=_make_mock_ticker(
+                {"shortName": "Apple", "currentPrice": 200.0, "earningsTimestamp": ts}
+            )
+        ),
+    )
+    assert provider1.get("AAPL").earnings_date == expected_dt
+
+    # Repli sur earningsTimestampStart si earningsTimestamp invalide.
+    provider2 = YFinanceMarketDataProvider(
+        cache_path=tmp_path / "c2.json",
+        ticker_factory=MagicMock(
+            return_value=_make_mock_ticker(
+                {
+                    "shortName": "Apple",
+                    "currentPrice": 200.0,
+                    "earningsTimestamp": -1,
+                    "earningsTimestampStart": ts,
+                }
+            )
+        ),
+    )
+    assert provider2.get("AAPL").earnings_date == expected_dt
+
+    # Valeurs invalides / absentes -> None sans erreur.
+    for bad_val in (None, True, "invalid", 0, 10**18):
+        provider_bad = YFinanceMarketDataProvider(
+            cache_path=tmp_path / f"bad-{abs(hash(bad_val))}.json",
+            ticker_factory=MagicMock(
+                return_value=_make_mock_ticker(
+                    {"shortName": "Apple", "currentPrice": 200.0, "earningsTimestamp": bad_val}
+                )
+            ),
+        )
+        assert provider_bad.get("AAPL").earnings_date is None

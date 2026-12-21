@@ -1481,6 +1481,8 @@ def test_catalog_store_update_evaluation_preserves_newer_concurrent_market_data(
     assert saved.stock == newer_stock
     assert saved.market_updated_at == newer_market_dt
     assert saved.evaluation == evaluation
+    assert saved.evaluation_baseline is not None
+    assert saved.evaluation_baseline.price == stale_stock.price
     assert saved.evaluation_updated_at == eval_dt
     assert saved.updated_at == eval_dt
     assert store.get_entry("AAPL") == saved

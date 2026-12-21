@@ -73,6 +73,7 @@ class StockData(BaseModel):
     operating_cash_flow: float | None = None
     return_on_equity: float | None = None
     earnings_growth: float | None = None
+    earnings_date: datetime | None = None
     quote_type: QuoteType | None = None
 
     @field_validator("symbol", "name", mode="before")
@@ -562,6 +563,29 @@ class PreferencesConfig(BaseModel):
         return self
 
 
+class EvaluationBaseline(BaseModel):
+    """Instantané des métriques marché au moment de la dernière évaluation IA."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    price: float | None = None
+    forward_pe: float | None = None
+    revenue_growth: float | None = None
+    earnings_growth: float | None = None
+    earnings_date: datetime | None = None
+
+    @classmethod
+    def from_stock(cls, stock: StockData) -> Self:
+        """Construit un snapshot figé depuis les données marché évaluées."""
+        return cls(
+            price=stock.price,
+            forward_pe=stock.forward_pe,
+            revenue_growth=stock.revenue_growth,
+            earnings_growth=stock.earnings_growth,
+            earnings_date=stock.earnings_date,
+        )
+
+
 class CatalogEntry(BaseModel):
     """Entrée précalculée du catalogue global pour un symbole validé."""
 
@@ -570,6 +594,7 @@ class CatalogEntry(BaseModel):
     symbol: str
     stock: StockData
     evaluation: StockEvaluation | None = None
+    evaluation_baseline: EvaluationBaseline | None = None
     updated_at: datetime
     market_updated_at: datetime | None = None
     evaluation_updated_at: datetime | None = None
@@ -592,6 +617,11 @@ def merge_catalog_market_data(
         stock if stock.symbol == normalized else stock.model_copy(update={"symbol": normalized})
     )
     existing_eval = existing.evaluation if existing is not None else None
+    existing_baseline = (
+        existing.evaluation_baseline
+        if (existing is not None and existing_eval is not None)
+        else None
+    )
     eval_updated_at: datetime | None = (
         (existing.evaluation_updated_at or existing.updated_at)
         if (existing is not None and existing_eval is not None)
@@ -601,6 +631,7 @@ def merge_catalog_market_data(
         symbol=normalized,
         stock=normalized_stock,
         evaluation=existing_eval,
+        evaluation_baseline=existing_baseline,
         updated_at=updated_at,
         market_updated_at=updated_at,
         evaluation_updated_at=eval_updated_at,

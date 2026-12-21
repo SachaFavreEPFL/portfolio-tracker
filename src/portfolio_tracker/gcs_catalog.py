@@ -91,15 +91,23 @@ def is_catalog_entry_fresh(
     *,
     now: datetime,
     max_age: timedelta,
+    etf_max_age: timedelta | None = None,
 ) -> bool:
     """Retourne True si l'entrée catalogue contient une évaluation IA fraîche."""
     if max_age <= timedelta(0):
         raise ValueError("max_age doit être strictement positif.")
+    if etf_max_age is not None and etf_max_age <= timedelta(0):
+        raise ValueError("etf_max_age doit être strictement positif.")
     if entry.evaluation is None:
         return False
+    effective_max_age = (
+        etf_max_age
+        if (etf_max_age is not None and entry.stock.quote_type == "ETF")
+        else max_age
+    )
     eval_timestamp = entry.evaluation_updated_at or entry.updated_at
     age = _to_utc(now) - _to_utc(eval_timestamp)
-    return timedelta(0) <= age < max_age
+    return timedelta(0) <= age < effective_max_age
 
 
 def _resolve_default_catalog_dir() -> Path:

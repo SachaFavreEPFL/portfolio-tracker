@@ -22,6 +22,7 @@ from portfolio_tracker.contracts import (
     ApiUsageLog,
     ApiUsageStore,
     CatalogEntry,
+    EvaluationBaseline,
     PendingAlert,
     PortfolioPosition,
     PortfolioProfile,
@@ -806,6 +807,11 @@ def _serialize_catalog_entry(entry: CatalogEntry, *, symbol: str) -> dict[str, A
             if entry.evaluation is not None
             else None
         ),
+        "evaluation_baseline": (
+            entry.evaluation_baseline.model_dump(mode="json")
+            if entry.evaluation_baseline is not None
+            else None
+        ),
         "updated_at": updated_utc,
         "market_updated_at": (
             _to_utc(entry.market_updated_at)
@@ -863,6 +869,7 @@ def merge_catalog_evaluation(
         symbol=normalized,
         stock=selected_stock,
         evaluation=evaluation,
+        evaluation_baseline=EvaluationBaseline.from_stock(normalized_stock),
         updated_at=eval_updated_ts,
         market_updated_at=selected_market_ts,
         evaluation_updated_at=eval_updated_ts,

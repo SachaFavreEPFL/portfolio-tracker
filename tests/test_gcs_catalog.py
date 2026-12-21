@@ -934,6 +934,52 @@ def test_is_catalog_entry_fresh_rejects_non_positive_max_age(bad_max_age: timede
         is_catalog_entry_fresh(entry, now=now, max_age=bad_max_age)
 
 
+def test_is_catalog_entry_fresh_supports_etf_max_age_and_preserves_baseline() -> None:
+    from portfolio_tracker.contracts import EvaluationBaseline, merge_catalog_market_data
+
+    now = datetime(2026, 4, 17, 12, 0, tzinfo=UTC)
+    etf_stock = StockData(symbol="CW8.PA", name="MSCI World", price=500.0, quote_type="ETF")
+    etf_entry = _sample_entry("CW8.PA", updated_at=now - timedelta(days=40)).model_copy(
+        update={
+            "stock": etf_stock,
+            "evaluation_baseline": EvaluationBaseline.from_stock(etf_stock),
+        }
+    )
+
+    assert (
+        is_catalog_entry_fresh(
+            etf_entry,
+            now=now,
+            max_age=timedelta(days=15),
+            etf_max_age=timedelta(days=60),
+        )
+        is True
+    )
+    assert (
+        is_catalog_entry_fresh(
+            etf_entry,
+            now=now,
+            max_age=timedelta(days=15),
+            etf_max_age=timedelta(days=30),
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="etf_max_age"):
+        is_catalog_entry_fresh(
+            etf_entry,
+            now=now,
+            max_age=timedelta(days=15),
+            etf_max_age=timedelta(0),
+        )
+
+    # merge_catalog_market_data doit préserver evaluation_baseline existant.
+    newer_stock = etf_stock.model_copy(update={"price": 512.0})
+    merged = merge_catalog_market_data(etf_entry, newer_stock, updated_at=now)
+    assert merged.stock.price == 512.0
+    assert merged.evaluation_baseline == etf_entry.evaluation_baseline
+    assert merged.evaluation_baseline is not None and merged.evaluation_baseline.price == 500.0
+
+
 def test_gcs_catalog_store_save_entry_cas_conflict_retries_and_raises_precondition_error() -> None:
     class _CasBlob:
         def __init__(self, generations: list[int], fail_count: int) -> None:

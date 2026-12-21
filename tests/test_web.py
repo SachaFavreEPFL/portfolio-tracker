@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from portfolio_tracker.alerts import JsonAlertStateStore
 from portfolio_tracker.contracts import (
     CatalogEntry,
+    EvaluationBaseline,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
@@ -33,8 +34,18 @@ from portfolio_tracker.market_data import (
 from portfolio_tracker.web import (
     _GOOGLE_OIDC_REQUEST,
     AI_COOLDOWN_SECONDS_ENV_VAR,
+    CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT,
+    CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT_ENV_VAR,
+    CATALOG_GEMINI_ETF_MAX_AGE_DAYS,
+    CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR,
+    CATALOG_GEMINI_FORWARD_PE_DELTA_PCT,
+    CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR,
+    CATALOG_GEMINI_GROWTH_DELTA_PTS,
+    CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR,
     CATALOG_GEMINI_MAX_AGE_DAYS,
     CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR,
+    CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS,
+    CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS_ENV_VAR,
     CATALOG_GEMINI_PRICE_DELTA_PCT,
     CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR,
     CATALOG_REFRESH_IN_PROGRESS_MESSAGE,
@@ -62,7 +73,12 @@ from portfolio_tracker.web import (
     configure_web_logging,
     create_app,
     resolve_ai_cooldown_seconds,
+    resolve_catalog_gemini_crash_price_delta_pct,
+    resolve_catalog_gemini_etf_max_age_days,
+    resolve_catalog_gemini_forward_pe_delta_pct,
+    resolve_catalog_gemini_growth_delta_pts,
     resolve_catalog_gemini_max_age_days,
+    resolve_catalog_gemini_min_eval_interval_hours,
     resolve_catalog_gemini_price_delta_pct,
     resolve_market_refresh_cooldown_seconds,
     should_refresh_gemini,
@@ -1260,7 +1276,13 @@ def test_refresh_catalog_unions_profiles_and_purges_only_true_orphans(tmp_path: 
     catalog_store = JsonCatalogStore(tmp_path / "catalog-union")
     # Pré-remplit le catalogue avec un vrai orphelin (ORPHAN) et un titre conservé chez Bob (SHARED).
     catalog_store.save_entry(_sample_catalog_entry("ORPHAN", price=50.0))
-    catalog_store.save_entry(_sample_catalog_entry("SHARED", price=100.0))
+    catalog_store.save_entry(
+        _sample_catalog_entry(
+            "SHARED",
+            price=100.0,
+            updated_at=datetime.now(UTC) - timedelta(days=1),
+        )
+    )
 
     # Alice a retiré ORPHAN et SHARED ; elle détient AAPL et suit NVDA (shares=0).
     profile_alice = _sample_profile(
@@ -1514,14 +1536,36 @@ def test_resolve_catalog_gemini_env_params_valid_and_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR, raising=False)
     monkeypatch.delenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, raising=False)
-    assert resolve_catalog_gemini_max_age_days() == CATALOG_GEMINI_MAX_AGE_DAYS
-    assert resolve_catalog_gemini_price_delta_pct() == CATALOG_GEMINI_PRICE_DELTA_PCT
+    monkeypatch.delenv(CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR, raising=False)
+    monkeypatch.delenv(CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR, raising=False)
+    assert resolve_catalog_gemini_max_age_days() == CATALOG_GEMINI_MAX_AGE_DAYS == 15
+    assert resolve_catalog_gemini_etf_max_age_days() == CATALOG_GEMINI_ETF_MAX_AGE_DAYS == 60
+    assert resolve_catalog_gemini_price_delta_pct() == CATALOG_GEMINI_PRICE_DELTA_PCT == 5.0
+    assert resolve_catalog_gemini_forward_pe_delta_pct() == CATALOG_GEMINI_FORWARD_PE_DELTA_PCT == 15.0
+    assert resolve_catalog_gemini_growth_delta_pts() == CATALOG_GEMINI_GROWTH_DELTA_PTS == 5.0
+    assert (
+        resolve_catalog_gemini_min_eval_interval_hours()
+        == CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS
+        == 24.0
+    )
+    assert (
+        resolve_catalog_gemini_crash_price_delta_pct()
+        == CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT
+        == 15.0
+    )
 
     monkeypatch.setenv(CATALOG_GEMINI_MAX_AGE_DAYS_ENV_VAR, " 14 ")
+    monkeypatch.setenv(CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR, " 45 ")
     monkeypatch.setenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, " 3.5 ")
+    monkeypatch.setenv(CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR, " 20 ")
+    monkeypatch.setenv(CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR, " 7.5 ")
     assert resolve_catalog_gemini_max_age_days() == 14
+    assert resolve_catalog_gemini_etf_max_age_days() == 45
     assert resolve_catalog_gemini_price_delta_pct() == 3.5
+    assert resolve_catalog_gemini_forward_pe_delta_pct() == 20.0
+    assert resolve_catalog_gemini_growth_delta_pts() == 7.5
 
     monkeypatch.setenv(CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR, "0")
     assert resolve_catalog_gemini_price_delta_pct() == 0.0
@@ -1544,20 +1588,40 @@ def test_resolve_catalog_gemini_env_params_valid_and_invalid(
         with pytest.raises(ValueError, match=CATALOG_GEMINI_PRICE_DELTA_PCT_ENV_VAR):
             resolve_catalog_gemini_price_delta_pct(invalid_arg)
 
+    for invalid_days in ("0", "-2", "abc"):
+        monkeypatch.setenv(CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR, invalid_days)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_ETF_MAX_AGE_DAYS_ENV_VAR):
+            resolve_catalog_gemini_etf_max_age_days()
+
+    for invalid_val in ("-1", "nan", "inf"):
+        monkeypatch.setenv(CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR, invalid_val)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_FORWARD_PE_DELTA_PCT_ENV_VAR):
+            resolve_catalog_gemini_forward_pe_delta_pct()
+        monkeypatch.setenv(CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR, invalid_val)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_GROWTH_DELTA_PTS_ENV_VAR):
+            resolve_catalog_gemini_growth_delta_pts()
+        monkeypatch.setenv(CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS_ENV_VAR, invalid_val)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_MIN_EVAL_INTERVAL_HOURS_ENV_VAR):
+            resolve_catalog_gemini_min_eval_interval_hours()
+        monkeypatch.setenv(CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT_ENV_VAR, invalid_val)
+        with pytest.raises(ValueError, match=CATALOG_GEMINI_CRASH_PRICE_DELTA_PCT_ENV_VAR):
+            resolve_catalog_gemini_crash_price_delta_pct()
+
 
 @pytest.mark.parametrize(
     ("age", "old_price", "new_price", "expected_needs", "expected_reason"),
     [
-        # TTL expiré exactement à 7 jours et au-delà, même sans variation de cours.
-        (timedelta(days=7), 100.0, 100.0, True, "ttl_expired"),
-        (timedelta(days=8), 100.0, 101.0, True, "ttl_expired"),
+        # TTL expiré exactement à 15 jours et au-delà, même sans variation de cours.
+        (timedelta(days=15), 100.0, 100.0, True, "ttl_expired"),
+        (timedelta(days=16), 100.0, 101.0, True, "ttl_expired"),
         # Variation de cours >= 5.0% à la hausse et à la baisse (borne exacte incluse).
         (timedelta(days=1), 100.0, 105.0, True, "price_delta"),
         (timedelta(days=1), 100.0, 95.0, True, "price_delta"),
         (timedelta(days=2), 100.0, 112.0, True, "price_delta"),
         (timedelta(days=2), 100.0, 88.0, True, "price_delta"),
-        # Titre calme (< 7 jours et < 5 %).
-        (timedelta(days=6, hours=23, minutes=59), 100.0, 104.99, False, "fresh"),
+        # Titre calme (< 15 jours et < 5 %).
+        (timedelta(days=14, hours=23, minutes=59), 100.0, 104.99, False, "fresh"),
+        (timedelta(days=10), 100.0, 101.0, False, "fresh"),
         (timedelta(days=1), 100.0, 95.01, False, "fresh"),
     ],
 )
@@ -1594,12 +1658,179 @@ def test_should_refresh_gemini_missing_and_non_positive_existing_price() -> None
         existing_expired = _sample_catalog_entry(
             "AAPL",
             price=bad_price,
-            updated_at=now - timedelta(days=7),
+            updated_at=now - timedelta(days=15),
         )
         assert should_refresh_gemini(existing_expired, fresh_stock, now=now) == (
             True,
             "ttl_expired",
         )
+
+
+def test_should_refresh_gemini_etf_ttl_and_price_only() -> None:
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    etf_base_stock = StockData(
+        symbol="CW8.PA",
+        name="Amundi MSCI World",
+        price=500.0,
+        currency="EUR",
+        quote_type="ETF",
+        forward_pe=20.0,
+        revenue_growth=0.05,
+        earnings_date=now - timedelta(days=2),
+    )
+    etf_entry = CatalogEntry(
+        symbol="CW8.PA",
+        stock=etf_base_stock,
+        evaluation=_sample_catalog_entry("CW8.PA", price=500.0).evaluation,
+        evaluation_baseline=EvaluationBaseline.from_stock(etf_base_stock),
+        updated_at=now - timedelta(days=45),
+        evaluation_updated_at=now - timedelta(days=45),
+    )
+    fresh_etf = etf_base_stock.model_copy(
+        update={"price": 510.0, "forward_pe": 30.0, "revenue_growth": 0.25}
+    )
+    # À J+45 (< 60j), ni earnings_date ni PER ni croissance ne déclenchent sur un ETF.
+    assert should_refresh_gemini(etf_entry, fresh_etf, now=now) == (False, "fresh")
+    # Un choc de prix >= 5% déclenche même sur un ETF.
+    shocked_etf = etf_base_stock.model_copy(update={"price": 470.0})
+    assert should_refresh_gemini(etf_entry, shocked_etf, now=now) == (True, "price_delta")
+    # À J+60, le TTL ETF expire.
+    expired_etf_entry = etf_entry.model_copy(
+        update={"updated_at": now - timedelta(days=60), "evaluation_updated_at": now - timedelta(days=60)}
+    )
+    assert should_refresh_gemini(expired_etf_entry, etf_base_stock, now=now) == (True, "ttl_expired")
+
+
+def test_should_refresh_gemini_baseline_drift_earnings_pe_and_growth() -> None:
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    eval_ts = now - timedelta(days=5)
+    baseline_stock = StockData(
+        symbol="AAPL",
+        name="Apple",
+        price=100.0,
+        currency="USD",
+        quote_type="EQUITY",
+        forward_pe=20.0,
+        revenue_growth=0.10,
+        earnings_growth=0.12,
+    )
+    # Le stock courant a déjà dérivé à 103 (+3%) sans déclencher de réévaluation.
+    drifted_current = baseline_stock.model_copy(update={"price": 103.0})
+    entry = CatalogEntry(
+        symbol="AAPL",
+        stock=drifted_current,
+        evaluation=_sample_catalog_entry("AAPL", price=100.0).evaluation,
+        evaluation_baseline=EvaluationBaseline.from_stock(baseline_stock),
+        updated_at=now - timedelta(days=1),
+        evaluation_updated_at=eval_ts,
+    )
+
+    # Dérive cumulée 100 -> 105.5 (+5.5% vs baseline, +2.4% vs existing.stock).
+    assert should_refresh_gemini(
+        entry, drifted_current.model_copy(update={"price": 105.5}), now=now
+    ) == (True, "price_delta")
+
+    # Passage d'une date de résultats entre eval_ts et now.
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"earnings_date": now - timedelta(days=1)}),
+        now=now,
+    ) == (True, "earnings_passed")
+    # Date de résultats antérieure à eval_ts ou future -> ignorée.
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"earnings_date": eval_ts - timedelta(days=1)}),
+        now=now,
+    ) == (False, "fresh")
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"earnings_date": now + timedelta(days=10)}),
+        now=now,
+    ) == (False, "fresh")
+
+    # Écart relatif de PER fwd >= 15%.
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"forward_pe": 23.0}),
+        now=now,
+    ) == (True, "forward_pe_delta")
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"forward_pe": 22.9}),
+        now=now,
+    ) == (False, "fresh")
+    # PER négatif ou None -> ignoré.
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"forward_pe": -5.0}),
+        now=now,
+    ) == (False, "fresh")
+
+    # Écart absolu de croissance >= 5 points (0.05 en ratio yfinance).
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"revenue_growth": 0.15}),
+        now=now,
+    ) == (True, "growth_delta")
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"earnings_growth": 0.069}),
+        now=now,
+    ) == (True, "growth_delta")
+    assert should_refresh_gemini(
+        entry,
+        baseline_stock.model_copy(update={"revenue_growth": 0.149, "earnings_growth": 0.169}),
+        now=now,
+    ) == (False, "fresh")
+
+
+def test_should_refresh_gemini_24h_cooldown_and_crash_bypass() -> None:
+    now = datetime(2026, 5, 10, 12, 0, tzinfo=UTC)
+    recent_eval_ts = now - timedelta(hours=6)
+    base_stock = StockData(
+        symbol="NVDA",
+        name="NVIDIA",
+        price=100.0,
+        currency="USD",
+        quote_type="EQUITY",
+        forward_pe=20.0,
+        revenue_growth=0.20,
+        earnings_growth=0.25,
+    )
+    entry = CatalogEntry(
+        symbol="NVDA",
+        stock=base_stock,
+        evaluation=_sample_catalog_entry("NVDA", price=100.0).evaluation,
+        evaluation_baseline=EvaluationBaseline.from_stock(base_stock),
+        updated_at=recent_eval_ts,
+        evaluation_updated_at=recent_eval_ts,
+    )
+
+    # Yo-yo intraday (< 24h) : +6% prix, PER et croissance bloqués par le cooldown.
+    assert should_refresh_gemini(
+        entry, base_stock.model_copy(update={"price": 106.0}), now=now
+    ) == (False, "fresh")
+    assert should_refresh_gemini(
+        entry, base_stock.model_copy(update={"forward_pe": 25.0}), now=now
+    ) == (False, "fresh")
+    assert should_refresh_gemini(
+        entry, base_stock.model_copy(update={"revenue_growth": 0.30}), now=now
+    ) == (False, "fresh")
+
+    # Krach (-15% ou +15%) : passe-droit immédiat malgré le cooldown de 24h.
+    assert should_refresh_gemini(
+        entry, base_stock.model_copy(update={"price": 85.0}), now=now
+    ) == (True, "price_delta")
+    assert should_refresh_gemini(
+        entry, base_stock.model_copy(update={"price": 115.0}), now=now
+    ) == (True, "price_delta")
+
+    # Publication de résultats : passe-droit immédiat malgré le cooldown de 24h.
+    assert should_refresh_gemini(
+        entry,
+        base_stock.model_copy(update={"earnings_date": now - timedelta(hours=1)}),
+        now=now,
+    ) == (True, "earnings_passed")
 
 
 def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
@@ -1692,7 +1923,7 @@ def test_refresh_catalog_triggers_gemini_on_price_delta_and_ttl_expired(
 ) -> None:
     catalog_store = JsonCatalogStore(tmp_path / "catalog-smart-triggers")
     recent_dt = datetime.now(UTC) - timedelta(days=1)
-    expired_dt = datetime.now(UTC) - timedelta(days=7, minutes=5)
+    expired_dt = datetime.now(UTC) - timedelta(days=15, minutes=5)
     catalog_store.save_entry(
         _sample_catalog_entry("UP5", price=100.0, score=70, updated_at=recent_dt)
     )
@@ -3342,7 +3573,7 @@ def test_refresh_catalog_include_gemini_true_respects_market_cooldown(
 ) -> None:
     now = datetime.now(UTC)
     fresh_market_ts = now - timedelta(minutes=5)
-    expired_eval_ts = now - timedelta(days=10)
+    expired_eval_ts = now - timedelta(days=16)
 
     catalog_store = JsonCatalogStore(tmp_path / "catalog-include-gemini-cd")
     catalog_store.save_entry(
