@@ -270,6 +270,7 @@ from portfolio_tracker.contracts import (
     MAX_PORTFOLIO_POSITIONS,
     MAX_POSITION_SHARES,
     AccountType,
+    AlertKind,
     AlertSettings,
     AlertStateStore,
     ApiUsageActorType,
@@ -294,6 +295,7 @@ from portfolio_tracker.contracts import (
     PreferencesConfig,
     RawExtractedPosition,
     StockAdvisor,
+    StockAlert,
     StockCatalogStore,
     StockData,
     StockEvaluation,
@@ -4532,6 +4534,43 @@ def create_app(
                 }
                 for item in alerts
             ]
+        }
+
+    @application.post("/api/alerts/test")
+    def api_alerts_test(
+        profile: PortfolioProfile = Depends(_get_authenticated_profile),
+    ) -> dict[str, Any]:
+        """Crée une alerte de test dans la boîte de réception du profil authentifié."""
+        alert_kind: AlertKind = (
+            "REBALANCE" if profile.alerts.notify_rebalance else "WATCH"
+        )
+        test_alert = StockAlert(
+            symbol="TEST",
+            kind=alert_kind,
+            title="Alerte de test",
+            detail=(
+                "Ceci est une notification de test pour vérifier l'affichage "
+                "et l'acquittement de vos alertes."
+            ),
+        )
+        created = _call_alert_inbox(
+            lambda store: store.append_alerts(
+                profile.id,
+                [test_alert],
+                now=datetime.now(UTC),
+            ),
+            action_label="api_alerts_test",
+        )
+        item = created[0]
+        return {
+            "alert": {
+                "id": item.id,
+                "symbol": item.symbol,
+                "kind": item.kind,
+                "title": item.title,
+                "detail": item.detail,
+                "created_at": item.created_at.isoformat(),
+            }
         }
 
     @application.post("/api/alerts/ack")

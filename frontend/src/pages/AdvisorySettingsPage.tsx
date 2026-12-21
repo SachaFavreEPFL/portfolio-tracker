@@ -157,6 +157,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   const [scoreDropInput, setScoreDropInput] = useState(String(profile.alerts.score_drop_threshold));
   const [cooldownInput, setCooldownInput] = useState(String(profile.alerts.cooldown_hours));
   const [alertsSaving, setAlertsSaving] = useState(false);
+  const [alertsTesting, setAlertsTesting] = useState(false);
   const [alertsMsg, setAlertsMsg] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // Profile / Strategy
@@ -247,6 +248,25 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       });
     } finally {
       setAlertsSaving(false);
+    }
+  };
+
+  const handleSendTestAlert = async () => {
+    setAlertsMsg(null);
+    setAlertsTesting(true);
+    try {
+      await api.sendTestAlert();
+      setAlertsMsg({
+        type: 'ok',
+        text: 'Alerte de test envoyée : consultez l’onglet Portefeuille pour la voir et l’acquitter.',
+      });
+    } catch (err) {
+      setAlertsMsg({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : 'Erreur lors de l’envoi du test.',
+      });
+    } finally {
+      setAlertsTesting(false);
     }
   };
 
@@ -606,14 +626,25 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             </p>
           )}
 
-          <button
-            type="submit"
-            disabled={alertsSaving}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
-          >
-            <Save className="w-3.5 h-3.5" />
-            {alertsSaving ? 'Enregistrement…' : 'Enregistrer les alertes'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              disabled={alertsSaving || alertsTesting}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {alertsSaving ? 'Enregistrement…' : 'Enregistrer les alertes'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSendTestAlert}
+              disabled={alertsSaving || alertsTesting}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors disabled:opacity-50"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              {alertsTesting ? 'Envoi…' : 'Tester une alerte'}
+            </button>
+          </div>
         </form>
 
         <form onSubmit={handleSaveProfile} className="card-surface p-5 space-y-4">

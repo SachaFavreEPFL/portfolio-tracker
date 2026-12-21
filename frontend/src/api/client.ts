@@ -21,6 +21,7 @@ import type {
   StockSearchResponse,
   TickerIndexEntry,
   TradeRequest,
+  UnreadAlert,
   UpdateProfileRequest,
   WatchRequest,
 } from '../types/api';
@@ -213,5 +214,10 @@ export const api = {
       body: JSON.stringify(
         alertIds !== undefined ? { alert_ids: alertIds } : {},
       ),
+    }),
+
+  sendTestAlert: (): Promise<{ alert: UnreadAlert }> =>
+    request('/api/alerts/test', {
+      method: 'POST',
     }),
 };

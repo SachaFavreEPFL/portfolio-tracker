@@ -4536,5 +4536,44 @@ def test_api_rejects_oversized_body_and_id_token(
     assert resp_422.status_code == 422
 
 
+def test_api_alerts_test_creates_unread_alert_and_supports_ack(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    inbox = InMemoryAlertInboxStore()
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+        alert_inbox_store=inbox,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+
+    # Non authentifié -> 401.
+    assert client.post("/api/alerts/test").status_code == 401
+
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+    resp = client.post("/api/alerts/test")
+    assert resp.status_code == 200
+    created = resp.json()["alert"]
+    assert created["symbol"] == "TEST"
+    assert created["kind"] == "REBALANCE"
+    assert created["title"] == "Alerte de test"
+
+    listed = client.get("/api/alerts")
+    assert listed.status_code == 200
+    assert len(listed.json()["alerts"]) == 1
+    assert listed.json()["alerts"][0]["id"] == created["id"]
+
+    acked = client.post("/api/alerts/ack", json={"alert_ids": [created["id"]]})
+    assert acked.status_code == 200
+    assert acked.json() == {"acked": 1, "remaining": 0}
+
+
 
 
