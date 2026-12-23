@@ -167,6 +167,19 @@ export interface DeletePositionResponse {
   symbol: string;
 }
 
+export interface EtfHolding {
+  symbol?: string | null;
+  name: string;
+  weight_pct: number;
+}
+
+export interface EtfDetails {
+  sector_weights: Record<string, number>;
+  top_holdings: EtfHolding[];
+  expense_ratio_pct?: number | null;
+  total_assets?: number | null;
+}
+
 export interface StockData {
   symbol: string;
   name?: string | null;
@@ -179,6 +192,7 @@ export interface StockData {
   fifty_two_week_high?: number | null;
   fifty_two_week_low?: number | null;
   earnings_date?: string | null;
+  etf_details?: EtfDetails | null;
 }
 
 export interface StockEvaluation {

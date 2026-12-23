@@ -3557,6 +3557,7 @@ def create_app(
                     entry_eval.summary if (include_analysis and entry_eval is not None) else None
                 ),
                 quote_type=stock.quote_type if stock is not None else None,
+                etf_details=stock.etf_details if stock is not None else None,
             )
 
         return (

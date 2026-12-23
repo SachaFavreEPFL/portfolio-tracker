@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from portfolio_tracker.contracts import QuoteType, StockData
+from portfolio_tracker.contracts import EtfDetails, EtfHolding, QuoteType, StockData
 
 logger = logging.getLogger(__name__)
 
@@ -231,11 +231,16 @@ class YFinanceMarketDataProvider:
     def _fetch_from_yfinance(self, symbol: str) -> StockData:
         _ensure_yfinance_exceptions_visible()
         raw_info: Any = None
+        ticker_obj: Any = None
         timeout_retries_used = 0
         max_timeout_retries = min(self._max_retries, MAX_TIMEOUT_RETRIES_PER_SYMBOL)
         for attempt in range(self._max_retries + 1):
             try:
-                raw_info = self._run_with_timeout(lambda: self._ticker_factory(symbol).info)
+                def _load_ticker_info() -> tuple[Any, Any]:
+                    ticker = self._ticker_factory(symbol)
+                    return ticker, ticker.info
+
+                ticker_obj, raw_info = self._run_with_timeout(_load_ticker_info)
                 break
             except MarketDataError:
                 raise
@@ -308,6 +313,19 @@ class YFinanceMarketDataProvider:
         if price is None and not name:
             raise StockNotFoundError(f"Aucune donnée trouvée pour le symbole {symbol}.")
 
+        quote_type = _extract_quote_type(info.get("quoteType"))
+        etf_details: EtfDetails | None = None
+        if quote_type == "ETF" and ticker_obj is not None:
+            try:
+                etf_details = self._run_with_timeout(
+                    lambda: _extract_etf_details(ticker_obj, info)
+                )
+            except Exception as exc:
+                # Best-effort : une absence ou erreur funds_data ne doit jamais bloquer la cotation.
+                logger.debug(
+                    "Impossible d'extraire funds_data pour l'ETF %s : %s", symbol, exc
+                )
+
         try:
             return StockData(
                 symbol=symbol,
@@ -330,7 +348,8 @@ class YFinanceMarketDataProvider:
                 return_on_equity=_to_float(info.get("returnOnEquity")),
                 earnings_growth=_to_float(info.get("earningsGrowth")),
                 earnings_date=_extract_earnings_date(info),
-                quote_type=_extract_quote_type(info.get("quoteType")),
+                quote_type=quote_type,
+                etf_details=etf_details,
             )
         except ValidationError as exc:
             raise MarketDataError(
@@ -406,6 +425,133 @@ def _extract_optional_text(value: Any) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
+
+
+_ETF_SECTOR_LABELS: dict[str, str] = {
+    "realestate": "Real Estate",
+    "real_estate": "Real Estate",
+    "consumer_cyclical": "Consumer Cyclical",
+    "basic_materials": "Basic Materials",
+    "consumer_defensive": "Consumer Defensive",
+    "technology": "Technology",
+    "communication_services": "Communication Services",
+    "financial_services": "Financial Services",
+    "utilities": "Utilities",
+    "industrials": "Industrials",
+    "energy": "Energy",
+    "healthcare": "Healthcare",
+}
+_MAX_ETF_TOP_HOLDINGS = 10
+
+
+def _normalize_etf_sector_label(raw_key: str) -> str:
+    cleaned = raw_key.strip()
+    mapped = _ETF_SECTOR_LABELS.get(cleaned.lower())
+    if mapped is not None:
+        return mapped
+    return cleaned.replace("_", " ").title()
+
+
+def _extract_etf_sector_weights(funds_data: Any) -> dict[str, float]:
+    try:
+        raw_sectors = getattr(funds_data, "sector_weightings", None)
+    except Exception:
+        return {}
+    if not isinstance(raw_sectors, Mapping):
+        return {}
+    weights: dict[str, float] = {}
+    for raw_key, raw_val in raw_sectors.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            continue
+        val = _to_float(raw_val)
+        if val is None or val <= 0:
+            continue
+        # yfinance renvoie des fractions (0.0 à 1.0) ; si > 1.0, on suppose déjà un pourcentage.
+        pct = round(val * 100.0 if val <= 1.0 else val, 2)
+        if 0.0 < pct <= 100.0:
+            weights[_normalize_etf_sector_label(raw_key)] = pct
+    return dict(sorted(weights.items(), key=lambda item: (-item[1], item[0])))
+
+
+def _extract_etf_top_holdings(funds_data: Any) -> list[EtfHolding]:
+    try:
+        df = getattr(funds_data, "top_holdings", None)
+    except Exception:
+        return []
+    if df is None or not hasattr(df, "iterrows"):
+        return []
+    holdings: list[EtfHolding] = []
+    try:
+        for idx, row in df.iterrows():
+            if len(holdings) >= _MAX_ETF_TOP_HOLDINGS:
+                break
+            raw_name = row.get("Name") if hasattr(row, "get") else None
+            raw_pct = row.get("Holding Percent") if hasattr(row, "get") else None
+            name = _extract_optional_text(raw_name)
+            pct_raw = _to_float(raw_pct)
+            if not name or pct_raw is None or pct_raw <= 0:
+                continue
+            pct = round(pct_raw * 100.0 if pct_raw <= 1.0 else pct_raw, 2)
+            if not (0.0 < pct <= 100.0):
+                continue
+            symbol = str(idx).strip().upper() if idx is not None else None
+            holdings.append(
+                EtfHolding(symbol=symbol or None, name=name, weight_pct=pct)
+            )
+    except Exception:
+        return []
+    return holdings
+
+
+def _extract_etf_expense_ratio_pct(funds_data: Any, info: Mapping[str, Any]) -> float | None:
+    if funds_data is not None:
+        try:
+            ops = getattr(funds_data, "fund_operations", None)
+            if ops is not None and hasattr(ops, "loc") and hasattr(ops, "index"):
+                if "Annual Report Expense Ratio" in ops.index:
+                    row = ops.loc["Annual Report Expense Ratio"]
+                    raw_val = row.iloc[0] if hasattr(row, "iloc") else row
+                    val = _to_float(raw_val)
+                    if val is not None and val >= 0:
+                        pct = round(val * 100.0 if val < 0.1 else val, 4)
+                        if 0.0 <= pct <= 10.0:
+                            return pct
+        except Exception:
+            pass
+    # annualReportExpenseRatio est une fraction (0.0015 = 0.15%) ; netExpenseRatio est souvent en % (0.15).
+    annual_raw = _to_float(info.get("annualReportExpenseRatio"))
+    if annual_raw is not None and annual_raw >= 0:
+        pct = round(annual_raw * 100.0 if annual_raw < 0.1 else annual_raw, 4)
+        if 0.0 <= pct <= 10.0:
+            return pct
+    net_raw = _to_float(info.get("netExpenseRatio"))
+    if net_raw is not None and 0.0 <= net_raw <= 10.0:
+        return round(net_raw, 4)
+    return None
+
+
+def _extract_etf_details(ticker: Any, info: Mapping[str, Any]) -> EtfDetails | None:
+    """Extrait les données ETF (secteurs, top holdings, TER, encours) en best-effort."""
+    try:
+        funds_data = getattr(ticker, "funds_data", None)
+    except Exception:
+        funds_data = None
+
+    sector_weights = _extract_etf_sector_weights(funds_data) if funds_data is not None else {}
+    top_holdings = _extract_etf_top_holdings(funds_data) if funds_data is not None else []
+    expense_ratio_pct = _extract_etf_expense_ratio_pct(funds_data, info)
+    total_assets_raw = _to_float(info.get("totalAssets"))
+    total_assets = total_assets_raw if (total_assets_raw is not None and total_assets_raw >= 0) else None
+
+    if not sector_weights and not top_holdings and expense_ratio_pct is None and total_assets is None:
+        return None
+
+    return EtfDetails(
+        sector_weights=sector_weights,
+        top_holdings=top_holdings,
+        expense_ratio_pct=expense_ratio_pct,
+        total_assets=total_assets,
+    )
 
 
 def _extract_quote_type(value: Any) -> QuoteType | None:

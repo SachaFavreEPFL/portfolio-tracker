@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import { AiProgressCard } from '../components/AiProgressCard';
+import { EtfDetailsCard } from '../components/EtfDetailsCard';
 import { SubscoreBars } from '../components/SubscoreBars';
 import { VerdictBadge } from '../components/VerdictBadge';
 import { WhatIfSimulator } from '../components/WhatIfSimulator';
@@ -806,6 +807,13 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
               )}
             </div>
           </div>
+
+          {searchData.stock.quote_type === 'ETF' && searchData.stock.etf_details && (
+            <EtfDetailsCard
+              details={searchData.stock.etf_details}
+              currency={searchData.stock.currency}
+            />
+          )}
 
           {isEvalRunningForCurrent && evalJob && (
             <AiProgressCard

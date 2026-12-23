@@ -1442,3 +1442,95 @@ def test_importing_market_data_does_not_eagerly_import_yfinance() -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_get_extracts_etf_details_from_funds_data_and_info(tmp_path: Path) -> None:
+    import pandas as pd
+
+    fake_funds = MagicMock()
+    fake_funds.sector_weightings = {
+        "technology": 0.285,
+        "financial_services": 0.142,
+        "realestate": 0.0,
+    }
+    fake_funds.top_holdings = pd.DataFrame(
+        [
+            {"Name": "Apple Inc.", "Holding Percent": 0.071},
+            {"Name": "Microsoft Corp", "Holding Percent": 0.064},
+        ],
+        index=["AAPL", "MSFT"],
+    )
+    fake_funds.fund_operations = pd.DataFrame(
+        {"Value": [0.0015]},
+        index=["Annual Report Expense Ratio"],
+    )
+
+    mock_ticker = _make_mock_ticker(
+        {
+            "shortName": "Sample US ETF",
+            "currency": "USD",
+            "navPrice": 100.0,
+            "quoteType": "ETF",
+            "totalAssets": 7_200_000_000.0,
+        }
+    )
+    mock_ticker.funds_data = fake_funds
+
+    provider = YFinanceMarketDataProvider(
+        cache_path=tmp_path / "etf.json",
+        ticker_factory=MagicMock(return_value=mock_ticker),
+    )
+
+    stock = provider.get("SPY")
+    assert stock.quote_type == "ETF"
+    assert stock.etf_details is not None
+    assert stock.etf_details.sector_weights == {
+        "Technology": 28.5,
+        "Financial Services": 14.2,
+    }
+    assert len(stock.etf_details.top_holdings) == 2
+    assert stock.etf_details.top_holdings[0].symbol == "AAPL"
+    assert stock.etf_details.top_holdings[0].weight_pct == 7.1
+    assert stock.etf_details.expense_ratio_pct == 0.15
+    assert stock.etf_details.total_assets == 7_200_000_000.0
+
+
+def test_get_etf_details_falls_back_gracefully_on_errors_and_empty_funds_data(tmp_path: Path) -> None:
+    class _BrokenFundsTicker:
+        def __init__(self, info: dict[str, object]) -> None:
+            self.info = info
+
+        @property
+        def funds_data(self) -> object:
+            raise RuntimeError("Yahoo endpoint unavailable")
+
+    broken = _BrokenFundsTicker(
+        {
+            "shortName": "UCITS ETF",
+            "currency": "EUR",
+            "navPrice": 50.0,
+            "quoteType": "ETF",
+            "netExpenseRatio": 0.25,
+        }
+    )
+    provider = YFinanceMarketDataProvider(
+        cache_path=tmp_path / "ucits.json",
+        ticker_factory=MagicMock(return_value=broken),
+    )
+
+    stock = provider.get("EXUS.DE")
+    assert stock.price == 50.0
+    assert stock.etf_details is not None
+    assert stock.etf_details.sector_weights == {}
+    assert stock.etf_details.top_holdings == []
+    assert stock.etf_details.expense_ratio_pct == 0.25
+
+    empty_ticker = _make_mock_ticker(
+        {"shortName": "Empty ETF", "currency": "EUR", "navPrice": 40.0, "quoteType": "ETF"}
+    )
+    empty_ticker.funds_data = None
+    provider2 = YFinanceMarketDataProvider(
+        cache_path=tmp_path / "empty_etf.json",
+        ticker_factory=MagicMock(return_value=empty_ticker),
+    )
+    assert provider2.get("EMPTY.DE").etf_details is None

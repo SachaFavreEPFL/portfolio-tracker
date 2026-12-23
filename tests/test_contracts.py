@@ -807,3 +807,32 @@ def test_portfolio_position_and_snapshot_upper_bounds() -> None:
             positions=[*max_positions, PortfolioPosition(symbol="EXTRA", shares=1.0)],
             cash=0.0,
         )
+
+
+def test_etf_details_contracts_and_retrocompatibility() -> None:
+    from portfolio_tracker.contracts import EtfDetails, EtfHolding
+
+    legacy_stock = StockData.model_validate({"symbol": "CW8.PA", "name": "Amundi MSCI World"})
+    assert legacy_stock.etf_details is None
+
+    legacy_ctx = SuggestPositionContext(symbol="CW8.PA", quote_type="ETF")
+    assert legacy_ctx.etf_details is None
+
+    details = EtfDetails(
+        sector_weights={"Technology": 24.5, "InvalidBool": True, "TooBig": 150.0},  # type: ignore[dict-item]
+        top_holdings=[EtfHolding(symbol=" aapl ", name="Apple Inc.", weight_pct=7.1)],
+        expense_ratio_pct=0.15,
+        total_assets=7_200_000_000.0,
+    )
+    assert details.sector_weights == {"Technology": 24.5}
+    assert details.top_holdings[0].symbol == "AAPL"
+    assert details.expense_ratio_pct == 0.15
+
+    stock = StockData(symbol="EXUS.DE", name="Xtrackers Ex-US", quote_type="ETF", etf_details=details)
+    assert stock.etf_details == details
+
+    with pytest.raises(ValidationError):
+        EtfHolding(symbol="AAPL", name="Apple", weight_pct=True)  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        EtfDetails(expense_ratio_pct=15.0)

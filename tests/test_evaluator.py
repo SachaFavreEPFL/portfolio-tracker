@@ -3633,3 +3633,70 @@ def test_build_suggest_prompt_injects_aggregates_anti_concentration_and_accuracy
     assert "secteurs surpondérés (Healthcare, Utilities)" in prompt
     assert "Note chevauchement ETF :" in prompt
     assert "Exactitude chiffrée :" in prompt
+
+
+def test_etf_details_look_through_in_sector_aggregates_and_prompts() -> None:
+    from portfolio_tracker.contracts import EtfDetails, EtfHolding, SuggestPositionContext
+    from portfolio_tracker.evaluator import _aggregate_sector_exposure, _build_etf_evaluation_prompt
+
+    held = [
+        SuggestPositionContext(
+            symbol="MSFT",
+            weight_pct=20.0,
+            country="United States",
+            sector="Technology",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="FUSD.L",
+            weight_pct=50.0,
+            country="Ireland",
+            sector="ETF Multi-secteurs",
+            currency="USD",
+            quote_type="ETF",
+            etf_details=EtfDetails(
+                sector_weights={"Technology": 34.0, "Healthcare": 20.0},
+                top_holdings=[EtfHolding(symbol="AAPL", name="Apple Inc.", weight_pct=7.2)],
+                expense_ratio_pct=0.25,
+                total_assets=1_290_000_000.0,
+            ),
+        ),
+        SuggestPositionContext(
+            symbol="EXUS.DE",
+            weight_pct=30.0,
+            country="Germany",
+            sector="ETF Multi-secteurs",
+            currency="EUR",
+            quote_type="ETF",
+        ),
+    ]
+
+    # Technology = 20% (MSFT) + 50%*34% (FUSD.L) = 37% >= 35% -> alerte surpondération sectorielle.
+    sector_agg = dict((name, round(w, 2)) for name, w, _ in _aggregate_sector_exposure(held))
+    assert sector_agg["Technology"] == 37.0
+    assert sector_agg["Healthcare"] == 10.0
+    # 30% EXUS.DE (sans funds_data) + 50%*46% résiduel FUSD.L = 53%
+    assert sector_agg["ETF Multi-secteurs"] == 53.0
+
+    suggest_prompt = _build_suggest_prompt(
+        held_positions=held,
+        watchlist_positions=[],
+        strategy="Diversification",
+        max_position_pct=25.0,
+        excluded_symbols={"MSFT", "FUSD.L", "EXUS.DE"},
+        include_etfs=True,
+        analysis_date="2026-12-23",
+    )
+    assert "secteurs surpondérés (Technology)" in suggest_prompt
+    assert "TER=0.25%" in suggest_prompt
+    assert "encours=1.29Md" in suggest_prompt
+    assert "top_lignes=[AAPL:7.2%]" in suggest_prompt
+
+    etf_prompt = _build_etf_evaluation_prompt(
+        _sample_stock(),
+        stock_json='{"etf_details": {"expense_ratio_pct": 0.25}}',
+        date_line="Date d'analyse : 2026-12-23\n",
+        context_block="",
+    )
+    assert "Si le champ `etf_details` est présent" in etf_prompt

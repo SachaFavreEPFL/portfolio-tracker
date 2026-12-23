@@ -273,7 +273,9 @@ def _build_etf_evaluation_prompt(
         "et réponds en français au format JSON structuré.\n"
         "Les métriques d'entreprise individuelle (PER, Free Cash Flow, ROE, marges) ne s'appliquent "
         "pas à un ETF : ne pénalise jamais leur absence dans les données yfinance et appuie-toi sur "
-        "Google Search pour vérifier les critères propres aux ETF.\n"
+        "Google Search pour vérifier les critères propres aux ETF. "
+        "Si le champ `etf_details` est présent dans les données ci-dessous (pondérations sectorielles, "
+        "principales lignes, TER, encours issus de yfinance), utilise ces valeurs comme référence vérifiée.\n"
         f"{date_line}"
         "- verdict : exactement une valeur parmi ACHAT, CONSERVER ou VENDRE.\n"
         "- breakdown : décomposition obligatoire en 4 piliers de 0 à 25 chacun "
@@ -460,6 +462,26 @@ def _format_suggest_position(
         if len(cleaned_summary) > 140:
             cleaned_summary = f"{cleaned_summary[:139].rstrip()}…"
         details.append(f"résumé={cleaned_summary}")
+    if position.quote_type == "ETF" and position.etf_details is not None:
+        etf = position.etf_details
+        if etf.expense_ratio_pct is not None:
+            details.append(f"TER={etf.expense_ratio_pct:.2f}%")
+        if etf.total_assets is not None and etf.total_assets > 0:
+            if etf.total_assets >= 1e9:
+                details.append(f"encours={etf.total_assets / 1e9:.2f}Md")
+            elif etf.total_assets >= 1e6:
+                details.append(f"encours={etf.total_assets / 1e6:.0f}M")
+        if etf.sector_weights:
+            top_sectors = sorted(
+                etf.sector_weights.items(), key=lambda item: (-item[1], item[0])
+            )[:4]
+            sectors_str = ", ".join(f"{name}:{pct:.1f}%" for name, pct in top_sectors)
+            details.append(f"secteurs_etf=[{sectors_str}]")
+        if etf.top_holdings:
+            top_lines = ", ".join(
+                f"{h.symbol or h.name}:{h.weight_pct:.1f}%" for h in etf.top_holdings[:5]
+            )
+            details.append(f"top_lignes=[{top_lines}]")
     if not details:
         return f"- {position.symbol}"
     return f"- {position.symbol} ({', '.join(details)})"
@@ -475,6 +497,57 @@ def _aggregate_exposure(
     counts: dict[str, int] = {}
     for pos in positions:
         raw_val = getattr(pos, attr)
+        label = (
+            raw_val.strip()
+            if isinstance(raw_val, str) and raw_val.strip()
+            else "Non renseigné"
+        )
+        counts[label] = counts.get(label, 0) + 1
+        if pos.weight_pct is not None:
+            weights[label] = weights.get(label, 0.0) + pos.weight_pct
+        else:
+            weights.setdefault(label, 0.0)
+    return sorted(
+        ((label, weights[label], counts[label]) for label in counts),
+        key=lambda item: (-item[1], -item[2], item[0]),
+    )
+
+
+def _aggregate_sector_exposure(
+    positions: Sequence[SuggestPositionContext],
+) -> list[tuple[str, float, int]]:
+    """Agrège l'exposition sectorielle avec transparence ETF quand sector_weights est renseigné."""
+    weights: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for pos in positions:
+        etf_sectors = (
+            pos.etf_details.sector_weights
+            if (pos.quote_type == "ETF" and pos.etf_details is not None)
+            else {}
+        )
+        if etf_sectors and pos.weight_pct is not None:
+            total_share = sum(etf_sectors.values())
+            norm_factor = 100.0 / total_share if total_share > 100.0 else 1.0
+            covered_pct = 0.0
+            for sector_name, sector_pct in etf_sectors.items():
+                contribution = pos.weight_pct * (sector_pct * norm_factor) / 100.0
+                if contribution <= 0.0:
+                    continue
+                weights[sector_name] = weights.get(sector_name, 0.0) + contribution
+                counts[sector_name] = counts.get(sector_name, 0) + 1
+                covered_pct += sector_pct * norm_factor
+            residual_weight = pos.weight_pct * max(0.0, 100.0 - covered_pct) / 100.0
+            if residual_weight >= 0.05:
+                fallback_label = (
+                    pos.sector.strip()
+                    if isinstance(pos.sector, str) and pos.sector.strip()
+                    else "Autres / Non ventilé (ETF)"
+                )
+                weights[fallback_label] = weights.get(fallback_label, 0.0) + residual_weight
+                counts[fallback_label] = counts.get(fallback_label, 0) + 1
+            continue
+
+        raw_val = pos.sector
         label = (
             raw_val.strip()
             if isinstance(raw_val, str) and raw_val.strip()
@@ -715,10 +788,16 @@ def _compute_advise_signals(
     overweight_countries = {
         label for label, weight in country_weights.items() if weight >= 50.0
     }
+    sector_positions = [
+        pos
+        for pos in held_positions
+        if pos.quote_type != "ETF"
+        or (pos.etf_details is not None and bool(pos.etf_details.sector_weights))
+    ]
     overweight_sectors = {
         label
-        for label, weight, _ in _aggregate_exposure(equity_positions, attr="sector")
-        if label != "Non renseigné" and weight >= 35.0
+        for label, weight, _ in _aggregate_sector_exposure(sector_positions)
+        if label not in {"Non renseigné", "Autres / Non ventilé (ETF)"} and weight >= 35.0
     }
 
     return (
@@ -766,7 +845,7 @@ def _build_advise_prompt(
     )
 
     type_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="quote_type"))
-    sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
+    sector_summary = _format_aggregates(_aggregate_sector_exposure(held_positions))
     country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
     currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
     dust_summary = _format_dust_positions(held_positions)
@@ -936,7 +1015,7 @@ def _build_suggest_prompt(
         name_desc = "le nom de l'entreprise"
 
     type_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="quote_type"))
-    sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
+    sector_summary = _format_aggregates(_aggregate_sector_exposure(held_positions))
     country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
     currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
     (

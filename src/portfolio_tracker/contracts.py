@@ -1,3 +1,4 @@
+import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -49,6 +50,72 @@ def expected_verdict_for_score(score: int) -> Verdict:
     return "ACHAT"
 
 
+class EtfHolding(BaseModel):
+    """Ligne principale détenue par un ETF (issue de yfinance funds_data)."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    symbol: str | None = None
+    name: str
+    weight_pct: float = Field(ge=0.0, le=100.0)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _require_holding_name(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Le nom d'une ligne ETF ne peut pas être vide.")
+        return value.strip()
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _clean_holding_symbol(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip().upper()
+        return cleaned or None
+
+    @field_validator("weight_pct", mode="before")
+    @classmethod
+    def _reject_bool_weight(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="Le poids de la ligne ETF")
+
+
+class EtfDetails(BaseModel):
+    """Données structurées optionnelles d'un ETF (secteurs, top holdings, TER, encours)."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    sector_weights: dict[str, float] = Field(default_factory=dict)
+    top_holdings: list[EtfHolding] = Field(default_factory=list)
+    expense_ratio_pct: float | None = Field(default=None, ge=0.0, le=10.0)
+    total_assets: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("expense_ratio_pct", "total_assets", mode="before")
+    @classmethod
+    def _reject_bool_etf_metrics(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="La métrique ETF")
+
+    @field_validator("sector_weights", mode="before")
+    @classmethod
+    def _validate_sector_weights(cls, value: Any) -> dict[str, float]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("sector_weights doit être un dictionnaire.")
+        cleaned: dict[str, float] = {}
+        for key, raw_weight in value.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
+                continue
+            weight = float(raw_weight)
+            if math.isfinite(weight) and 0.0 <= weight <= 100.0:
+                cleaned[key.strip()] = weight
+        return cleaned
+
+
 class StockData(BaseModel):
     """Contrat de données financières pour une action."""
 
@@ -75,6 +142,7 @@ class StockData(BaseModel):
     earnings_growth: float | None = None
     earnings_date: datetime | None = None
     quote_type: QuoteType | None = None
+    etf_details: EtfDetails | None = None
 
     @field_validator("symbol", "name", mode="before")
     @classmethod
@@ -811,6 +879,7 @@ class SuggestPositionContext(BaseModel):
     verdict: str | None = None
     summary: str | None = None
     quote_type: QuoteType | None = None
+    etf_details: EtfDetails | None = None
 
     @field_validator("symbol", mode="before")
     @classmethod
