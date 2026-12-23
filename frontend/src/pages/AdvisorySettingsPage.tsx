@@ -189,6 +189,20 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       return [];
     }
     const heldSectors = buildHeldSectors(portfolio.positions);
+    const adviceActionBySymbol = new Map<string, PortfolioAdviceItem['action']>();
+    if (advice) {
+      for (const rec of advice.recommendations) {
+        adviceActionBySymbol.set(rec.symbol.trim().toUpperCase(), rec.action);
+      }
+    }
+    const isBlockedByAdvice = (symbol: string): boolean => {
+      const action = adviceActionBySymbol.get(symbol.trim().toUpperCase());
+      return action === 'ALLEGER' || action === 'VENDRE';
+    };
+    const isConfirmedByAdvice = (symbol: string): boolean => {
+      const action = adviceActionBySymbol.get(symbol.trim().toUpperCase());
+      return action === 'RENFORCER' || action === 'INITIER';
+    };
     type OpportunityItem = {
       symbol: string;
       name: string | null;
@@ -196,11 +210,15 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       score: number;
       tooltip: string;
       diversifies: boolean;
+      confirmedByAi: boolean;
       sector: string | null;
     };
     const items: OpportunityItem[] = [];
 
     for (const pos of portfolio.positions) {
+      if (isBlockedByAdvice(pos.symbol)) {
+        continue;
+      }
       const overweight =
         pos.exceeds_max_weight ||
         (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
@@ -225,12 +243,16 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           score: pos.evaluation.score,
           tooltip: signal.tooltip,
           diversifies: false,
+          confirmedByAi: isConfirmedByAdvice(pos.symbol),
           sector: pos.sector,
         });
       }
     }
 
     for (const item of portfolio.watchlist) {
+      if (isBlockedByAdvice(item.symbol)) {
+        continue;
+      }
       const signals = computeWatchlistSignals(item, heldSectors);
       if (signals.entryPoint && item.evaluation) {
         items.push({
@@ -240,13 +262,14 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           score: item.evaluation.score,
           tooltip: signals.entryPoint.tooltip,
           diversifies: signals.diversifies,
+          confirmedByAi: isConfirmedByAdvice(item.symbol),
           sector: item.sector,
         });
       }
     }
 
     return items.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
-  }, [portfolio, profile.max_position_pct]);
+  }, [advice, portfolio, profile.max_position_pct]);
 
   const handleSuggest = () => {
     onRunSuggest();
@@ -281,7 +304,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               </h2>
             </div>
             <span className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
-              Calculé localement · 0 coût IA
+              Filtre prix + score · 0 coût IA
             </span>
           </div>
           <div className="divide-y divide-slate-200 dark:divide-white/[0.06] rounded-xl border border-slate-200 dark:border-white/[0.06] overflow-hidden">
@@ -303,6 +326,14 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                   <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/25 shrink-0">
                     {opp.kind === 'renforcer' ? 'Renforcer' : "Point d'entrée"}
                   </span>
+                  {opp.confirmedByAi && (
+                    <span
+                      title="Aligné avec votre dernier diagnostic IA"
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/10 text-[#059669] dark:text-[#34D399] border border-[#10B981]/20 shrink-0"
+                    >
+                      Confirmé IA
+                    </span>
+                  )}
                   {opp.diversifies && (
                     <span
                       title={
@@ -329,92 +360,6 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
           </div>
         </section>
       )}
-
-      {/* Section Suggest */}
-      <section className="card-surface p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Lightbulb className="w-4 h-4 text-[#F59E0B]" />
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-              Idées de diversification (3 titres)
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={handleSuggest}
-            disabled={suggestLoading || isPortfolioPendingEval}
-            title={isPortfolioPendingEval ? pendingEvalMessage : undefined}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
-              suggestLoading
-                ? 'bg-[#6366F1]/15 text-[#4F46E5] dark:text-[#A5B4FC] border border-[#6366F1]/30 cursor-wait'
-                : 'bg-[#6366F1] hover:bg-[#4F46E5] text-white disabled:opacity-50'
-            }`}
-          >
-            {suggestLoading && <Sparkles className="w-3.5 h-3.5 animate-pulse shrink-0" />}
-            {suggestLoading ? 'En cours…' : 'Générer 3 idées'}
-          </button>
-        </div>
-
-        {suggestLoading && (
-          <AiProgressCard
-            title="Génération de 3 idées de diversification"
-            startedAt={suggestStartedAt}
-            steps={SUGGEST_PROGRESS_STEPS}
-            thresholds={ADVISORY_PROGRESS_THRESHOLDS}
-            hint="Vous pouvez changer d'onglet : la recherche continue en arrière-plan."
-          />
-        )}
-
-        {isPortfolioPendingEval && (
-          <p className="text-xs rounded-lg px-3 py-2 bg-[#F59E0B]/10 text-[#F59E0B] border border-[#F59E0B]/25">
-            {pendingEvalMessage}
-          </p>
-        )}
-
-        {suggestError && (
-          <p className="text-xs text-[#EF4444]">{suggestError}</p>
-        )}
-
-        {suggestions && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            {suggestions.ideas.map((idea) => (
-              <div
-                key={idea.symbol}
-                className="flex flex-col justify-between text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-3"
-              >
-                <button
-                  type="button"
-                  onClick={() => onSelectSymbol(idea.symbol)}
-                  className="text-left space-y-1.5 w-full rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-sm">{idea.symbol}</span>
-                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6366F1]/15 text-[#6366F1] truncate">
-                      {idea.sector}
-                    </span>
-                  </div>
-                  <div className="text-xs font-medium text-slate-600 dark:text-[#94A3B8]">
-                    {idea.name}
-                  </div>
-                  <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
-                    {idea.rationale}
-                  </p>
-                </button>
-                <div className="pt-1 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => onSelectSymbol(idea.symbol, { intent: 'buy' })}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
-                  >
-                    <ShoppingCart className="w-3.5 h-3.5" />
-                    Acheter
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
 
       {/* Section Advise */}
       <section className="card-surface p-5 space-y-4">
@@ -550,6 +495,92 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                 );
               })}
             </div>
+          </div>
+        )}
+      </section>
+
+      {/* Section Suggest */}
+      <section className="card-surface p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Lightbulb className="w-4 h-4 text-[#F59E0B]" />
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+              Idées de diversification (3 titres)
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={handleSuggest}
+            disabled={suggestLoading || isPortfolioPendingEval}
+            title={isPortfolioPendingEval ? pendingEvalMessage : undefined}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+              suggestLoading
+                ? 'bg-[#6366F1]/15 text-[#4F46E5] dark:text-[#A5B4FC] border border-[#6366F1]/30 cursor-wait'
+                : 'bg-[#6366F1] hover:bg-[#4F46E5] text-white disabled:opacity-50'
+            }`}
+          >
+            {suggestLoading && <Sparkles className="w-3.5 h-3.5 animate-pulse shrink-0" />}
+            {suggestLoading ? 'En cours…' : 'Générer 3 idées'}
+          </button>
+        </div>
+
+        {suggestLoading && (
+          <AiProgressCard
+            title="Génération de 3 idées de diversification"
+            startedAt={suggestStartedAt}
+            steps={SUGGEST_PROGRESS_STEPS}
+            thresholds={ADVISORY_PROGRESS_THRESHOLDS}
+            hint="Vous pouvez changer d'onglet : la recherche continue en arrière-plan."
+          />
+        )}
+
+        {isPortfolioPendingEval && (
+          <p className="text-xs rounded-lg px-3 py-2 bg-[#F59E0B]/10 text-[#F59E0B] border border-[#F59E0B]/25">
+            {pendingEvalMessage}
+          </p>
+        )}
+
+        {suggestError && (
+          <p className="text-xs text-[#EF4444]">{suggestError}</p>
+        )}
+
+        {suggestions && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {suggestions.ideas.map((idea) => (
+              <div
+                key={idea.symbol}
+                className="flex flex-col justify-between text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-3"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectSymbol(idea.symbol)}
+                  className="text-left space-y-1.5 w-full rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm">{idea.symbol}</span>
+                    <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#6366F1]/15 text-[#6366F1] truncate">
+                      {idea.sector}
+                    </span>
+                  </div>
+                  <div className="text-xs font-medium text-slate-600 dark:text-[#94A3B8]">
+                    {idea.name}
+                  </div>
+                  <p className="text-xs leading-relaxed text-slate-700 dark:text-[#F8FAFC]">
+                    {idea.rationale}
+                  </p>
+                </button>
+                <div className="pt-1 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => onSelectSymbol(idea.symbol, { intent: 'buy' })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#10B981] hover:bg-[#059669] text-white text-xs font-semibold transition-colors"
+                  >
+                    <ShoppingCart className="w-3.5 h-3.5" />
+                    Acheter
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </section>
