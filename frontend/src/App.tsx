@@ -715,6 +715,17 @@ export const App: React.FC = () => {
             </Suspense>
           ) : activeTab === 'portfolio' ? (
             <PortfolioPage
+              mode="overview"
+              profile={profile}
+              portfolio={portfolio}
+              loading={portfolioLoading}
+              error={portfolioError}
+              onRefresh={() => void fetchPortfolio()}
+              onSelectSymbol={handleSelectSymbol}
+            />
+          ) : activeTab === 'positions' ? (
+            <PortfolioPage
+              mode="positions"
               profile={profile}
               portfolio={portfolio}
               loading={portfolioLoading}

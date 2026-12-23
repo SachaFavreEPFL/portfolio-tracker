@@ -2,13 +2,14 @@ import React from 'react';
 import {
   Briefcase,
   LineChart,
+  List,
   Sparkles,
   UserCircle2,
   Sun,
   Moon,
 } from 'lucide-react';
 
-export type NavTab = 'portfolio' | 'stock' | 'advisory' | 'profile';
+export type NavTab = 'portfolio' | 'positions' | 'stock' | 'advisory' | 'profile';
 
 interface NavigationProps {
   activeTab: NavTab;
@@ -21,6 +22,7 @@ interface NavigationProps {
 
 const TABS: { id: NavTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'portfolio', label: 'Portefeuille', shortLabel: 'Portefeuille', icon: Briefcase },
+  { id: 'positions', label: 'Positions & Watchlist', shortLabel: 'Positions', icon: List },
   { id: 'stock', label: 'Actions & Eval', shortLabel: 'Actions', icon: LineChart },
   { id: 'advisory', label: 'Conseils', shortLabel: 'Conseils', icon: Sparkles },
   { id: 'profile', label: 'Profil / Connexion', shortLabel: 'Profil', icon: UserCircle2 },
@@ -115,7 +117,7 @@ export const Navigation: React.FC<NavigationProps> = ({
         aria-label="Navigation principale"
         className="md:hidden fixed bottom-0 left-0 right-0 w-full max-w-full z-30 bg-white/95 dark:bg-[#131A26]/95 backdrop-blur border-t border-slate-200 dark:border-white/[0.08] pb-[env(safe-area-inset-bottom)]"
       >
-        <div className="grid grid-cols-4 h-16 w-full min-w-0">
+        <div className="grid grid-cols-5 h-16 w-full min-w-0">
           {TABS.map(({ id, shortLabel, icon: Icon }) => {
             const active = activeTab === id;
             const disabled = !isAuthenticated && id !== 'profile';

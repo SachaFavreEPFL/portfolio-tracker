@@ -34,6 +34,7 @@ interface PortfolioPageProps {
   error: string | null;
   onRefresh: () => void;
   onSelectSymbol: (symbol: string) => void;
+  mode?: 'overview' | 'positions';
 }
 
 const WEIGHT_PCT_FORMATTER = new Intl.NumberFormat('fr-FR', {
@@ -119,6 +120,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   error,
   onRefresh,
   onSelectSymbol,
+  mode = 'overview',
 }) => {
   const currency = portfolio?.currency ?? profile.base_currency ?? 'EUR';
   const [alerts, setAlerts] = useState<UnreadAlert[]>([]);
@@ -159,10 +161,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   }, [profile.id]);
 
   useEffect(() => {
+    if (mode !== 'overview') return;
     void loadAlerts();
-  }, [profile.id, portfolio?.updated_at, loadAlerts]);
+  }, [mode, profile.id, portfolio?.updated_at, loadAlerts]);
 
   useEffect(() => {
+    if (mode !== 'overview') return;
     let lastRefreshAt = Date.now();
     const refreshIfVisible = () => {
       if (document.visibilityState !== 'visible') return;
@@ -178,7 +182,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
       window.removeEventListener('focus', refreshIfVisible);
       document.removeEventListener('visibilitychange', refreshIfVisible);
     };
-  }, [loadAlerts]);
+  }, [mode, loadAlerts]);
 
   const handleAckAll = async () => {
     // Invalide tout GET /api/alerts déjà en vol pour éviter de réafficher des alertes acquittées.
@@ -285,7 +289,9 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Portefeuille</h1>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
+            {mode === 'positions' ? 'Positions & Watchlist' : 'Portefeuille'}
+          </h1>
           <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
             {portfolio?.updated_at
               ? `Mis à jour le ${new Date(portfolio.updated_at).toLocaleString('fr-FR')}`
@@ -322,6 +328,8 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         </div>
       )}
 
+      {mode === 'overview' && (
+        <>
       {/* Encart alertes non lues */}
       {alerts.length > 0 && (
         <section
@@ -592,7 +600,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           </div>
         </section>
       )}
+        </>
+      )}
 
+      {mode === 'positions' && (
+        <>
       {/* Positions détenues */}
       <section className="card-surface overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-200 dark:border-white/[0.08]">
@@ -879,6 +891,8 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           </>
         )}
       </section>
+        </>
+      )}
       <ImportPortfolioModal
         open={importModalOpen}
         existingPositions={[
