@@ -92,6 +92,9 @@ export interface PortfolioPositionItem {
   sector: string | null;
   country?: string | null;
   native_currency?: string | null;
+  native_price?: number | null;
+  fifty_two_week_low?: number | null;
+  fifty_two_week_high?: number | null;
   earnings_date?: string | null;
   evaluation: PortfolioEvalSummary | null;
   quota_exceeded?: boolean;

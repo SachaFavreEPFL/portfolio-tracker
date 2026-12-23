@@ -3869,6 +3869,13 @@ def create_app(
                     "sector": pos_stock.sector if pos_stock is not None else None,
                     "country": pos_stock.country if pos_stock is not None else None,
                     "native_currency": pos_stock.currency if pos_stock is not None else None,
+                    "native_price": pos_stock.price if pos_stock is not None else None,
+                    "fifty_two_week_low": (
+                        pos_stock.fifty_two_week_low if pos_stock is not None else None
+                    ),
+                    "fifty_two_week_high": (
+                        pos_stock.fifty_two_week_high if pos_stock is not None else None
+                    ),
                     "evaluation": _serialize_catalog_eval_summary(entry) if is_allowed else None,
                     "quota_exceeded": (not is_allowed) and quota_exhausted,
                 }

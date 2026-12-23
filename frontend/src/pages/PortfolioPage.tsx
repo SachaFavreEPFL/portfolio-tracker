@@ -21,7 +21,11 @@ import type {
   UnreadAlert,
   UpcomingEarning,
 } from '../types/api';
-import { buildHeldSectors, computeWatchlistSignals } from '../utils/watchlistSignals';
+import {
+  buildHeldSectors,
+  computeEntryPointSignal,
+  computeWatchlistSignals,
+} from '../utils/watchlistSignals';
 
 interface PortfolioPageProps {
   profile: ProfileOut;
@@ -660,6 +664,18 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 const upcoming = earningsBySymbol.get(pos.symbol.trim().toUpperCase());
                 const showEarningsBadge =
                   upcoming !== undefined && upcoming.days_until >= 0 && upcoming.days_until <= 7;
+                const reinforceSignal = !overweight
+                  ? computeEntryPointSignal({
+                      price: pos.native_price ?? (
+                        pos.native_currency && pos.currency && pos.native_currency !== pos.currency
+                          ? null
+                          : pos.price
+                      ),
+                      fifty_two_week_low: pos.fifty_two_week_low,
+                      fifty_two_week_high: pos.fifty_two_week_high,
+                      evaluation: pos.evaluation,
+                    })
+                  : null;
                 return (
                   <button
                     key={pos.symbol}
@@ -684,6 +700,14 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#EF4444]/15 text-[#EF4444] shrink-0">
                             <AlertTriangle className="w-3 h-3" />
                             &gt; {profile.max_position_pct}%
+                          </span>
+                        )}
+                        {reinforceSignal && (
+                          <span
+                            title={reinforceSignal.tooltip}
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/25 shrink-0"
+                          >
+                            Renforcer
                           </span>
                         )}
                         {showEarningsBadge && upcoming && (

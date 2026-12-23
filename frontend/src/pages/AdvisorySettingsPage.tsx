@@ -1,6 +1,11 @@
-import React from 'react';
-import { Compass, Lightbulb, ShoppingCart, Sparkles, TrendingDown } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { Compass, Lightbulb, ShoppingCart, Sparkles, Target, TrendingDown } from 'lucide-react';
 import { AiProgressCard } from '../components/AiProgressCard';
+import {
+  buildHeldSectors,
+  computeEntryPointSignal,
+  computeWatchlistSignals,
+} from '../utils/watchlistSignals';
 import type {
   DiversificationSuggestions,
   PortfolioAdvice,
@@ -179,6 +184,70 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         ? `Quota mensuel d'analyses IA atteint (${formatSymbolList(quotaExceededSymbols)}) et ${unevaluatedSymbols.length} position${unevaluatedSymbols.length > 1 ? 's' : ''} en cours d'évaluation (${formatSymbolList(unevaluatedSymbols)}).`
         : `En attente de l'évaluation du portefeuille (${unevaluatedSymbols.length} position${unevaluatedSymbols.length > 1 ? 's' : ''} en cours d'évaluation : ${formatSymbolList(unevaluatedSymbols)}).`;
 
+  const opportunities = useMemo(() => {
+    if (!portfolio) {
+      return [];
+    }
+    const heldSectors = buildHeldSectors(portfolio.positions);
+    type OpportunityItem = {
+      symbol: string;
+      name: string | null;
+      kind: 'renforcer' | 'entree';
+      score: number;
+      tooltip: string;
+      diversifies: boolean;
+      sector: string | null;
+    };
+    const items: OpportunityItem[] = [];
+
+    for (const pos of portfolio.positions) {
+      const overweight =
+        pos.exceeds_max_weight ||
+        (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
+      if (overweight) {
+        continue;
+      }
+      const signal = computeEntryPointSignal({
+        price:
+          pos.native_price ??
+          (pos.native_currency && pos.currency && pos.native_currency !== pos.currency
+            ? null
+            : pos.price),
+        fifty_two_week_low: pos.fifty_two_week_low,
+        fifty_two_week_high: pos.fifty_two_week_high,
+        evaluation: pos.evaluation,
+      });
+      if (signal && pos.evaluation) {
+        items.push({
+          symbol: pos.symbol,
+          name: pos.name,
+          kind: 'renforcer',
+          score: pos.evaluation.score,
+          tooltip: signal.tooltip,
+          diversifies: false,
+          sector: pos.sector,
+        });
+      }
+    }
+
+    for (const item of portfolio.watchlist) {
+      const signals = computeWatchlistSignals(item, heldSectors);
+      if (signals.entryPoint && item.evaluation) {
+        items.push({
+          symbol: item.symbol,
+          name: item.name,
+          kind: 'entree',
+          score: item.evaluation.score,
+          tooltip: signals.entryPoint.tooltip,
+          diversifies: signals.diversifies,
+          sector: item.sector,
+        });
+      }
+    }
+
+    return items.sort((a, b) => b.score - a.score || a.symbol.localeCompare(b.symbol));
+  }, [portfolio, profile.max_position_pct]);
+
   const handleSuggest = () => {
     onRunSuggest();
   };
@@ -196,10 +265,70 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             Conseil
           </h1>
           <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
-            Idées de diversification IA et plan d&apos;action personnalisé.
+            Opportunités détectées sans IA, idées de diversification et plan d&apos;action personnalisé.
           </p>
         </div>
       </div>
+
+      {/* Opportunités détectées (0 coût IA) */}
+      {opportunities.length > 0 && (
+        <section className="card-surface p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Target className="w-4 h-4 text-[#10B981]" />
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                Points d&apos;entrée &amp; renforcements ({opportunities.length})
+              </h2>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
+              Calculé localement · 0 coût IA
+            </span>
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-white/[0.06] rounded-xl border border-slate-200 dark:border-white/[0.06] overflow-hidden">
+            {opportunities.map((opp) => (
+              <button
+                key={`${opp.kind}-${opp.symbol}`}
+                type="button"
+                onClick={() => onSelectSymbol(opp.symbol)}
+                title={opp.tooltip}
+                className="w-full text-left px-3.5 py-2.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex flex-wrap items-center justify-between gap-2"
+              >
+                <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                  <span className="font-bold text-sm leading-tight">{opp.symbol}</span>
+                  {opp.name && (
+                    <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
+                      {opp.name}
+                    </span>
+                  )}
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/25 shrink-0">
+                    {opp.kind === 'renforcer' ? 'Renforcer' : "Point d'entrée"}
+                  </span>
+                  {opp.diversifies && (
+                    <span
+                      title={
+                        opp.sector
+                          ? `Secteur absent du portefeuille (${opp.sector})`
+                          : 'Secteur absent du portefeuille'
+                      }
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0"
+                    >
+                      Diversifie
+                    </span>
+                  )}
+                </div>
+                <div className="text-right shrink-0">
+                  <span className="text-xs font-semibold text-[#10B981] tabular-nums">
+                    {opp.score}/100
+                  </span>
+                  <div className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
+                    {opp.tooltip.replace(/^Score\s+\d+\s*·\s*/, '')}
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Section Suggest */}
       <section className="card-surface p-5 space-y-4">
