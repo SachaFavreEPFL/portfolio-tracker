@@ -70,7 +70,7 @@ const DIMENSION_PALETTES: Readonly<Record<AllocationDimension, readonly string[]
   symbol: ALLOCATION_PALETTE,
   sector: ALLOCATION_PALETTE,
   country: ALLOCATION_PALETTE,
-  quote_type: ['#10B981', '#F59E0B', '#0EA5E9', '#EC4899', '#6366F1'],
+  quote_type: ['#60A5FA', '#FB7185', '#A78BFA', '#34D399', '#FBBF24'],
   currency: ['#06B6D4', '#8B5CF6', '#F43F5E', '#14B8A6', '#3B82F6', '#F59E0B', '#EC4899', '#0EA5E9'],
 };
 
