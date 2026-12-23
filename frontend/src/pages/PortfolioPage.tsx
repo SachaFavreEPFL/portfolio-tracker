@@ -33,7 +33,7 @@ const POSITIONS_INITIAL_LIMIT = 8;
 const WATCHLIST_INITIAL_LIMIT = 5;
 
 type PositionFilter = 'all' | 'stocks' | 'etf';
-type PositionSort = 'weight' | 'value' | 'name';
+type PositionSort = 'value' | 'name';
 
 const POSITION_FILTER_OPTIONS: ReadonlyArray<{
   value: PositionFilter;
@@ -73,7 +73,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [positionFilter, setPositionFilter] = useState<PositionFilter>('all');
-  const [positionSort, setPositionSort] = useState<PositionSort>('weight');
+  const [positionSort, setPositionSort] = useState<PositionSort>('value');
   const [showAllPositions, setShowAllPositions] = useState(false);
   const [showAllWatchlist, setShowAllWatchlist] = useState(false);
   const alertsRequestSeqRef = useRef(0);
@@ -196,12 +196,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
       if (positionSort === 'name') {
         return a.symbol.localeCompare(b.symbol, 'fr');
       }
-      if (positionSort === 'value') {
-        const diff = compareNullableDesc(a.market_value, b.market_value);
-        return diff !== 0 ? diff : a.symbol.localeCompare(b.symbol, 'fr');
-      }
-      const weightDiff = compareNullableDesc(a.weight_pct, b.weight_pct);
-      if (weightDiff !== 0) return weightDiff;
       const valueDiff = compareNullableDesc(a.market_value, b.market_value);
       return valueDiff !== 0 ? valueDiff : a.symbol.localeCompare(b.symbol, 'fr');
     });
@@ -427,7 +421,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 onChange={(e) => setPositionSort(e.target.value as PositionSort)}
                 className="rounded-lg bg-slate-100 dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#6366F1]/40"
               >
-                <option value="weight">Tri : Poids</option>
                 <option value="value">Tri : Valeur</option>
                 <option value="name">Tri : Nom</option>
               </select>

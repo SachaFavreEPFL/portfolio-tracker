@@ -9,7 +9,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -55,10 +55,14 @@ DEFAULT_ALERT_INBOX_LIMIT = 20
 DEFAULT_API_USAGE_LOGS_COLLECTION = "api_usage_logs"
 DEFAULT_API_USAGE_TTL_DAYS = 90
 DEFAULT_ADVISORY_STATES_COLLECTION = "advisory_states"
+DEFAULT_ADVISORY_STATS_COLLECTION = "advisory_stats"
 ADVISORY_LOCK_TTL_SECONDS = 180
 DEFAULT_MONTHLY_AI_QUOTA_ENV_VAR = "DEFAULT_MONTHLY_AI_QUOTA"
 DEFAULT_MONTHLY_AI_QUOTA = 20
 DEFAULT_AI_QUOTA_SUBCOLLECTION = "ai_quota"
+DEFAULT_MONTHLY_ADVISORY_QUOTA_ENV_VAR = "DEFAULT_MONTHLY_ADVISORY_QUOTA"
+DEFAULT_MONTHLY_ADVISORY_QUOTA = 5
+DEFAULT_ADVISORY_QUOTA_SUBCOLLECTION = "advisory_quota"
 DEFAULT_FIRESTORE_TIMEOUT_SECONDS = 10.0
 FIRESTORE_MAX_BATCH_OPERATIONS = 500
 
@@ -1145,6 +1149,9 @@ class FirestoreCatalogStore(_BaseFirestoreStore, StockCatalogStore):
         return entries
 
 
+DEFAULT_ALERT_STATE_TTL_DAYS = 180
+
+
 class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
     """Historique global Firestore (collection `alert_states`) des alertes déclenchées.
 
@@ -1195,6 +1202,7 @@ class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
                 "title": entry.title,
                 "detail": entry.detail,
                 "triggered_at": entry.triggered_at,
+                "expire_at": entry.triggered_at + timedelta(days=DEFAULT_ALERT_STATE_TTL_DAYS),
             }
             doc_ref = col.document(entry.id)
             try:
@@ -1217,7 +1225,12 @@ class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
         if limit <= 0:
             return []
         try:
-            snapshots = _call_with_timeout(lambda: list(self._collection().stream()))
+            query = (
+                self._collection()
+                .order_by("triggered_at", direction="DESCENDING")
+                .limit(limit)
+            )
+            snapshots = _call_with_timeout(lambda: list(query.stream()))
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
@@ -2075,6 +2088,26 @@ def resolve_default_monthly_ai_quota(value: int | None = None) -> int:
     return parsed
 
 
+def resolve_default_monthly_advisory_quota(value: int | None = None) -> int:
+    """Résout le quota mensuel partagé (suggest, advise, import OCR) depuis l'argument, l'env ou la constante."""
+    if value is not None:
+        return _validate_quota_limit(value)
+    raw = os.environ.get(DEFAULT_MONTHLY_ADVISORY_QUOTA_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_MONTHLY_ADVISORY_QUOTA
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{DEFAULT_MONTHLY_ADVISORY_QUOTA_ENV_VAR} doit être un entier >= 0 (reçu : {raw!r})."
+        ) from exc
+    if parsed < 0:
+        raise ValueError(
+            f"{DEFAULT_MONTHLY_ADVISORY_QUOTA_ENV_VAR} doit être un entier >= 0 (reçu : {raw!r})."
+        )
+    return parsed
+
+
 def current_month_utc(now: datetime | None = None) -> str:
     """Retourne le mois calendaire courant en UTC au format YYYY-MM."""
     ref_now = _to_utc(now if now is not None else datetime.now(UTC))
@@ -2444,3 +2477,118 @@ def create_monthly_quota_store(
             client=client,
         )
     return InMemoryMonthlyQuotaStore()
+
+
+AdvisoryStatsKind = Literal["suggest", "advise", "import_ocr"]
+
+
+class AdvisoryStatsStore(Protocol):
+    """Compteurs globaux anonymisés (sans `profile_id`) des appels `suggest`, `advise` et `import_ocr`."""
+
+    def increment(self, kind: AdvisoryStatsKind, *, now: datetime | None = None) -> None: ...
+
+    def get_stats(self) -> dict[AdvisoryStatsKind, dict[str, Any]]: ...
+
+
+class FirestoreAdvisoryStatsStore(_BaseFirestoreStore, AdvisoryStatsStore):
+    """Stockage Firestore (collection `advisory_stats`) avec les documents `suggest`, `advise` et `import_ocr`."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_ADVISORY_STATS_COLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+
+    def increment(self, kind: AdvisoryStatsKind, *, now: datetime | None = None) -> None:
+        timestamp = _to_utc(now) if now is not None else datetime.now(UTC)
+        try:
+            try:
+                from google.cloud import firestore
+
+                increment_val: Any = firestore.Increment(1)
+            except ImportError:
+                increment_val = 1
+            self._collection().document(kind).set(
+                {
+                    "kind": kind,
+                    "count": increment_val,
+                    "last_triggered_at": timestamp,
+                },
+                merge=True,
+            )
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'incrémenter advisory_stats/{kind} : {exc}"
+            ) from exc
+
+    def get_stats(self) -> dict[AdvisoryStatsKind, dict[str, Any]]:
+        result: dict[AdvisoryStatsKind, dict[str, Any]] = {}
+        try:
+            for doc in self._collection().stream():
+                raw = doc.to_dict()
+                if not isinstance(raw, Mapping):
+                    continue
+                if doc.id in ("suggest", "advise", "import_ocr"):
+                    result[doc.id] = {
+                        "kind": doc.id,
+                        "count": int(raw.get("count", 0) or 0),
+                        "last_triggered_at": raw.get("last_triggered_at"),
+                    }
+            return result
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire advisory_stats : {exc}"
+            ) from exc
+
+
+class InMemoryAdvisoryStatsStore(AdvisoryStatsStore):
+    """Compteurs mémoire des appels `suggest`, `advise` et `import_ocr` (tests et usage local)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts: dict[AdvisoryStatsKind, dict[str, Any]] = {}
+
+    def increment(self, kind: AdvisoryStatsKind, *, now: datetime | None = None) -> None:
+        timestamp = _to_utc(now) if now is not None else datetime.now(UTC)
+        with self._lock:
+            current = self._counts.get(kind)
+            prev_count = int(current["count"]) if current is not None else 0
+            self._counts[kind] = {
+                "kind": kind,
+                "count": prev_count + 1,
+                "last_triggered_at": timestamp,
+            }
+
+    def get_stats(self) -> dict[AdvisoryStatsKind, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._counts.items()}
+
+
+def create_advisory_stats_store(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+    collection_name: str = DEFAULT_ADVISORY_STATS_COLLECTION,
+    client: Any | None = None,
+    require_firestore: bool | None = None,
+) -> AdvisoryStatsStore:
+    """Sélectionne FirestoreAdvisoryStatsStore sur Cloud Run / GCP configuré, sinon InMemoryAdvisoryStatsStore."""
+    resolved_project = resolve_firestore_project_id(project_id)
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+    if resolved_project or is_cloud_run or require_firestore is True:
+        return FirestoreAdvisoryStatsStore(
+            project_id=resolved_project,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+    return InMemoryAdvisoryStatsStore()

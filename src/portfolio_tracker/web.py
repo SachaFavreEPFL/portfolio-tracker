@@ -317,9 +317,11 @@ from portfolio_tracker.contracts import (
 )
 from portfolio_tracker.evaluator import GeminiStockEvaluator
 from portfolio_tracker.firestore_store import (
+    DEFAULT_ADVISORY_QUOTA_SUBCOLLECTION,
     DEFAULT_API_USAGE_TTL_DAYS,
     AdvisoryKind,
     AdvisoryStateStore,
+    AdvisoryStatsStore,
     AlertInboxStore,
     FirestoreConflictError,
     FirestoreLimitError,
@@ -328,6 +330,7 @@ from portfolio_tracker.firestore_store import (
     FirestoreStoreError,
     build_quota_status,
     create_advisory_state_store,
+    create_advisory_stats_store,
     create_alert_inbox_store,
     create_api_usage_store,
     create_monthly_quota_store,
@@ -335,6 +338,7 @@ from portfolio_tracker.firestore_store import (
     current_month_utc,
     is_advisory_lock_active,
     next_month_reset_utc,
+    resolve_default_monthly_advisory_quota,
     resolve_default_monthly_ai_quota,
     sanitize_usage_error_message,
 )
@@ -954,6 +958,7 @@ def _serialize_profile(profile: PortfolioProfile) -> dict[str, Any]:
         "account_type": profile.account_type,
         "include_etfs": profile.include_etfs,
         "monthly_ai_quota_limit": profile.monthly_ai_quota_limit,
+        "monthly_advisory_quota_limit": profile.monthly_advisory_quota_limit,
         "alerts": profile.alerts.model_dump(mode="json"),
     }
 
@@ -1154,8 +1159,11 @@ def create_app(
     push_sender: PushSenderFn | None = None,
     api_usage_store: ApiUsageStore | None = None,
     advisory_state_store: AdvisoryStateStore | None = None,
+    advisory_stats_store: AdvisoryStatsStore | None = None,
     monthly_quota_store: MonthlyQuotaStore | None = None,
     default_monthly_ai_quota: int | None = None,
+    default_monthly_advisory_quota: int | None = None,
+    advisory_quota_store: MonthlyQuotaStore | None = None,
     market_data: MarketDataProvider | None = None,
     evaluator: StockEvaluator | None = None,
     suggester: StockSuggester | None = None,
@@ -1299,9 +1307,14 @@ def create_app(
     cached_push_subscription_store: PushSubscriptionStore | None = push_subscription_store
     cached_api_usage_store: ApiUsageStore | None = api_usage_store
     cached_advisory_state_store: AdvisoryStateStore | None = advisory_state_store
+    cached_advisory_stats_store: AdvisoryStatsStore | None = advisory_stats_store
+    cached_advisory_quota_store: MonthlyQuotaStore | None = advisory_quota_store
     cached_monthly_quota_store: MonthlyQuotaStore | None = monthly_quota_store
     resolved_default_monthly_ai_quota = resolve_default_monthly_ai_quota(
         default_monthly_ai_quota
+    )
+    resolved_default_monthly_advisory_quota = resolve_default_monthly_advisory_quota(
+        default_monthly_advisory_quota
     )
     cached_market_data: MarketDataProvider | None = market_data
     cached_evaluator: StockEvaluator | None = evaluator
@@ -1363,6 +1376,79 @@ def create_app(
             if cached_advisory_state_store is None:
                 cached_advisory_state_store = create_advisory_state_store()
             return cached_advisory_state_store
+
+    def _get_advisory_stats_store() -> AdvisoryStatsStore:
+        nonlocal cached_advisory_stats_store
+        with deps_lock:
+            if cached_advisory_stats_store is None:
+                cached_advisory_stats_store = create_advisory_stats_store()
+            return cached_advisory_stats_store
+
+    def _get_advisory_quota_store() -> MonthlyQuotaStore:
+        nonlocal cached_advisory_quota_store
+        with deps_lock:
+            if cached_advisory_quota_store is None:
+                cached_advisory_quota_store = create_monthly_quota_store(
+                    subcollection_name=DEFAULT_ADVISORY_QUOTA_SUBCOLLECTION
+                )
+            return cached_advisory_quota_store
+
+    def _effective_monthly_advisory_quota(profile: PortfolioProfile) -> int:
+        if profile.monthly_advisory_quota_limit is not None:
+            return profile.monthly_advisory_quota_limit
+        return resolved_default_monthly_advisory_quota
+
+    def _claim_advisory_quota_slot(
+        profile: PortfolioProfile,
+        kind: str,
+    ) -> tuple[str, str, bool]:
+        ref_now = datetime.now(UTC)
+        month = current_month_utc(ref_now)
+        limit = _effective_monthly_advisory_quota(profile)
+        slot = f"{kind.upper()}-{ref_now.strftime('%Y%m%d%H%M%S%f')}"
+        try:
+            _get_advisory_quota_store().try_claim_symbols(
+                profile.id,
+                month,
+                [slot],
+                limit=limit,
+                now=ref_now,
+            )
+            return month, slot, True
+        except FirestoreLimitError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Quota mensuel d'analyses IA atteint "
+                    f"({limit}/mois : suggest, advise ou import OCR)."
+                ),
+            ) from exc
+        except Exception as exc:
+            logger.warning(
+                "Impossible de vérifier le quota advisory pour '%s' (%s) : %s",
+                profile.id,
+                kind,
+                sanitize_usage_error_message(str(exc)),
+            )
+            return month, slot, False
+
+    def _release_advisory_quota_slot(
+        profile_id: str,
+        month: str,
+        slot: str,
+        claimed: bool,
+    ) -> None:
+        if not claimed:
+            return
+        try:
+            _get_advisory_quota_store().release_symbol(
+                profile_id,
+                month,
+                slot,
+                now=datetime.now(UTC),
+            )
+        except Exception:
+            pass
 
     def _get_monthly_quota_store() -> MonthlyQuotaStore:
         nonlocal cached_monthly_quota_store
@@ -3416,9 +3502,11 @@ def create_app(
             key=lambda p: p.symbol.strip().upper(),
         )
         ordered_claim_symbols = [
-            p.symbol.strip().upper()
+            sym
             for p in (*held_claim_order, *watchlist_claim_order)
-            if p.symbol.strip()
+            if (sym := p.symbol.strip().upper())
+            and (entry := catalog_entries.get(sym)) is not None
+            and entry.evaluation is not None
         ]
         now_utc = datetime.now(UTC)
         month = current_month_utc(now_utc)
@@ -3520,6 +3608,7 @@ def create_app(
         symbol: str,
         *,
         actor_id: str,
+        quota_limit: int,
         existing_entry: CatalogEntry | None = None,
     ) -> ImportSymbolResult:
         """Évalue un symbole nouvellement importé et persiste son entrée catalogue."""
@@ -3572,6 +3661,38 @@ def create_app(
                 )
 
         now = datetime.now(UTC)
+        month = current_month_utc(now)
+        claimed_by_this_request = False
+        try:
+            quota_store = _get_monthly_quota_store()
+            existing_usage = quota_store.get_usage(actor_id, month)
+            already_claimed = existing_usage is not None and symbol in existing_usage.symbols
+            if not already_claimed:
+                claimed_usage = quota_store.try_claim_symbols(
+                    actor_id,
+                    month,
+                    [symbol],
+                    limit=quota_limit,
+                    now=now,
+                )
+                if symbol not in claimed_usage.symbols:
+                    logger.info(
+                        "Évaluation différée pour %s lors de l'import : quota mensuel IA atteint (%d/%d).",
+                        symbol,
+                        len(claimed_usage.symbols),
+                        quota_limit,
+                    )
+                    return ImportSymbolResult(symbol=symbol, status="pending")
+                claimed_by_this_request = True
+        except Exception as exc:
+            logger.warning(
+                "Impossible de vérifier le quota IA pour %s lors de l'import (%s) : %s",
+                symbol,
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+            return ImportSymbolResult(symbol=symbol, status="pending")
+
         try:
             market_provider = _track_market_data(
                 operation="portfolio_import",
@@ -3608,6 +3729,8 @@ def create_app(
                 resolved_catalog_store.save_entry(entry)
             return ImportSymbolResult(symbol=symbol, status="evaluated")
         except Exception as exc:
+            if claimed_by_this_request:
+                _release_claimed_symbol_best_effort(actor_id, month, symbol)
             log_error = (
                 sanitize_usage_error_message(str(exc), max_length=200)
                 or format_safe_symbol_error(exc)
@@ -3657,6 +3780,11 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Service d'extraction indisponible.",
             ) from exc
+        import_month, import_slot, import_quota_claimed = _claim_advisory_quota_slot(
+            profile,
+            "import_ocr",
+        )
+
         try:
             extracted_rows: list[RawExtractedPosition] = _call_with_usage_tracking(
                 provider="gemini",
@@ -3667,6 +3795,9 @@ def create_app(
                 fn=lambda: extractor.extract_positions(image_bytes, payload.mime_type),
             )
         except PortfolioImportError as exc:
+            _release_advisory_quota_slot(
+                profile.id, import_month, import_slot, import_quota_claimed
+            )
             log_detail = (
                 sanitize_usage_error_message(str(exc), max_length=300)
                 or "Service d'extraction indisponible."
@@ -3694,6 +3825,9 @@ def create_app(
             )
             raise HTTPException(status_code=http_status, detail=client_detail) from exc
         except Exception as exc:
+            _release_advisory_quota_slot(
+                profile.id, import_month, import_slot, import_quota_claimed
+            )
             log_detail = (
                 sanitize_usage_error_message(str(exc), max_length=300)
                 or "Erreur lors de l'analyse de l'image."
@@ -3708,6 +3842,14 @@ def create_app(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Impossible d'analyser la capture d'écran.",
             ) from exc
+
+        try:
+            _get_advisory_stats_store().increment("import_ocr", now=datetime.now(UTC))
+        except Exception as exc:
+            logger.warning(
+                "Impossible d'incrémenter advisory_stats/import_ocr : %s",
+                sanitize_usage_error_message(str(exc)),
+            )
 
         index_entries = [
             {"symbol": item.get("s", ""), "name": item.get("n", "")}
@@ -3833,6 +3975,7 @@ def create_app(
                     _evaluate_imported_symbol(
                         symbol,
                         actor_id=profile.id,
+                        quota_limit=_effective_monthly_ai_quota(profile),
                         existing_entry=existing_entry,
                     )
                 )
@@ -3842,6 +3985,7 @@ def create_app(
                     _evaluate_imported_symbol,
                     symbol,
                     actor_id=profile.id,
+                    quota_limit=_effective_monthly_ai_quota(profile),
                     existing_entry=existing_entry,
                 )
                 results.append(ImportSymbolResult(symbol=symbol, status="pending"))
@@ -3868,6 +4012,7 @@ def create_app(
         symbol: str,
         *,
         actor_id: str,
+        quota_limit: int,
         operation: str,
     ) -> tuple[bool, bool]:
         """Planifie en arrière-plan le refresh marché (CD 30 min) et l'évaluation initiale si nécessaires."""
@@ -3879,9 +4024,50 @@ def create_app(
             cooldown_seconds=cooldown_seconds,
         )
         evaluation_queued = existing is None or existing.evaluation is None
+        claimed_by_this_request = False
+        claim_month = current_month_utc(datetime.now(UTC))
+        if evaluation_queued:
+            try:
+                quota_store = _get_monthly_quota_store()
+                existing_usage = quota_store.get_usage(actor_id, claim_month)
+                already_claimed = existing_usage is not None and symbol in existing_usage.symbols
+                if not already_claimed:
+                    claimed_usage = quota_store.try_claim_symbols(
+                        actor_id,
+                        claim_month,
+                        [symbol],
+                        limit=quota_limit,
+                        now=datetime.now(UTC),
+                    )
+                    if symbol not in claimed_usage.symbols:
+                        logger.info(
+                            "Évaluation initiale ignorée pour %s (%s, %s) : quota mensuel IA atteint (%d/%d).",
+                            symbol,
+                            operation,
+                            actor_id,
+                            len(claimed_usage.symbols),
+                            quota_limit,
+                        )
+                        evaluation_queued = False
+                    else:
+                        claimed_by_this_request = True
+            except Exception as exc:
+                logger.warning(
+                    "Évaluation initiale ignorée pour %s (%s, %s) : erreur quota IA (%s) : %s",
+                    symbol,
+                    operation,
+                    actor_id,
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+                evaluation_queued = False
+
         if evaluation_queued:
             wait_seconds = position_eval_rate_limiter.check_and_record(actor_id)
             if wait_seconds is not None:
+                if claimed_by_this_request:
+                    _release_claimed_symbol_best_effort(actor_id, claim_month, symbol)
+                    claimed_by_this_request = False
                 logger.warning(
                     "Évaluation initiale ignorée pour %s (%s, %s) : limite atteinte (retry dans %ds).",
                     symbol,
@@ -3914,13 +4100,15 @@ def create_app(
                         sanitize_usage_error_message(str(exc)),
                     )
             if evaluation_queued:
-                _ensure_symbol_initial_evaluation(
+                eval_refreshed, _ = _ensure_symbol_initial_evaluation(
                     catalog_entry,
                     symbol=symbol,
                     actor_type="user",
                     actor_id=actor_id,
                     operation="position_add",
                 )
+                if not eval_refreshed and claimed_by_this_request:
+                    _release_claimed_symbol_best_effort(actor_id, claim_month, symbol)
 
         background_tasks.add_task(_task)
         return market_refresh_queued, evaluation_queued
@@ -3985,6 +4173,7 @@ def create_app(
             background_tasks,
             symbol,
             actor_id=profile.id,
+            quota_limit=_effective_monthly_ai_quota(profile),
             operation="position_buy",
         )
         response_payload: dict[str, Any] = {
@@ -4103,6 +4292,7 @@ def create_app(
             background_tasks,
             symbol,
             actor_id=profile.id,
+            quota_limit=_effective_monthly_ai_quota(profile),
             operation="position_watch",
         )
         response_payload: dict[str, Any] = {
@@ -4260,6 +4450,19 @@ def create_app(
         assert entry is not None
         market_updated_at = entry.market_updated_at or entry.updated_at
         existing_eval = entry.evaluation
+        if existing_eval is not None:
+            month = current_month_utc(now)
+            try:
+                usage = _get_monthly_quota_store().get_usage(profile.id, month)
+                if usage is None or normalized not in usage.symbols:
+                    existing_eval = None
+            except Exception as exc:
+                logger.warning(
+                    "Lecture du quota IA impossible (api_search_stock, %s) : %s",
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+                existing_eval = None
         eval_updated_at: datetime | None = (
             (entry.evaluation_updated_at or entry.updated_at)
             if existing_eval is not None
@@ -4481,11 +4684,12 @@ def create_app(
             )
 
     def _run_with_advisory_persistence(
-        profile_id: str,
+        profile: PortfolioProfile,
         kind: AdvisoryKind,
         conflict_detail: str,
         fn: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
+        profile_id = profile.id
         adv_store = _get_advisory_state_store()
         acquired = False
         try:
@@ -4508,9 +4712,24 @@ def create_app(
                     detail=conflict_detail,
                 )
 
+        quota_month, quota_slot, quota_claimed = "", "", False
+        gemini_succeeded = False
         saved = False
         try:
+            quota_month, quota_slot, quota_claimed = _claim_advisory_quota_slot(
+                profile,
+                kind,
+            )
             result = _run_with_ai_cooldown(profile_id, fn)
+            gemini_succeeded = True
+            try:
+                _get_advisory_stats_store().increment(kind, now=datetime.now(UTC))
+            except Exception as exc:
+                logger.warning(
+                    "Impossible d'incrémenter advisory_stats/%s : %s",
+                    kind,
+                    sanitize_usage_error_message(str(exc)),
+                )
             try:
                 adv_store.save_result(profile_id, kind, result)
                 saved = True
@@ -4523,6 +4742,10 @@ def create_app(
                 )
             return result
         finally:
+            if not gemini_succeeded:
+                _release_advisory_quota_slot(
+                    profile_id, quota_month, quota_slot, quota_claimed
+                )
             if acquired and not saved:
                 adv_store.release_lock(profile_id, kind)
 
@@ -4618,7 +4841,7 @@ def create_app(
             return suggestions.model_dump(mode="json")
 
         return _run_with_advisory_persistence(
-            profile.id,
+            profile,
             "suggest",
             "Une recherche de suggestions est déjà en cours (sur cet appareil ou un autre). Patientez quelques instants.",
             _run_suggest,
@@ -4709,7 +4932,7 @@ def create_app(
             return payload_out
 
         return _run_with_advisory_persistence(
-            profile.id,
+            profile,
             "advise",
             "Un diagnostic est déjà en cours (sur cet appareil ou un autre). Patientez quelques instants.",
             _run_advise,

@@ -178,12 +178,69 @@ class _FakeCollectionReference:
     def document(self, doc_id: str) -> _FakeDocumentReference:
         return _FakeDocumentReference(self, doc_id)
 
+    def order_by(self, field_path: str, *, direction: str = "ASCENDING") -> _FakeCollectionQuery:
+        return _FakeCollectionQuery(self, field_path=field_path, direction=direction)
+
+    def limit(self, count: int) -> _FakeCollectionQuery:
+        return _FakeCollectionQuery(self, limit_count=count)
+
     def stream(self, *, transaction: _FakeTransaction | None = None) -> list[_FakeSnapshot]:
         if transaction is not None:
             transaction.stream_calls.append(self.name)
         if self.client.stream_error is not None:
             raise self.client.stream_error
         return [_FakeSnapshot(doc_id, data, exists=True) for doc_id, data in self.docs.items()]
+
+
+class _FakeCollectionQuery:
+    """Doublure minimale d'une Query Firestore (order_by + limit)."""
+
+    def __init__(
+        self,
+        collection: _FakeCollectionReference,
+        *,
+        field_path: str | None = None,
+        direction: str = "ASCENDING",
+        limit_count: int | None = None,
+    ) -> None:
+        self._collection = collection
+        self._field_path = field_path
+        self._direction = direction
+        self._limit_count = limit_count
+
+    def order_by(self, field_path: str, *, direction: str = "ASCENDING") -> _FakeCollectionQuery:
+        return _FakeCollectionQuery(
+            self._collection,
+            field_path=field_path,
+            direction=direction,
+            limit_count=self._limit_count,
+        )
+
+    def limit(self, count: int) -> _FakeCollectionQuery:
+        return _FakeCollectionQuery(
+            self._collection,
+            field_path=self._field_path,
+            direction=self._direction,
+            limit_count=count,
+        )
+
+    def stream(self) -> list[_FakeSnapshot]:
+        if self._collection.client.stream_error is not None:
+            raise self._collection.client.stream_error
+        items = list(self._collection.docs.items())
+        if self._field_path is not None:
+            field = self._field_path
+            reverse = self._direction == "DESCENDING"
+            sortable = [
+                (doc_id, data)
+                for doc_id, data in items
+                if isinstance(data, dict) and field in data
+            ]
+            sortable.sort(key=lambda pair: pair[1][field], reverse=reverse)
+            items = sortable
+        if self._limit_count is not None:
+            items = items[: self._limit_count]
+        return [_FakeSnapshot(doc_id, data, exists=True) for doc_id, data in items]
 
 
 class _FakeFirestoreClient:
@@ -956,9 +1013,12 @@ def test_alert_state_store_records_global_history() -> None:
     assert "profile_id" not in raw_col[recorded2[0].id]
     assert raw_col[recorded1[0].id]["triggered_at"] == ts_utc
     assert raw_col[recorded2[0].id]["triggered_at"] == ts_offset.astimezone(UTC)
+    assert raw_col[recorded1[0].id]["expire_at"] > ts_utc
+    assert raw_col[recorded2[0].id]["expire_at"] > ts_offset.astimezone(UTC)
 
     history = store.list_history()
     assert [entry.symbol for entry in history] == ["AAPL", "NVDA"]
+    assert [entry.symbol for entry in store.list_history(limit=1)] == ["AAPL"]
 
 
 def test_alert_state_store_ignores_legacy_docs_and_wraps_google_errors() -> None:
@@ -1587,3 +1647,35 @@ def test_firestore_catalog_get_entries_uses_targeted_get_all() -> None:
     assert set(entries.keys()) == {"AAPL"}
     assert entries["AAPL"].stock.price == 200.0
     assert client.get_all_calls == [["AAPL", "MISSING"]]
+
+
+def test_in_memory_and_firestore_advisory_stats_store() -> None:
+    from portfolio_tracker.firestore_store import (
+        DEFAULT_ADVISORY_STATS_COLLECTION,
+        FirestoreAdvisoryStatsStore,
+        InMemoryAdvisoryStatsStore,
+    )
+
+    t1 = datetime(2026, 12, 23, 20, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 23, 20, 5, tzinfo=UTC)
+
+    mem = InMemoryAdvisoryStatsStore()
+    mem.increment("suggest", now=t1)
+    mem.increment("suggest", now=t2)
+    mem.increment("advise", now=t2)
+    assert mem.get_stats() == {
+        "suggest": {"kind": "suggest", "count": 2, "last_triggered_at": t2},
+        "advise": {"kind": "advise", "count": 1, "last_triggered_at": t2},
+    }
+
+    client = _FakeFirestoreClient()
+    fs_store = FirestoreAdvisoryStatsStore(client=client)
+    fs_store.increment("suggest", now=t1)
+    fs_store.increment("advise", now=t2)
+    docs = client.collections[DEFAULT_ADVISORY_STATS_COLLECTION]
+    assert set(docs.keys()) == {"suggest", "advise"}
+    assert "profile_id" not in docs["suggest"]
+    assert docs["suggest"]["kind"] == "suggest"
+    assert docs["suggest"]["last_triggered_at"] == t1
+    assert docs["advise"]["kind"] == "advise"
+    assert docs["advise"]["last_triggered_at"] == t2

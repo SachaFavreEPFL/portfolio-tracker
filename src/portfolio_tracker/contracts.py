@@ -498,6 +498,7 @@ class PortfolioProfile(BaseModel):
     account_type: AccountType = "CTO_PEA"
     include_etfs: bool = True
     monthly_ai_quota_limit: int | None = Field(default=None, ge=0)
+    monthly_advisory_quota_limit: int | None = Field(default=None, ge=0)
     alerts: AlertSettings = Field(default_factory=AlertSettings)
     snapshot: PortfolioSnapshot = Field(
         default_factory=lambda: PortfolioSnapshot(updated_at=datetime.now(UTC))
@@ -622,7 +623,7 @@ class PortfolioProfile(BaseModel):
     def _reject_bool_max_pct(cls, value: Any) -> Any:
         return _reject_bool_number(value, field_name="max_position_pct")
 
-    @field_validator("monthly_ai_quota_limit", mode="before")
+    @field_validator("monthly_ai_quota_limit", "monthly_advisory_quota_limit", mode="before")
     @classmethod
     def _reject_bool_monthly_ai_quota_limit(cls, value: Any) -> Any:
         if value is None:
