@@ -1473,6 +1473,17 @@ def create_app(
         usage = _get_monthly_quota_store().get_usage(profile.id, month)
         return build_quota_status(usage, limit=limit, now=ref_now)
 
+    def _get_advisory_quota_status_for_profile(
+        profile: PortfolioProfile,
+        *,
+        now: datetime | None = None,
+    ) -> QuotaStatus:
+        ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+        month = current_month_utc(ref_now)
+        limit = _effective_monthly_advisory_quota(profile)
+        usage = _get_advisory_quota_store().get_usage(profile.id, month)
+        return build_quota_status(usage, limit=limit, now=ref_now)
+
     def _release_claimed_symbol_best_effort(
         profile_id: str,
         month: str,
@@ -3378,7 +3389,17 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Quota d'analyses IA temporairement indisponible.",
             ) from exc
-        return quota_status.model_dump(mode="json")
+        payload = quota_status.model_dump(mode="json")
+        try:
+            advisory_status = _get_advisory_quota_status_for_profile(profile)
+            payload["advisory"] = advisory_status.model_dump(mode="json")
+        except Exception as exc:
+            logger.warning(
+                "Erreur lecture quota advisory IA pour '%s' : %s",
+                profile.id,
+                sanitize_usage_error_message(str(exc)),
+            )
+        return payload
 
     @application.get("/api/portfolio")
     def api_portfolio(

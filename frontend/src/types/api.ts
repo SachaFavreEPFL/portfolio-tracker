@@ -347,6 +347,7 @@ export interface QuotaStatus {
   remaining: number;
   reset_at: string;
   symbols: string[];
+  advisory?: Omit<QuotaStatus, 'advisory'> | null;
 }
 
 export interface ImportCommitResponse {

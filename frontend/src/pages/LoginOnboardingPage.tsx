@@ -145,9 +145,13 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
         setPushAvailable(keyInfo.enabled);
         setPushPublicKey(keyInfo.enabled ? keyInfo.public_key : null);
         if (keyInfo.enabled) {
-          const registration = await getActiveServiceWorkerRegistration();
-          const existing = await registration.pushManager.getSubscription();
-          if (!cancelled) setPushSubscribed(existing !== null);
+          try {
+            const registration = await getActiveServiceWorkerRegistration();
+            const existing = await registration.pushManager.getSubscription();
+            if (!cancelled) setPushSubscribed(existing !== null);
+          } catch {
+            // Laisse le bouton actif pour permettre une nouvelle tentative si le SW est lent à s'initialiser.
+          }
         }
       } catch {
         if (!cancelled) setPushAvailable(false);
@@ -450,6 +454,62 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
               </span>
             </div>
           </div>
+
+          {quota.advisory && (() => {
+            const adv = quota.advisory;
+            const advPct =
+              adv.limit > 0
+                ? Math.min(100, Math.round((adv.used / adv.limit) * 100))
+                : adv.used > 0
+                  ? 100
+                  : 0;
+            const advTone =
+              adv.used >= adv.limit
+                ? {
+                    bar: 'bg-[#EF4444]',
+                    badge: 'bg-[#EF4444]/15 text-[#EF4444]',
+                  }
+                : advPct >= 80
+                  ? {
+                      bar: 'bg-amber-500',
+                      badge: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
+                    }
+                  : {
+                      bar: 'bg-[#6366F1]',
+                      badge: 'bg-[#6366F1]/15 text-[#6366F1]',
+                    };
+            return (
+              <div className="pt-3 border-t border-slate-200 dark:border-white/[0.08] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                    Appels lourds IA (suggest, advise, import OCR)
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold tabular-nums ${advTone.badge}`}
+                  >
+                    {adv.used} / {adv.limit}
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-valuenow={adv.used}
+                  aria-valuemin={0}
+                  aria-valuemax={adv.limit}
+                  aria-label="Utilisation du quota mensuel d'appels lourds IA"
+                  className="h-2 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden"
+                >
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${advTone.bar}`}
+                    style={{ width: `${advPct}%` }}
+                  />
+                </div>
+                <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
+                  Partagé entre les idées de diversification, le diagnostic portefeuille et les
+                  imports par capture d&apos;écran.
+                </p>
+              </div>
+            );
+          })()}
 
           <div className="pt-1 border-t border-slate-200 dark:border-white/[0.08]">
             <button
