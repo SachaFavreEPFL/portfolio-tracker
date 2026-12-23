@@ -4579,44 +4579,130 @@ def create_app(
                 detail="Quota d'analyses IA temporairement indisponible.",
             ) from exc
 
-        max_age = _get_catalog_max_age()
-        existing = _get_catalog_entry_safe(normalized)
-        if existing is not None and is_catalog_entry_fresh(existing, now=now, max_age=max_age):
-            assert existing.evaluation is not None
-            eval_timestamp = existing.evaluation_updated_at or existing.updated_at
+        def _resolve_gemini_refresh_kwargs() -> dict[str, Any]:
+            return {
+                "max_age_days": resolve_catalog_gemini_max_age_days(),
+                "etf_max_age_days": resolve_catalog_gemini_etf_max_age_days(),
+                "price_delta_pct": resolve_catalog_gemini_price_delta_pct(),
+                "forward_pe_delta_pct": resolve_catalog_gemini_forward_pe_delta_pct(),
+                "growth_delta_pts": resolve_catalog_gemini_growth_delta_pts(),
+                "min_eval_interval_hours": resolve_catalog_gemini_min_eval_interval_hours(),
+                "crash_price_delta_pct": resolve_catalog_gemini_crash_price_delta_pct(),
+            }
+
+        def _cached_eval_response(entry: CatalogEntry) -> dict[str, Any]:
+            assert entry.evaluation is not None
+            eval_timestamp = entry.evaluation_updated_at or entry.updated_at
             return {
                 "symbol": normalized,
                 "cached": True,
                 "updated_at": eval_timestamp.isoformat(),
-                "stock": existing.stock.model_dump(mode="json"),
-                "evaluation": existing.evaluation.model_dump(mode="json"),
+                "stock": entry.stock.model_dump(mode="json"),
+                "evaluation": entry.evaluation.model_dump(mode="json"),
             }
 
-        try:
-            _enforce_search_rate_limit(profile)
-        except Exception:
+        def _release_quota_if_claimed() -> None:
             if claimed_by_this_request:
                 _release_claimed_symbol_best_effort(profile.id, month, normalized)
-            raise
+
+        try:
+            cooldown_seconds = resolve_market_refresh_cooldown_seconds()
+        except ValueError as cfg_exc:
+            logger.warning(
+                "Configuration %s invalide, défaut appliqué : %s",
+                MARKET_REFRESH_COOLDOWN_SECONDS_ENV_VAR,
+                sanitize_usage_error_message(str(cfg_exc)),
+            )
+            cooldown_seconds = DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
+
+        existing = _get_catalog_entry_safe(normalized)
+        prefetched_stock: StockData | None = None
+        prefetched_market_at: datetime | None = None
+        rate_limit_checked = False
+        refresh_kwargs = _resolve_gemini_refresh_kwargs()
+
+        if existing is not None and existing.evaluation is not None:
+            if _is_market_data_fresh(existing, now=now, cooldown_seconds=cooldown_seconds):
+                needs_gemini, _reason = should_refresh_gemini(
+                    existing,
+                    existing.stock,
+                    now=now,
+                    **refresh_kwargs,
+                )
+                if not needs_gemini:
+                    return _cached_eval_response(existing)
+                prefetched_stock = existing.stock
+                prefetched_market_at = existing.market_updated_at or existing.updated_at
+            else:
+                try:
+                    _enforce_search_rate_limit(profile)
+                    rate_limit_checked = True
+                except Exception:
+                    _release_quota_if_claimed()
+                    raise
+                try:
+                    refreshed_entry, _market_refreshed = _ensure_symbol_market_data(
+                        normalized,
+                        actor_type="user",
+                        actor_id=profile.id,
+                        operation="quote",
+                        existing_entry=existing,
+                        has_existing_entry=True,
+                        now=now,
+                    )
+                except StockNotFoundError as exc:
+                    _release_quota_if_claimed()
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=format_safe_symbol_error(exc),
+                    ) from exc
+                except Exception as exc:
+                    _release_quota_if_claimed()
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=format_safe_symbol_error(exc),
+                    ) from exc
+                assert refreshed_entry is not None
+                needs_gemini, _reason = should_refresh_gemini(
+                    existing,
+                    refreshed_entry.stock,
+                    now=now,
+                    **refresh_kwargs,
+                )
+                if not needs_gemini:
+                    return _cached_eval_response(refreshed_entry)
+                prefetched_stock = refreshed_entry.stock
+                prefetched_market_at = refreshed_entry.market_updated_at or refreshed_entry.updated_at
+
+        if not rate_limit_checked:
+            try:
+                _enforce_search_rate_limit(profile)
+            except Exception:
+                _release_quota_if_claimed()
+                raise
 
         def _run_eval() -> dict[str, Any]:
-            try:
-                stock = _track_market_data(
-                    operation="quote",
-                    actor_type="user",
-                    actor_id=profile.id,
-                ).get(normalized)
-            except StockNotFoundError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=format_safe_symbol_error(exc),
-                ) from exc
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=format_safe_symbol_error(exc),
-                ) from exc
-            market_fetched_at = datetime.now(UTC)
+            if prefetched_stock is not None and prefetched_market_at is not None:
+                stock = prefetched_stock
+                market_fetched_at = prefetched_market_at
+            else:
+                try:
+                    stock = _track_market_data(
+                        operation="quote",
+                        actor_type="user",
+                        actor_id=profile.id,
+                    ).get(normalized)
+                except StockNotFoundError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=format_safe_symbol_error(exc),
+                    ) from exc
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=format_safe_symbol_error(exc),
+                    ) from exc
+                market_fetched_at = datetime.now(UTC)
 
             try:
                 resolved_evaluator = _get_evaluator()

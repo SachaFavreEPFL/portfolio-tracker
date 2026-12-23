@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,7 @@ from portfolio_tracker.contracts import (
     CatalogEntry,
     DiversificationIdea,
     DiversificationSuggestions,
+    EvaluationBaseline,
     EvaluationBreakdown,
     MonthlyAiQuotaUsage,
     PortfolioAdvice,
@@ -720,3 +721,60 @@ def test_advisory_quota_increments_and_enforces_429(
     resp_blocked = client.post("/api/suggest")
     assert resp_blocked.status_code == 429
     assert len(suggester.calls) == 1
+
+
+def test_api_eval_symbol_uses_should_refresh_gemini_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """/api/eval/{symbol} applique should_refresh_gemini (15j si calme, refresh dès >=5% hors cooldown)."""
+    monkeypatch.setenv("PWA_SESSION_SECRET", _SESSION_SECRET)
+    monkeypatch.delenv("PORTFOLIO_FIRESTORE_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+
+    now = datetime.now(UTC)
+    calm_stock_old = _make_stock("CALM", price=100.0)
+    moved_stock_old = _make_stock("MOVE", price=100.0)
+    cached_entries = [
+        CatalogEntry(
+            symbol="CALM",
+            stock=calm_stock_old,
+            evaluation=_make_evaluation("CALM"),
+            evaluation_baseline=EvaluationBaseline.from_stock(calm_stock_old),
+            updated_at=now - timedelta(days=10),
+            market_updated_at=now - timedelta(days=10),
+            evaluation_updated_at=now - timedelta(days=10),
+        ),
+        CatalogEntry(
+            symbol="MOVE",
+            stock=moved_stock_old,
+            evaluation=_make_evaluation("MOVE"),
+            evaluation_baseline=EvaluationBaseline.from_stock(moved_stock_old),
+            updated_at=now - timedelta(days=2),
+            market_updated_at=now - timedelta(days=2),
+            evaluation_updated_at=now - timedelta(days=2),
+        ),
+    ]
+    app, fake_eval, _, _ = _make_app(
+        tmp_path=tmp_path,
+        profiles=[_make_profile()],
+        stocks={
+            "CALM": _make_stock("CALM", price=101.0),
+            "MOVE": _make_stock("MOVE", price=108.0),
+        },
+        cached_entries=cached_entries,
+    )
+    client = _make_authenticated_client(app)
+
+    resp_calm = client.post("/api/eval/CALM")
+    assert resp_calm.status_code == 200
+    assert resp_calm.json()["cached"] is True
+    assert resp_calm.json()["stock"]["price"] == 101.0
+    assert fake_eval.calls == []
+
+    resp_move = client.post("/api/eval/MOVE")
+    assert resp_move.status_code == 200
+    assert resp_move.json()["cached"] is False
+    assert resp_move.json()["stock"]["price"] == 108.0
+    assert fake_eval.calls == ["MOVE"]
