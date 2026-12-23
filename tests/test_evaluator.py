@@ -33,6 +33,7 @@ from portfolio_tracker.evaluator import (
     GeminiStockEvaluator,
     _build_advise_prompt,
     _build_evaluation_prompt,
+    _build_suggest_prompt,
     _compute_advise_signals,
     _estimate_etf_us_share,
     http_post_json,
@@ -3525,3 +3526,110 @@ def test_build_advise_prompt_injects_low_scores_coherence_score_recall_and_cto_t
     assert "Fiscalité et frottements d'arbitrage" in prompt
     assert "PFU 30%" in prompt
     assert "N'écris JAMAIS « sans frottement »" in prompt
+
+
+def test_build_advise_prompt_highlights_dust_positions_and_budget_tranche() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    held = [
+        SuggestPositionContext(
+            symbol="EXUS.DE",
+            weight_pct=15.1,
+            country="Germany",
+            sector="ETF Multi-secteurs",
+            currency="EUR",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="UNM",
+            weight_pct=0.3,
+            country="United States",
+            sector="Financial Services",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="VSNT",
+            weight_pct=0.026,
+            country="United States",
+            sector="Communication Services",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+    ]
+
+    prompt = _build_advise_prompt(
+        held_positions=held,
+        watchlist_positions=[],
+        strategy="Dividendes et diversification",
+        max_position_pct=20.0,
+        has_budget=True,
+        include_etfs=True,
+        account_type="CTO",
+        analysis_date="2026-12-23",
+    )
+
+    assert "Poussières / lignes résiduelles (< 0,5%) : UNM (0.3%), VSNT (0.03%)" in prompt
+    assert "poussière < 0,5% issue d'un spin-off" in prompt
+    assert "Distinction palier vs cible en mode budget" in prompt
+    assert "premier palier progressif" in prompt
+
+
+def test_build_suggest_prompt_injects_aggregates_anti_concentration_and_accuracy_rules() -> None:
+    from portfolio_tracker.contracts import SuggestPositionContext
+
+    held = [
+        SuggestPositionContext(
+            symbol="EXUS.DE",
+            weight_pct=20.0,
+            country="Germany",
+            sector="ETF Multi-secteurs",
+            currency="EUR",
+            quote_type="ETF",
+        ),
+        SuggestPositionContext(
+            symbol="ES",
+            weight_pct=40.0,
+            country="United States",
+            sector="Utilities",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="JNJ",
+            weight_pct=38.6,
+            country="United States",
+            sector="Healthcare",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+        SuggestPositionContext(
+            symbol="MMM",
+            weight_pct=1.4,
+            country="United States",
+            sector="Industrials",
+            currency="USD",
+            quote_type="EQUITY",
+        ),
+    ]
+
+    prompt = _build_suggest_prompt(
+        held_positions=held,
+        watchlist_positions=[],
+        strategy="Diversification internationale",
+        max_position_pct=20.0,
+        excluded_symbols={"EXUS.DE", "ES", "JNJ", "MMM"},
+        include_etfs=True,
+        analysis_date="2026-12-23",
+    )
+
+    assert "Agrégats calculés sur les positions détenues :" in prompt
+    assert "Répartition géographique :" in prompt
+    assert "Répartition sectorielle :" in prompt
+    assert "Répartition par devise :" in prompt
+    assert "Règle anti-concentration :" in prompt
+    assert "ni aucun ETF mono-pays/mono-secteur renforçant" in prompt
+    assert "pays surpondérés (United States)" in prompt
+    assert "secteurs surpondérés (Healthcare, Utilities)" in prompt
+    assert "Note chevauchement ETF :" in prompt
+    assert "Exactitude chiffrée :" in prompt

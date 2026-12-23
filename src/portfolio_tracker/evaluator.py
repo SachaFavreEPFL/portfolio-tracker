@@ -632,6 +632,20 @@ def _estimate_etf_us_share(position: SuggestPositionContext) -> float:
     return 0.0
 
 
+_DUST_POSITION_THRESHOLD_PCT = 0.5
+
+
+def _format_dust_positions(held_positions: Sequence[SuggestPositionContext]) -> str:
+    """Identifie les poussières résiduelles (< 0,5%) distinctes des micro-lignes (< 2%)."""
+    dust: list[str] = []
+    for pos in held_positions:
+        if pos.weight_pct is None or not (0.0 < pos.weight_pct < _DUST_POSITION_THRESHOLD_PCT):
+            continue
+        formatted = f"{pos.weight_pct:.2f}%" if pos.weight_pct < 0.1 else f"{pos.weight_pct:.1f}%"
+        dust.append(f"{pos.symbol} ({formatted})")
+    return ", ".join(dust) if dust else "aucune"
+
+
 def _compute_advise_signals(
     held_positions: Sequence[SuggestPositionContext],
     *,
@@ -755,6 +769,7 @@ def _build_advise_prompt(
     sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
     country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
     currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
+    dust_summary = _format_dust_positions(held_positions)
     (
         exceeds_summary,
         near_limit_summary,
@@ -791,6 +806,9 @@ def _build_advise_prompt(
         "Chaque ligne d'achat doit recevoir un `allocation_pct` (> 0) dont la somme totale vaut "
         "EXACTEMENT 100.0. Toute éventuelle ligne `ALLEGER` ou `VENDRE` doit avoir `allocation_pct` à 0 ou null. "
         "Mets `target_weight_pct` à null en mode budget.\n"
+        "- Distinction palier vs cible en mode budget : si l'apport prévu ne permet d'atteindre qu'une fraction "
+        "de la cible indicative long terme, précise explicitement dans `rationale` qu'il s'agit d'un "
+        "premier palier progressif (sans laisser entendre que le versement suffit à atteindre la cible).\n"
         if has_budget
         else "- Mode diagnostic global (sans nouveau budget à déployer) : mets `allocation_pct` à null "
         "pour chaque recommandation, et renseigne OBLIGATOIREMENT `target_weight_pct` (pourcentage cible du "
@@ -832,6 +850,7 @@ def _build_advise_prompt(
         f"- Alertes dépassement seuil max (exceeds_max_weight) : {exceeds_summary}\n"
         f"- Alertes proximité plafond (>= 80% du seuil) : {near_limit_summary}\n"
         f"- Micro-lignes résiduelles (< 2%) : {micro_summary}\n"
+        f"- Poussières / lignes résiduelles (< 0,5%) : {dust_summary}\n"
         f"- Positions détenues les moins bien notées (< {_LOW_SCORE_THRESHOLD}/100, par score croissant) : {low_scores_summary}\n\n"
         f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
         f"Titres suivis en watchlist (non détenus) :\n{watchlist_block}\n\n"
@@ -849,7 +868,8 @@ def _build_advise_prompt(
         "  * `ALLEGER` : allègement partiel d'un symbole déjà détenu (traite de façon cohérente toutes les lignes dépassant ou frôlant le plafond). "
         "Si un titre recommandé en `ALLEGER` pour plafonnement a le verdict `ACHAT`, rappelle explicitement son score dans `rationale` "
         "et examine également les lignes moins bien notées du même pays ou secteur.\n"
-        "  * `VENDRE` : liquidation totale d'un symbole déjà détenu (ex. micro-ligne résiduelle ou thèse fondamentale dégradée).\n"
+        "  * `VENDRE` : liquidation totale d'un symbole déjà détenu (ex. micro-ligne résiduelle, poussière < 0,5% issue d'un spin-off, ou thèse fondamentale dégradée). "
+        "Si des poussières (< 0,5%) existent, évalue explicitement leur liquidation ou justifie brièvement leur maintien.\n"
         "  * `INITIER` : uniquement pour un symbole non détenu (en watchlist ou absent du portefeuille).\n"
         "  * `DIVERSIFIER` : uniquement pour une nouvelle idée absente à la fois des positions détenues et de la watchlist.\n"
         "- Fiscalité et frottements d'arbitrage : distingue le transfert entre enveloppes (CTO/PEA) de la "
@@ -915,6 +935,39 @@ def _build_suggest_prompt(
         symbol_examples = "MSFT, ASML.AS, MC.PA"
         name_desc = "le nom de l'entreprise"
 
+    type_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="quote_type"))
+    sector_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="sector"))
+    country_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="country"))
+    currency_summary = _format_aggregates(_aggregate_exposure(held_positions, attr="currency"))
+    (
+        _exceeds_summary,
+        _near_limit_summary,
+        _micro_summary,
+        _low_scores_summary,
+        top3_summary,
+        overweight_countries,
+        overweight_sectors,
+        has_etf,
+    ) = _compute_advise_signals(held_positions, max_position_pct=max_position_pct)
+
+    anti_concentration_lines: list[str] = []
+    if overweight_countries or overweight_sectors:
+        parts: list[str] = []
+        if overweight_countries:
+            parts.append(f"pays surpondérés ({', '.join(sorted(overweight_countries))})")
+        if overweight_sectors:
+            parts.append(f"secteurs surpondérés ({', '.join(sorted(overweight_sectors))})")
+        anti_concentration_lines.append(
+            "- Règle anti-concentration : ne propose aucune action individuelle ni aucun ETF "
+            f"mono-pays/mono-secteur renforçant les {' et '.join(parts)}.\n"
+        )
+    if has_etf:
+        anti_concentration_lines.append(
+            "- Note chevauchement ETF : les ETF larges (ex. MSCI World, S&P 500) contiennent déjà "
+            "~65-70% d'actions US et une forte part de Tech ; tiens-en compte dans l'exposition réelle.\n"
+        )
+    anti_concentration_block = "".join(anti_concentration_lines)
+
     return (
         "Tu es un analyste financier rigoureux. À partir du profil d'exposition ci-dessous "
         f"et d'une recherche Google sur l'actualité boursière récente, propose exactement "
@@ -923,6 +976,12 @@ def _build_suggest_prompt(
         f"Stratégie du portefeuille : {cleaned_strategy}\n"
         f"Exposition maximale cible par position : {max_position_pct:.1f}%\n"
         f"Inclure des ETF : {'Oui' if include_etfs else 'Non (actions individuelles uniquement)'}\n\n"
+        "Agrégats calculés sur les positions détenues :\n"
+        f"- Répartition par type d'actif : {type_summary}\n"
+        f"- Répartition sectorielle : {sector_summary}\n"
+        f"- Répartition géographique : {country_summary}\n"
+        f"- Répartition par devise : {currency_summary}\n"
+        f"- Concentration Top 3 : {top3_summary}\n\n"
         f"Positions actuellement détenues (poids relatifs uniquement) :\n{held_block}\n\n"
         f"Titres déjà suivis en watchlist :\n{watchlist_block}\n\n"
         f"Symboles STRICTEMENT EXCLUS (déjà détenus ou en watchlist) : {excluded_list}\n\n"
@@ -930,7 +989,11 @@ def _build_suggest_prompt(
         "- Réponds en français au format JSON strict conforme au schéma : "
         '{"ideas": [{"symbol", "name", "sector", "rationale"}]}.\n'
         "- Propose EXACTEMENT 3 idées distinctes (3 symboles différents).\n"
+        f"{anti_concentration_block}"
         f"{etf_rule}"
+        "- Exactitude chiffrée : reprends uniquement les poids exacts fournis dans les agrégats et "
+        "la liste des positions ci-dessus (ne recalcule et n'estime aucun poids absent), et vérifie "
+        "la pondération sectorielle réelle de tout ETF cité via Google Search.\n"
         "- Chaque `symbol` doit être un ticker Yahoo Finance valide en majuscules "
         f"(ex. {symbol_examples}) et ne doit JAMAIS figurer dans la liste des symboles exclus.\n"
         f"- Chaque `name` est {name_desc}, `sector` le secteur ou l'axe de "
