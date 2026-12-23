@@ -303,6 +303,31 @@ class PortfolioValuation(BaseModel):
     lines: list[AllocationLine] = Field(default_factory=list)
 
 
+class PortfolioHealthSummary(BaseModel):
+    """Synthèse pondérée de la santé globale du portefeuille."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    score: int = Field(ge=0, le=100)
+    weekly_delta: int | None = None
+    evaluated_weight_pct: float = Field(ge=0.0, le=100.0)
+    buy_count: int = Field(ge=0)
+    hold_count: int = Field(ge=0)
+    sell_count: int = Field(ge=0)
+
+
+class UpcomingEarning(BaseModel):
+    """Échéance de publication de résultats à venir pour un titre du profil."""
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str
+    name: str
+    is_held: bool
+    earnings_date: str
+    days_until: int = Field(ge=0, le=30)
+
+
 class AlertSettings(BaseModel):
     """Paramètres d'alertes passives d'un profil."""
 
@@ -311,6 +336,7 @@ class AlertSettings(BaseModel):
     enabled: bool = True
     notify_rebalance: bool = True
     notify_watch: bool = True
+    weekly_digest_enabled: bool = True
     score_drop_threshold: int = Field(default=10, ge=1, le=100)
 
     @model_validator(mode="before")

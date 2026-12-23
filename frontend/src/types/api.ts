@@ -6,6 +6,7 @@ export interface AlertSettings {
   notify_rebalance: boolean;
   notify_watch: boolean;
   score_drop_threshold: number;
+  weekly_digest_enabled?: boolean;
 }
 
 export type AlertKind = 'REBALANCE' | 'WATCH';
@@ -91,6 +92,7 @@ export interface PortfolioPositionItem {
   sector: string | null;
   country?: string | null;
   native_currency?: string | null;
+  earnings_date?: string | null;
   evaluation: PortfolioEvalSummary | null;
 }
 
@@ -102,7 +104,27 @@ export interface WatchlistItem {
   price: number | null;
   currency: string | null;
   sector: string | null;
+  fifty_two_week_high?: number | null;
+  fifty_two_week_low?: number | null;
+  earnings_date?: string | null;
   evaluation: PortfolioEvalSummary | null;
+}
+
+export interface PortfolioHealthSummary {
+  score: number;
+  weekly_delta: number | null;
+  evaluated_weight_pct: number;
+  buy_count: number;
+  hold_count: number;
+  sell_count: number;
+}
+
+export interface UpcomingEarning {
+  symbol: string;
+  name: string;
+  is_held: boolean;
+  earnings_date: string;
+  days_until: number;
 }
 
 export interface PortfolioResponse {
@@ -114,6 +136,8 @@ export interface PortfolioResponse {
   updated_at: string;
   positions: PortfolioPositionItem[];
   watchlist: WatchlistItem[];
+  health?: PortfolioHealthSummary | null;
+  upcoming_earnings?: UpcomingEarning[];
 }
 
 export interface TradeRequest {
@@ -152,6 +176,7 @@ export interface StockData {
   market_cap?: number | null;
   fifty_two_week_high?: number | null;
   fifty_two_week_low?: number | null;
+  earnings_date?: string | null;
 }
 
 export interface StockEvaluation {

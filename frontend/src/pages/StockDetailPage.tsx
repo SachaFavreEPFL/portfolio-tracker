@@ -15,6 +15,7 @@ import { ApiError, api } from '../api/client';
 import { AiProgressCard } from '../components/AiProgressCard';
 import { SubscoreBars } from '../components/SubscoreBars';
 import { VerdictBadge } from '../components/VerdictBadge';
+import { WhatIfSimulator } from '../components/WhatIfSimulator';
 import type {
   EvalResponse,
   PortfolioResponse,
@@ -50,6 +51,8 @@ interface StockDetailPageProps {
   intent?: 'buy' | null;
   onIntentConsumed?: () => void;
   portfolio: PortfolioResponse | null;
+  baseCurrency?: string | null;
+  maxPositionPct?: number | null;
   quota?: QuotaStatus | null;
   evalJob: { symbol: string; startedAt: number } | null;
   evalResult: EvalResponse | null;
@@ -184,6 +187,8 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   intent = null,
   onIntentConsumed,
   portfolio,
+  baseCurrency = null,
+  maxPositionPct = null,
   quota = null,
   evalJob,
   evalResult,
@@ -665,6 +670,24 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
           </div>
         )}
       </section>
+
+      {searchData &&
+        typeof searchData.stock.price === 'number' &&
+        Number.isFinite(searchData.stock.price) &&
+        searchData.stock.price > 0 && (
+          <WhatIfSimulator
+            key={searchData.symbol.toUpperCase()}
+            portfolio={portfolio}
+            symbol={searchData.symbol}
+            price={searchData.stock.price}
+            currency={searchData.stock.currency}
+            sector={searchData.stock.sector ?? currentPosition?.sector ?? null}
+            country={currentPosition?.country ?? null}
+            score={searchData.evaluation?.score ?? currentPosition?.evaluation?.score ?? null}
+            baseCurrency={baseCurrency ?? portfolio?.currency ?? 'EUR'}
+            maxPositionPct={maxPositionPct}
+          />
+        )}
 
       {searchError && (
         <div

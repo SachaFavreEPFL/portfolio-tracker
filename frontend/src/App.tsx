@@ -735,6 +735,8 @@ export const App: React.FC = () => {
                 intent={stockIntent}
                 onIntentConsumed={() => setStockIntent(null)}
                 portfolio={portfolio}
+                baseCurrency={profile.base_currency ?? portfolio?.currency ?? 'EUR'}
+                maxPositionPct={profile.max_position_pct}
                 quota={quota}
                 evalJob={evalJob}
                 evalResult={evalResult}

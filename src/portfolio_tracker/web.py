@@ -261,6 +261,7 @@ from portfolio_tracker._web_security import (
     resolve_search_rate_limit_window_seconds as resolve_search_rate_limit_window_seconds,
 )
 from portfolio_tracker.alerts import (
+    build_weekly_digest_payload,
     create_alert_state_store,
     evaluate_profile_alerts,
 )
@@ -359,7 +360,12 @@ from portfolio_tracker.portfolio_import import (
     resolve_ticker_deterministic,
     validate_and_decode_image,
 )
-from portfolio_tracker.portfolio_math import PortfolioMathError, valuate_portfolio
+from portfolio_tracker.portfolio_math import (
+    PortfolioMathError,
+    compute_portfolio_health,
+    compute_upcoming_earnings,
+    valuate_portfolio,
+)
 from portfolio_tracker.web_push import (
     PushSenderFn,
     build_subscription_id,
@@ -426,6 +432,7 @@ MAX_OPTIMISTIC_SAVE_RETRIES = 3
 MONTHLY_DEPENDENCIES_ERROR_MESSAGE = "Configuration du service incomplète ou invalide."
 MONTHLY_RUN_IN_PROGRESS_MESSAGE = "Exécution mensuelle déjà en cours."
 CATALOG_REFRESH_IN_PROGRESS_MESSAGE = "Rafraîchissement du catalogue déjà en cours."
+WEEKLY_DIGEST_IN_PROGRESS_MESSAGE = "Envoi du digest hebdomadaire déjà en cours."
 CATALOG_DELETE_ERROR_MESSAGE = "Erreur lors de la suppression de l'entrée catalogue."
 CATALOG_SAVE_ERROR_MESSAGE = "Erreur lors de l'enregistrement de l'entrée catalogue."
 SYMBOL_EVALUATION_ERROR_MESSAGE = "Erreur lors de l'évaluation du titre."
@@ -1122,6 +1129,7 @@ class _AlertSettingsUpdateRequest(BaseModel):
     enabled: bool | None = None
     notify_rebalance: bool | None = None
     notify_watch: bool | None = None
+    weekly_digest_enabled: bool | None = None
     score_drop_threshold: int | None = Field(default=None, ge=1, le=100)
 
     @field_validator("score_drop_threshold", mode="before")
@@ -1326,6 +1334,7 @@ def create_app(
     deps_lock = threading.RLock()
     monthly_run_lock = threading.Lock()
     catalog_refresh_lock = threading.Lock()
+    weekly_digest_lock = threading.Lock()
     ticker_index_lock = threading.Lock()
     ticker_index_cache: tuple[float, list[dict[str, str]]] | None = None
 
@@ -2033,6 +2042,221 @@ def create_app(
             return _execute_refresh_catalog(include_gemini=include_gemini)
         finally:
             catalog_refresh_lock.release()
+
+    def _read_weekly_digest_score(profile_id: str) -> int | None:
+        try:
+            state_store = _get_alert_state_store()
+            getter = getattr(state_store, "get_weekly_digest_state", None)
+            if not callable(getter):
+                return None
+            last_score, _ = getter(profile_id)
+            return last_score if isinstance(last_score, int) and not isinstance(last_score, bool) else None
+        except Exception as exc:
+            logger.warning(
+                "Impossible de lire le dernier score hebdomadaire pour %s (%s) : %s",
+                profile_id,
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+            return None
+
+    class _CatalogOnlyMarketDataProvider:
+        """Fournisseur mémoire strict (aucun appel réseau) pour les jobs sans coût externe."""
+
+        def __init__(self, stocks: Mapping[str, StockData]) -> None:
+            self._stocks = stocks
+
+        def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
+            normalized = symbol.strip().upper()
+            stock = self._stocks.get(normalized)
+            if stock is None:
+                raise MarketDataError(f"Données catalogue absentes pour {normalized}.")
+            return stock
+
+    @application.post("/jobs/weekly-digest", response_model=None)
+    def weekly_digest_job(
+        _auth: None = Depends(_verify_catalog_refresh_auth),
+    ) -> dict[str, Any]:
+        """Envoie le digest hebdomadaire par Web Push sans déclencher d'appel IA ni yfinance."""
+        if not weekly_digest_lock.acquire(blocking=False):
+            logger.warning(
+                "Requête /jobs/weekly-digest refusée : un envoi est déjà en cours."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=WEEKLY_DIGEST_IN_PROGRESS_MESSAGE,
+            )
+
+        try:
+            return _execute_weekly_digest()
+        finally:
+            weekly_digest_lock.release()
+
+    def _execute_weekly_digest() -> dict[str, Any]:
+        try:
+            config, _ = _get_store().load_preferences()
+        except Exception as exc:
+            logger.error(
+                "Impossible de charger preferences.json (weekly-digest) : %s",
+                sanitize_usage_error_message(str(exc)),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Impossible de charger la configuration des portefeuilles.",
+            ) from exc
+
+        now_utc = datetime.now(UTC)
+        cutoff_7d = now_utc - timedelta(days=7)
+
+        all_symbols: set[str] = set()
+        for prof in config.profiles:
+            all_symbols.update(collect_profile_symbols(prof))
+
+        catalog_entries: dict[str, CatalogEntry | None] = {}
+        catalog_stocks: dict[str, StockData] = {}
+        if all_symbols:
+            try:
+                catalog_store = _get_catalog_store()
+                get_entries = getattr(catalog_store, "get_entries", None)
+                if callable(get_entries):
+                    loaded = get_entries(sorted(all_symbols))
+                    for sym, entry in loaded.items():
+                        norm = sym.strip().upper()
+                        catalog_entries[norm] = entry
+                        catalog_stocks[norm] = entry.stock
+                else:
+                    for sym in sorted(all_symbols):
+                        entry = _get_catalog_entry_safe(sym)
+                        catalog_entries[sym] = entry
+                        if entry is not None:
+                            catalog_stocks[sym] = entry.stock
+            except Exception as exc:
+                logger.warning(
+                    "Lecture catalogue impossible (weekly-digest, %s) : %s",
+                    type(exc).__name__,
+                    sanitize_usage_error_message(str(exc)),
+                )
+
+        recent_history: list[Any] = []
+        alert_store = _get_alert_state_store()
+        try:
+            recent_history = [
+                item
+                for item in alert_store.list_history(limit=500)
+                if _to_utc(item.triggered_at) >= cutoff_7d
+            ]
+        except Exception as exc:
+            logger.warning(
+                "Impossible de lire l'historique d'alertes (weekly-digest, %s) : %s",
+                type(exc).__name__,
+                sanitize_usage_error_message(str(exc)),
+            )
+
+        push_store = _get_push_subscription_store()
+        push_config = resolve_web_push_config()
+        save_state = getattr(alert_store, "save_weekly_digest_state", None)
+        catalog_only_provider = _CatalogOnlyMarketDataProvider(catalog_stocks)
+
+        profiles_checked = 0
+        profiles_sent = 0
+        push_sent = 0
+        push_removed = 0
+        skipped_disabled = 0
+        skipped_no_subscription = 0
+
+        for prof in config.profiles:
+            profiles_checked += 1
+            if not prof.alerts.weekly_digest_enabled:
+                skipped_disabled += 1
+                continue
+
+            held_positions = [
+                pos for pos in prof.snapshot.positions if pos.shares >= ZERO_SHARES_EPSILON
+            ]
+            valid_held = [
+                pos for pos in held_positions if pos.symbol.strip().upper() in catalog_stocks
+            ]
+            valuation: PortfolioValuation | None = None
+            if valid_held:
+                valuation_profile = prof.model_copy(
+                    update={"snapshot": prof.snapshot.model_copy(update={"positions": valid_held})}
+                )
+                try:
+                    valuation = valuate_portfolio(valuation_profile, catalog_only_provider)
+                except Exception as exc:
+                    logger.warning(
+                        "Valorisation catalogue seule impossible pour %s (weekly-digest) : %s",
+                        prof.id,
+                        sanitize_usage_error_message(str(exc)),
+                    )
+
+            last_score = _read_weekly_digest_score(prof.id)
+            raw_health = compute_portfolio_health(valuation, catalog_entries, weekly_delta=None)
+            health = (
+                raw_health.model_copy(
+                    update={"weekly_delta": raw_health.score - last_score}
+                )
+                if raw_health is not None and last_score is not None
+                else raw_health
+            )
+
+            upcoming_7d = compute_upcoming_earnings(
+                prof,
+                catalog_entries,
+                now=now_utc,
+                window_days=7,
+            )
+            profile_symbols = collect_profile_symbols(prof)
+            profile_alerts = [
+                item for item in recent_history if item.symbol.strip().upper() in profile_symbols
+            ]
+            title, body = build_weekly_digest_payload(
+                health=health,
+                upcoming_earnings_7d=upcoming_7d,
+                recent_alerts=profile_alerts,
+            )
+
+            sent_count, removed_count = send_push_to_profile(
+                push_store,
+                prof.id,
+                title=title,
+                body=body,
+                url="/",
+                tag="weekly-digest",
+                config=push_config,
+                sender=push_sender,
+            )
+            push_sent += sent_count
+            push_removed += removed_count
+            if sent_count > 0:
+                profiles_sent += 1
+            else:
+                skipped_no_subscription += 1
+
+            if callable(save_state):
+                try:
+                    save_state(
+                        prof.id,
+                        health.score if health is not None else None,
+                        now=now_utc,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Impossible de persister le score hebdomadaire pour %s (%s) : %s",
+                        prof.id,
+                        type(exc).__name__,
+                        sanitize_usage_error_message(str(exc)),
+                    )
+
+        return {
+            "status": "ok",
+            "profiles_checked": profiles_checked,
+            "profiles_sent": profiles_sent,
+            "push_sent": push_sent,
+            "push_removed": push_removed,
+            "skipped_disabled": skipped_disabled,
+            "skipped_no_subscription": skipped_no_subscription,
+        }
 
     def _execute_refresh_catalog(include_gemini: bool = False) -> dict[str, Any] | JSONResponse:
         try:
@@ -3630,10 +3854,30 @@ def create_app(
                     "price": watch_stock.price if watch_stock is not None else None,
                     "currency": watch_stock.currency if watch_stock is not None else None,
                     "sector": watch_stock.sector if watch_stock is not None else None,
+                    "fifty_two_week_low": (
+                        watch_stock.fifty_two_week_low if watch_stock is not None else None
+                    ),
+                    "fifty_two_week_high": (
+                        watch_stock.fifty_two_week_high if watch_stock is not None else None
+                    ),
                     "evaluation": _serialize_catalog_eval_summary(entry) if is_allowed else None,
                     "quota_exceeded": (not is_allowed) and quota_exhausted,
                 }
             )
+
+        last_weekly_score = _read_weekly_digest_score(profile.id)
+        raw_health = compute_portfolio_health(valuation, catalog_entries, weekly_delta=None)
+        health = (
+            raw_health.model_copy(update={"weekly_delta": raw_health.score - last_weekly_score})
+            if raw_health is not None and last_weekly_score is not None
+            else raw_health
+        )
+        upcoming_earnings = compute_upcoming_earnings(
+            profile,
+            catalog_entries,
+            now=now_utc,
+            window_days=30,
+        )
 
         return {
             "profile_id": profile.id,
@@ -3644,6 +3888,8 @@ def create_app(
             "updated_at": profile.snapshot.updated_at.isoformat(),
             "positions": positions_out,
             "watchlist": watchlist_out,
+            "health": health.model_dump(mode="json") if health is not None else None,
+            "upcoming_earnings": [item.model_dump(mode="json") for item in upcoming_earnings],
         }
 
     def _evaluate_imported_symbol(

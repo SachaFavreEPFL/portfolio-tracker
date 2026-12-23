@@ -19,10 +19,13 @@ from portfolio_tracker.contracts import (
     AlertStateStore,
     CatalogEntry,
     MarketDataProvider,
+    PendingAlert,
+    PortfolioHealthSummary,
     PortfolioProfile,
     PortfolioSnapshot,
     StockAlert,
     StockData,
+    UpcomingEarning,
 )
 from portfolio_tracker.firestore_store import (
     CLOUD_RUN_SERVICE_ENV_VAR,
@@ -39,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 ALERTS_STATE_DIR_ENV_VAR = "PORTFOLIO_ALERTS_STATE_DIR"
 DEFAULT_ALERT_HISTORY_FILENAME = "history.json"
+DEFAULT_WEEKLY_DIGEST_FILENAME = "weekly_digest.json"
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -527,6 +531,127 @@ class JsonAlertStateStore(AlertStateStore):
             entries = self._load_unlocked(path)
         entries.sort(key=lambda item: item.triggered_at, reverse=True)
         return entries[:limit]
+
+    def _weekly_digest_path(self) -> Path:
+        return self._directory / DEFAULT_WEEKLY_DIGEST_FILENAME
+
+    def _load_weekly_digest_unlocked(self, path: Path) -> dict[str, dict[str, Any]]:
+        if not path.exists():
+            return {}
+        try:
+            raw = path.read_text(encoding="utf-8")
+            payload = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise JsonStoreError(
+                f"Impossible de lire l'état du digest hebdomadaire {path} : {exc}"
+            ) from exc
+        if not isinstance(payload, dict):
+            return {}
+        return {str(k): v for k, v in payload.items() if isinstance(v, dict)}
+
+    def get_weekly_digest_state(self, profile_id: str) -> tuple[int | None, datetime | None]:
+        """Retourne ``(last_weekly_score, last_weekly_score_at)`` pour un profil."""
+        path = self._weekly_digest_path()
+        with self._lock:
+            data = self._load_weekly_digest_unlocked(path)
+        entry = data.get(profile_id)
+        if not entry:
+            return None, None
+        raw_score = entry.get("last_weekly_score")
+        score = (
+            raw_score
+            if isinstance(raw_score, int) and not isinstance(raw_score, bool)
+            else None
+        )
+        raw_at = entry.get("last_weekly_score_at")
+        score_at: datetime | None = None
+        if isinstance(raw_at, str):
+            try:
+                score_at = _to_utc(datetime.fromisoformat(raw_at))
+            except ValueError:
+                score_at = None
+        return score, score_at
+
+    def save_weekly_digest_state(
+        self,
+        profile_id: str,
+        score: int | None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Persiste le score hebdomadaire et sa date pour un profil."""
+        timestamp = _to_utc(now) if now is not None else datetime.now(UTC)
+        path = self._weekly_digest_path()
+        with self._lock:
+            data = self._load_weekly_digest_unlocked(path)
+            data[profile_id] = {
+                "last_weekly_score": score,
+                "last_weekly_score_at": timestamp.isoformat(),
+            }
+            serialized = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            tmp_path: str | None = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(
+                    dir=path.parent,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(serialized)
+                os.replace(tmp_path, path)
+                tmp_path = None
+            except OSError as exc:
+                raise JsonStoreError(
+                    f"Impossible d'enregistrer l'état du digest hebdomadaire {path} : {exc}"
+                ) from exc
+            finally:
+                if tmp_path is not None and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+
+def build_weekly_digest_payload(
+    *,
+    health: PortfolioHealthSummary | None,
+    upcoming_earnings_7d: Sequence[UpcomingEarning],
+    recent_alerts: Sequence[AlertHistoryEntry | PendingAlert],
+    max_alerts_in_body: int = 3,
+) -> tuple[str, str]:
+    """Construit le titre et le corps courts d'une notification Web Push de digest hebdomadaire."""
+    if health is not None:
+        if health.weekly_delta is not None:
+            title = f"Bilan hebdo · Santé {health.score}/100 ({health.weekly_delta:+d})"
+        else:
+            title = f"Bilan hebdo · Santé {health.score}/100"
+    else:
+        title = "Bilan hebdo"
+
+    body_parts: list[str] = []
+    if upcoming_earnings_7d:
+        earnings_labels = [
+            f"{item.symbol} ({'Aujourd\'hui' if item.days_until == 0 else f'J-{item.days_until}'})"
+            for item in upcoming_earnings_7d[:5]
+        ]
+        suffix = "…" if len(upcoming_earnings_7d) > 5 else ""
+        body_parts.append(f"Résultats : {', '.join(earnings_labels)}{suffix}")
+
+    if recent_alerts:
+        alert_labels = [f"{item.symbol} ({item.title})" for item in recent_alerts[:max_alerts_in_body]]
+        extra_count = len(recent_alerts) - max_alerts_in_body
+        extra_suffix = f" (+{extra_count} autre{'s' if extra_count > 1 else ''})" if extra_count > 0 else ""
+        body_parts.append(f"Alertes : {', '.join(alert_labels)}{extra_suffix}")
+
+    total_points = len(upcoming_earnings_7d) + len(recent_alerts)
+    if total_points > 0:
+        cta = f"Voir les {total_points} point{'s' if total_points > 1 else ''} à vérifier"
+    else:
+        cta = "Tout est calme cette semaine."
+    body_parts.append(cta)
+
+    return title, " · ".join(body_parts)
 
 
 def create_alert_state_store(

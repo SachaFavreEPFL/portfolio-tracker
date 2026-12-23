@@ -2,13 +2,14 @@ import json
 import math
 import os
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
 from portfolio_tracker.contracts import (
+    CatalogEntry,
     EvaluationBreakdown,
     MarketDataProvider,
     PortfolioPosition,
@@ -26,6 +27,8 @@ from portfolio_tracker.json_store import (
 )
 from portfolio_tracker.portfolio_math import (
     PortfolioMathError,
+    compute_portfolio_health,
+    compute_upcoming_earnings,
     valuate_portfolio,
     valuate_snapshot,
 )
@@ -1297,4 +1300,125 @@ def test_valuate_snapshot_ignores_watchlist_currency_and_fx() -> None:
     by_symbol = {line.symbol: line for line in valuation.lines}
     assert by_symbol["AAPL"].market_value == 200.0
     assert by_symbol["MC.PA"].market_value == 0.0
+
+
+def test_compute_portfolio_health_weighted_partial_coverage_and_counts() -> None:
+    now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    profile = PortfolioProfile(
+        id="p1",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance",
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            cash=100.0,
+            positions=[
+                PortfolioPosition(symbol="AAPL", shares=1.0),  # 100, score 80 (ACHAT)
+                PortfolioPosition(symbol="MSFT", shares=3.0),  # 300, score 60 (CONSERVER)
+                PortfolioPosition(symbol="IBM", shares=1.0),   # 100, score 30 (VENDRE)
+                PortfolioPosition(symbol="UNEV", shares=5.0),  # 500, non évalué
+                PortfolioPosition(symbol="WATCH", shares=0.0), # watchlist ignorée
+            ],
+        ),
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "AAPL": _make_stock("AAPL", 100.0, currency="EUR"),
+            "MSFT": _make_stock("MSFT", 100.0, currency="EUR"),
+            "IBM": _make_stock("IBM", 100.0, currency="EUR"),
+            "UNEV": _make_stock("UNEV", 100.0, currency="EUR"),
+            "WATCH": _make_stock("WATCH", 100.0, currency="EUR"),
+        }
+    )
+    valuation = valuate_portfolio(profile, provider)
+
+    def _entry(sym: str, score: int | None, verdict: str = "CONSERVER") -> CatalogEntry:
+        evaluation = (
+            StockEvaluation(
+                symbol=sym,
+                verdict=verdict,  # type: ignore[arg-type]
+                score=score,
+                comment="OK",
+                summary="Résumé",
+                strengths=["S"],
+                risks=["R"],
+                model="m",
+            )
+            if score is not None
+            else None
+        )
+        return CatalogEntry(
+            symbol=sym,
+            stock=_make_stock(sym, 100.0, currency="EUR"),
+            evaluation=evaluation,
+            updated_at=now,
+        )
+
+    entries: dict[str, CatalogEntry | None] = {
+        "AAPL": _entry("AAPL", 80, "ACHAT"),
+        "MSFT": _entry("MSFT", 60, "CONSERVER"),
+        "IBM": _entry("IBM", 30, "VENDRE"),
+        "UNEV": _entry("UNEV", None),
+        "WATCH": _entry("WATCH", 95, "ACHAT"),
+    }
+
+    health = compute_portfolio_health(valuation, entries, weekly_delta=2)
+    assert health is not None
+    # (100*80 + 300*60 + 100*30) / 500 = 29000 / 500 = 58
+    assert health.score == 58
+    assert health.weekly_delta == 2
+    assert health.evaluated_weight_pct == pytest.approx(50.0)
+    assert health.buy_count == 1
+    assert health.hold_count == 1
+    assert health.sell_count == 1
+
+    assert compute_portfolio_health(None, entries) is None
+    assert compute_portfolio_health(valuation, {"UNEV": _entry("UNEV", None)}) is None
+
+
+def test_compute_upcoming_earnings_filters_and_sorts() -> None:
+    now = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+    profile = PortfolioProfile(
+        id="p1",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance",
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            positions=[
+                PortfolioPosition(symbol="MSFT", shares=2.0),
+                PortfolioPosition(symbol="AAPL", shares=0.0),
+                PortfolioPosition(symbol="PAST", shares=1.0),
+                PortfolioPosition(symbol="LATE", shares=1.0),
+                PortfolioPosition(symbol="NONE", shares=1.0),
+            ],
+        ),
+    )
+
+    def _entry_with_date(sym: str, dt: datetime | None) -> CatalogEntry:
+        return CatalogEntry(
+            symbol=sym,
+            stock=StockData(
+                symbol=sym,
+                name=f"{sym} Corp",
+                currency="USD",
+                price=100.0,
+                earnings_date=dt,
+            ),
+            updated_at=now,
+        )
+
+    entries: dict[str, CatalogEntry | None] = {
+        "MSFT": _entry_with_date("MSFT", now + timedelta(days=5)),
+        "AAPL": _entry_with_date("AAPL", now + timedelta(days=5)),
+        "PAST": _entry_with_date("PAST", now - timedelta(days=1)),
+        "LATE": _entry_with_date("LATE", now + timedelta(days=31)),
+        "NONE": _entry_with_date("NONE", None),
+    }
+
+    upcoming = compute_upcoming_earnings(profile, entries, now=now, window_days=30)
+    assert [(item.symbol, item.is_held, item.days_until) for item in upcoming] == [
+        ("AAPL", False, 5),
+        ("MSFT", True, 5),
+    ]
 

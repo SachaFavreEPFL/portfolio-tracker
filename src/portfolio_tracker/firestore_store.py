@@ -1266,6 +1266,75 @@ class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
         entries.sort(key=lambda item: item.triggered_at, reverse=True)
         return entries[:limit]
 
+    def _weekly_digest_doc_id(self, profile_id: str) -> str:
+        return f"weekly_digest_{_validate_profile_id(profile_id)}"
+
+    def get_weekly_digest_state(self, profile_id: str) -> tuple[int | None, datetime | None]:
+        """Retourne ``(last_weekly_score, last_weekly_score_at)`` depuis `alert_states`."""
+        doc_ref = self._collection().document(self._weekly_digest_doc_id(profile_id))
+        try:
+            snapshot = _call_with_timeout(doc_ref.get)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture du digest '{profile_id}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire l'état du digest '{profile_id}' : {exc}"
+            ) from exc
+        if not getattr(snapshot, "exists", False):
+            return None, None
+        raw = snapshot.to_dict()
+        if not isinstance(raw, Mapping):
+            return None, None
+        raw_score = raw.get("last_weekly_score")
+        score = (
+            raw_score
+            if isinstance(raw_score, int) and not isinstance(raw_score, bool)
+            else None
+        )
+        raw_at = raw.get("last_weekly_score_at")
+        score_at: datetime | None = None
+        if isinstance(raw_at, datetime):
+            score_at = _to_utc(raw_at)
+        elif isinstance(raw_at, str):
+            try:
+                score_at = _to_utc(datetime.fromisoformat(raw_at))
+            except ValueError:
+                score_at = None
+        return score, score_at
+
+    def save_weekly_digest_state(
+        self,
+        profile_id: str,
+        score: int | None,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Enregistre le dernier score hebdomadaire dans `alert_states`."""
+        timestamp = _to_utc(now) if now is not None else datetime.now(UTC)
+        doc_id = self._weekly_digest_doc_id(profile_id)
+        doc_ref = self._collection().document(doc_id)
+        payload = {
+            "profile_id": _validate_profile_id(profile_id),
+            "last_weekly_score": score,
+            "last_weekly_score_at": timestamp,
+        }
+        try:
+            _call_with_timeout(doc_ref.set, payload)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de l'écriture dans alert_states/{doc_id} : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'enregistrer dans alert_states/{doc_id} : {exc}"
+            ) from exc
+
 
 class AlertInboxStore(Protocol):
     """Contrat de lecture/écriture des alertes non lues d'un profil."""

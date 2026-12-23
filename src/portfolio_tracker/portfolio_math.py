@@ -1,11 +1,16 @@
 import math
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 
 from portfolio_tracker.contracts import (
     AllocationLine,
+    CatalogEntry,
     MarketDataProvider,
+    PortfolioHealthSummary,
     PortfolioProfile,
     PortfolioSnapshot,
     PortfolioValuation,
+    UpcomingEarning,
 )
 
 
@@ -242,3 +247,105 @@ def valuate_portfolio(
         base_currency=profile.base_currency,
         fx_rates=fx_rates,
     )
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def compute_portfolio_health(
+    valuation: PortfolioValuation | None,
+    catalog_entries: Mapping[str, CatalogEntry | None],
+    *,
+    weekly_delta: int | None = None,
+) -> PortfolioHealthSummary | None:
+    """Calcule la note de santé globale pondérée par la valeur des positions détenues évaluées."""
+    if valuation is None or not valuation.lines:
+        return None
+
+    weighted_score_sum = 0.0
+    evaluated_value_sum = 0.0
+    held_value_sum = 0.0
+    buy_count = 0
+    hold_count = 0
+    sell_count = 0
+
+    for line in valuation.lines:
+        if line.shares <= 0 or not math.isfinite(line.market_value) or line.market_value <= 0:
+            continue
+        held_value_sum += line.market_value
+        sym = line.symbol.strip().upper()
+        entry = catalog_entries.get(sym)
+        if entry is None or entry.evaluation is None:
+            continue
+        score = entry.evaluation.score
+        if not (0 <= score <= 100):
+            continue
+        weighted_score_sum += line.market_value * score
+        evaluated_value_sum += line.market_value
+        if entry.evaluation.verdict == "ACHAT":
+            buy_count += 1
+        elif entry.evaluation.verdict == "CONSERVER":
+            hold_count += 1
+        elif entry.evaluation.verdict == "VENDRE":
+            sell_count += 1
+
+    if evaluated_value_sum <= 0 or held_value_sum <= 0:
+        return None
+
+    raw_score = round(weighted_score_sum / evaluated_value_sum)
+    clamped_score = max(0, min(100, int(raw_score)))
+    evaluated_weight_pct = round(
+        max(0.0, min(100.0, (evaluated_value_sum / held_value_sum) * 100.0)),
+        1,
+    )
+    return PortfolioHealthSummary(
+        score=clamped_score,
+        weekly_delta=weekly_delta,
+        evaluated_weight_pct=evaluated_weight_pct,
+        buy_count=buy_count,
+        hold_count=hold_count,
+        sell_count=sell_count,
+    )
+
+
+def compute_upcoming_earnings(
+    profile: PortfolioProfile,
+    catalog_entries: Mapping[str, CatalogEntry | None],
+    *,
+    now: datetime | None = None,
+    window_days: int = 30,
+) -> list[UpcomingEarning]:
+    """Retourne les publications de résultats à venir (détenues + watchlist) triées par échéance."""
+    now_utc = _to_utc(now) if now is not None else datetime.now(UTC)
+    horizon_utc = now_utc + timedelta(days=window_days)
+    items: list[UpcomingEarning] = []
+    seen: set[str] = set()
+
+    for pos in profile.snapshot.positions:
+        sym = pos.symbol.strip().upper()
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        entry = catalog_entries.get(sym)
+        if entry is None or entry.stock.earnings_date is None:
+            continue
+        earnings_utc = _to_utc(entry.stock.earnings_date)
+        if not (now_utc <= earnings_utc <= horizon_utc):
+            continue
+        raw_days = (earnings_utc.date() - now_utc.date()).days
+        days_until = max(0, min(window_days, raw_days))
+        items.append(
+            UpcomingEarning(
+                symbol=sym,
+                name=entry.stock.name or sym,
+                is_held=pos.shares > 0,
+                earnings_date=earnings_utc.isoformat(),
+                days_until=days_until,
+            )
+        )
+
+    items.sort(key=lambda item: (item.days_until, item.symbol))
+    return items

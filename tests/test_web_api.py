@@ -4925,5 +4925,301 @@ def test_api_alerts_test_and_push_subscribe_rate_limits(
     assert "Retry-After" in rate_limited_sub.headers
 
 
+def test_api_portfolio_exposes_health_upcoming_earnings_and_watchlist_52w(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portfolio_tracker.alerts import JsonAlertStateStore
+
+    now = datetime.now(UTC)
+    alice = PortfolioProfile(
+        id="alice",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance",
+        base_currency="EUR",
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            cash=100.0,
+            positions=[
+                PortfolioPosition(symbol="AAPL", shares=2.0),
+                PortfolioPosition(symbol="MSFT", shares=0.0),
+            ],
+        ),
+    )
+    catalog = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(
+                symbol="AAPL",
+                name="Apple Inc.",
+                currency="EUR",
+                price=100.0,
+                earnings_date=now + timedelta(days=3),
+            ),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=80,
+                comment="Solide.",
+                summary="Résumé.",
+                strengths=["Marges"],
+                risks=["Cycle"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+        )
+    )
+    catalog.save_entry(
+        CatalogEntry(
+            symbol="MSFT",
+            stock=StockData(
+                symbol="MSFT",
+                name="Microsoft Corp.",
+                currency="EUR",
+                price=200.0,
+                fifty_two_week_low=180.0,
+                fifty_two_week_high=300.0,
+                earnings_date=now + timedelta(days=12),
+            ),
+            evaluation=StockEvaluation(
+                symbol="MSFT",
+                verdict="ACHAT",
+                score=75,
+                comment="Solide.",
+                summary="Résumé.",
+                strengths=["Cloud"],
+                risks=["Valorisation"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+        )
+    )
+    alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
+    alert_store.save_weekly_digest_state("alice", 76, now=now - timedelta(days=7))
+
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[alice])),
+        catalog_store=catalog,
+        alert_state_store=alert_store,
+        market_data=_FakeMarketDataProvider({}),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/portfolio")
+    assert resp.status_code == 200
+    body = resp.json()
+
+    assert body["health"] == {
+        "score": 80,
+        "weekly_delta": 4,
+        "evaluated_weight_pct": 100.0,
+        "buy_count": 1,
+        "hold_count": 0,
+        "sell_count": 0,
+    }
+    assert len(body["upcoming_earnings"]) == 2
+    assert [e["symbol"] for e in body["upcoming_earnings"]] == ["AAPL", "MSFT"]
+    assert body["upcoming_earnings"][0]["is_held"] is True
+    assert body["upcoming_earnings"][1]["is_held"] is False
+
+    assert len(body["watchlist"]) == 1
+    assert body["watchlist"][0]["fifty_two_week_low"] == 180.0
+    assert body["watchlist"][0]["fifty_two_week_high"] == 300.0
+
+
+def test_weekly_digest_job_auth_push_and_state_update(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from portfolio_tracker.alerts import JsonAlertStateStore
+    from portfolio_tracker.contracts import (
+        AlertSettings,
+        PushSubscriptionKeys,
+        PushSubscriptionRecord,
+    )
+    from portfolio_tracker.web_push import InMemoryPushSubscriptionStore
+
+    now = datetime.now(UTC)
+    alice = PortfolioProfile(
+        id="alice",
+        name="Alice",
+        email="alice@example.com",
+        strategy="Croissance",
+        base_currency="EUR",
+        alerts=AlertSettings(weekly_digest_enabled=True),
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            cash=0.0,
+            positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+        ),
+    )
+    bob = PortfolioProfile(
+        id="bob",
+        name="Bob",
+        email="bob@example.com",
+        strategy="Valeur",
+        base_currency="EUR",
+        alerts=AlertSettings(weekly_digest_enabled=False),
+        snapshot=PortfolioSnapshot(
+            updated_at=now,
+            cash=0.0,
+            positions=[PortfolioPosition(symbol="AAPL", shares=1.0)],
+        ),
+    )
+    catalog = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", currency="EUR", price=100.0),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=74,
+                comment="OK",
+                summary="Résumé",
+                strengths=["S"],
+                risks=["R"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+        )
+    )
+    alert_store = JsonAlertStateStore(directory=tmp_path / "alerts")
+    push_store = InMemoryPushSubscriptionStore()
+    push_store.upsert(
+        "alice",
+        PushSubscriptionRecord(
+            id="sub-alice",
+            endpoint="https://fcm.googleapis.com/fcm/send/alice-1",
+            keys=PushSubscriptionKeys(p256dh="p256dh-a", auth="auth-a"),
+        ),
+    )
+    push_store.upsert(
+        "bob",
+        PushSubscriptionRecord(
+            id="sub-bob",
+            endpoint="https://fcm.googleapis.com/fcm/send/bob-1",
+            keys=PushSubscriptionKeys(p256dh="p256dh-b", auth="auth-b"),
+        ),
+    )
+
+    sent_calls: list[dict[str, object]] = []
+
+    def _fake_sender(**kwargs: object) -> None:
+        sent_calls.append(kwargs)
+
+    monkeypatch.setenv("VAPID_PUBLIC_KEY", "pub-key")
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "priv-key")
+    monkeypatch.setenv("VAPID_SUBJECT", "mailto:ops@example.com")
+    monkeypatch.setenv("CATALOG_REFRESH_OIDC_AUDIENCE", "https://api.example.com")
+    monkeypatch.setenv("MONTHLY_JOB_OIDC_EMAIL", "scheduler@example.iam.gserviceaccount.com")
+
+    def _fake_oidc(token: str, audience: str) -> dict[str, object]:
+        assert audience == "https://api.example.com"
+        if token != "valid-oidc":
+            raise ValueError("bad token")
+        return {
+            "iss": "https://accounts.google.com",
+            "email": "scheduler@example.iam.gserviceaccount.com",
+            "email_verified": True,
+        }
+
+    app = create_app(
+        store=_FakePortfolioStore(PreferencesConfig(profiles=[alice, bob])),
+        catalog_store=catalog,
+        alert_state_store=alert_store,
+        push_subscription_store=push_store,
+        push_sender=_fake_sender,
+        oidc_verifier=_fake_oidc,
+    )
+    client = TestClient(app)
+
+    # Sans OIDC -> 403
+    assert client.post("/jobs/weekly-digest").status_code == 403
+
+    # Premier envoi calme : toujours envoyé à Alice, ignoré pour Bob
+    resp1 = client.post(
+        "/jobs/weekly-digest",
+        headers={"Authorization": "Bearer valid-oidc"},
+    )
+    assert resp1.status_code == 200
+    assert resp1.json() == {
+        "status": "ok",
+        "profiles_checked": 2,
+        "profiles_sent": 1,
+        "push_sent": 1,
+        "push_removed": 0,
+        "skipped_disabled": 1,
+        "skipped_no_subscription": 0,
+    }
+    assert len(sent_calls) == 1
+    payload1 = json.loads(str(sent_calls[0]["data"]))
+    assert payload1["title"] == "Bilan hebdo · Santé 74/100"
+    assert payload1["body"] == "Tout est calme cette semaine."
+    assert payload1["url"] == "/"
+    assert "quota" not in payload1["body"].lower()
+    assert alert_store.get_weekly_digest_state("alice")[0] == 74
+    assert alert_store.get_weekly_digest_state("bob") == (None, None)
+
+    # Deuxième envoi après baisse du score à 70 -> delta -4
+    catalog.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", currency="EUR", price=100.0),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=70,
+                comment="OK",
+                summary="Résumé",
+                strengths=["S"],
+                risks=["R"],
+                model="gemini-test",
+            ),
+            updated_at=now,
+        )
+    )
+    resp2 = client.post(
+        "/jobs/weekly-digest",
+        headers={"Authorization": "Bearer valid-oidc"},
+    )
+    assert resp2.status_code == 200
+    payload2 = json.loads(str(sent_calls[1]["data"]))
+    assert payload2["title"] == "Bilan hebdo · Santé 70/100 (-4)"
+    assert alert_store.get_weekly_digest_state("alice")[0] == 70
+
+
+def test_api_profile_alerts_patch_weekly_digest_enabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = _make_profile()
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=JsonCatalogStore(directory=tmp_path / "catalog"),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.patch("/api/profile/alerts", json={"weekly_digest_enabled": False})
+    assert resp.status_code == 200
+    assert resp.json()["weekly_digest_enabled"] is False
+
+
+
 
 

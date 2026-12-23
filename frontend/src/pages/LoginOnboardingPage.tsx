@@ -589,6 +589,18 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
           />
         </label>
 
+        <label className="flex items-center justify-between text-sm">
+          <span>Digest hebdomadaire (lundi 8h)</span>
+          <input
+            type="checkbox"
+            checked={alerts.weekly_digest_enabled ?? true}
+            onChange={(e) =>
+              setAlerts({ ...alerts, weekly_digest_enabled: e.target.checked })
+            }
+            className="h-4 w-4 accent-[#6366F1]"
+          />
+        </label>
+
         <div>
           <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
             Chute de score min. (/100)

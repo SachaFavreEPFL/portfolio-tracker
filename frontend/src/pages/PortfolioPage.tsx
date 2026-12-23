@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Bell,
+  CalendarDays,
   Check,
   CheckCheck,
   Eye,
@@ -13,7 +15,13 @@ import { ApiError, api } from '../api/client';
 import { AllocationChart } from '../components/AllocationChart';
 import { ImportPortfolioModal } from '../components/ImportPortfolioModal';
 import { VerdictBadge } from '../components/VerdictBadge';
-import type { PortfolioResponse, ProfileOut, UnreadAlert } from '../types/api';
+import type {
+  PortfolioResponse,
+  ProfileOut,
+  UnreadAlert,
+  UpcomingEarning,
+} from '../types/api';
+import { buildHeldSectors, computeWatchlistSignals } from '../utils/watchlistSignals';
 
 interface PortfolioPageProps {
   profile: ProfileOut;
@@ -56,6 +64,48 @@ function formatMoney(value: number, currency: string | null): string {
   } catch {
     return `${value.toFixed(2)} ${code}`;
   }
+}
+
+function formatShortDateFr(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return isoString;
+  }
+  return date.toLocaleDateString('fr-FR', {
+    day: 'numeric',
+    month: 'short',
+  });
+}
+
+function formatCountdown(daysUntil: number): string {
+  if (daysUntil <= 0) return "Aujourd'hui";
+  return `J-${daysUntil}`;
+}
+
+function getHealthScoreTone(score: number): {
+  text: string;
+  bar: string;
+  badge: string;
+} {
+  if (score >= 70) {
+    return {
+      text: 'text-[#10B981]',
+      bar: 'bg-[#10B981]',
+      badge: 'bg-[#10B981]/15 text-[#10B981] border-[#10B981]/25',
+    };
+  }
+  if (score >= 45) {
+    return {
+      text: 'text-[#F59E0B]',
+      bar: 'bg-[#F59E0B]',
+      badge: 'bg-[#F59E0B]/15 text-[#F59E0B] border-[#F59E0B]/25',
+    };
+  }
+  return {
+    text: 'text-[#EF4444]',
+    bar: 'bg-[#EF4444]',
+    badge: 'bg-[#EF4444]/15 text-[#EF4444] border-[#EF4444]/25',
+  };
 }
 
 export const PortfolioPage: React.FC<PortfolioPageProps> = ({
@@ -211,6 +261,21 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     ? watchlistItems
     : watchlistItems.slice(0, WATCHLIST_INITIAL_LIMIT);
   const hiddenWatchlistCount = Math.max(0, watchlistItems.length - WATCHLIST_INITIAL_LIMIT);
+
+  const health = portfolio?.health ?? null;
+  const upcomingEarnings = portfolio?.upcoming_earnings ?? [];
+  const earningsBySymbol = useMemo(() => {
+    const map = new Map<string, UpcomingEarning>();
+    for (const item of upcomingEarnings) {
+      map.set(item.symbol.trim().toUpperCase(), item);
+    }
+    return map;
+  }, [upcomingEarnings]);
+
+  const heldSectors = useMemo(
+    () => buildHeldSectors(portfolio?.positions ?? []),
+    [portfolio?.positions],
+  );
 
   return (
     <div className="space-y-6">
@@ -378,6 +443,152 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         />
       )}
 
+      {/* Score de santé global (Spec 34) */}
+      {health && (() => {
+        const tone = getHealthScoreTone(health.score);
+        const clampedScore = Math.max(0, Math.min(100, Math.round(health.score)));
+        const delta = health.weekly_delta;
+        const deltaLabel =
+          delta === null
+            ? null
+            : delta > 0
+              ? `+${delta}\u00a0pt${delta > 1 ? 's' : ''}`
+              : delta < 0
+                ? `${delta}\u00a0pt${delta < -1 ? 's' : ''}`
+                : '0\u00a0pt';
+        const deltaClass =
+          delta === null
+            ? ''
+            : delta > 0
+              ? 'bg-[#10B981]/15 text-[#10B981]'
+              : delta < 0
+                ? 'bg-[#EF4444]/15 text-[#EF4444]'
+                : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-[#94A3B8]';
+        return (
+          <section
+            aria-label="Score de santé du portefeuille"
+            className="card-surface px-4 py-3.5 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className={`w-4 h-4 ${tone.text}`} />
+                <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                  Santé globale
+                </h2>
+              </div>
+              <div className="flex items-center gap-2 tabular-nums">
+                <span className={`text-lg font-bold leading-none ${tone.text}`}>
+                  {clampedScore}
+                  <span className="text-xs font-medium text-slate-500 dark:text-[#94A3B8]">
+                    /100
+                  </span>
+                </span>
+                {deltaLabel !== null && (
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${deltaClass}`}
+                    title="Variation par rapport au dernier bilan hebdomadaire"
+                  >
+                    {deltaLabel}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${tone.bar}`}
+                style={{ width: `${clampedScore}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#10B981]/10 text-[#10B981] font-medium">
+                  Achat : {health.buy_count}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F59E0B]/10 text-[#F59E0B] font-medium">
+                  Conserver : {health.hold_count}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EF4444]/10 text-[#EF4444] font-medium">
+                  Vendre : {health.sell_count}
+                </span>
+              </div>
+              {health.evaluated_weight_pct < 100 && (
+                <span className="text-[11px] text-slate-500 dark:text-[#94A3B8] tabular-nums">
+                  Couverture : {WEIGHT_PCT_FORMATTER.format(health.evaluated_weight_pct)}&nbsp;% du
+                  portefeuille évalué
+                </span>
+              )}
+            </div>
+          </section>
+        );
+      })()}
+
+      {/* Prochains résultats 30j (Spec 34) */}
+      {upcomingEarnings.length > 0 && (
+        <section
+          aria-label="Prochains résultats sur 30 jours"
+          className="card-surface overflow-hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 dark:border-white/[0.08]">
+            <div className="flex items-center gap-2">
+              <CalendarDays className="w-4 h-4 text-[#F59E0B]" />
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                Prochains résultats (30j)
+              </h2>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
+              Réévaluation IA auto après publication
+            </span>
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
+            {upcomingEarnings.map((earning) => {
+              const isImminent = earning.days_until >= 0 && earning.days_until <= 7;
+              return (
+                <button
+                  key={`${earning.symbol}-${earning.earnings_date}`}
+                  type="button"
+                  onClick={() => onSelectSymbol(earning.symbol)}
+                  className="w-full text-left px-4 py-2 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-bold text-sm shrink-0">{earning.symbol}</span>
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                        earning.is_held
+                          ? 'bg-[#6366F1]/15 text-[#6366F1]'
+                          : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-[#94A3B8]'
+                      }`}
+                    >
+                      {earning.is_held ? 'Détenue' : 'Suivie'}
+                    </span>
+                    {earning.name && earning.name !== earning.symbol && (
+                      <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
+                        {earning.name}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                    <span className="text-xs text-slate-500 dark:text-[#94A3B8]">
+                      {formatShortDateFr(earning.earnings_date)}
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        isImminent
+                          ? 'bg-[#F59E0B]/15 text-[#F59E0B]'
+                          : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-[#94A3B8]'
+                      }`}
+                    >
+                      {formatCountdown(earning.days_until)}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Positions détenues */}
       <section className="card-surface overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b border-slate-200 dark:border-white/[0.08]">
@@ -446,6 +657,9 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 const overweight =
                   pos.exceeds_max_weight ||
                   (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
+                const upcoming = earningsBySymbol.get(pos.symbol.trim().toUpperCase());
+                const showEarningsBadge =
+                  upcoming !== undefined && upcoming.days_until >= 0 && upcoming.days_until <= 7;
                 return (
                   <button
                     key={pos.symbol}
@@ -454,7 +668,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                     className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-bold text-sm leading-tight">{pos.symbol}</span>
                         {pos.quote_type === 'ETF' && (
                           <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
@@ -470,6 +684,16 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#EF4444]/15 text-[#EF4444] shrink-0">
                             <AlertTriangle className="w-3 h-3" />
                             &gt; {profile.max_position_pct}%
+                          </span>
+                        )}
+                        {showEarningsBadge && upcoming && (
+                          <span
+                            title="Réévaluation IA auto après publication"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/25 shrink-0 tabular-nums"
+                          >
+                            {upcoming.days_until === 0
+                              ? "Résultats aujourd'hui"
+                              : `Résultats J-${upcoming.days_until}`}
                           </span>
                         )}
                       </div>
@@ -543,38 +767,74 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         ) : (
           <>
             <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
-              {visibleWatchlist.map((item) => (
-                <button
-                  key={item.symbol}
-                  type="button"
-                  onClick={() => onSelectSymbol(item.symbol)}
-                  className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-bold text-sm leading-tight">{item.symbol}</span>
-                      {item.quote_type === 'ETF' && (
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
-                          ETF
-                        </span>
-                      )}
-                      {item.name && (
-                        <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
-                          {item.name}
-                        </span>
-                      )}
+              {visibleWatchlist.map((item) => {
+                const upcoming = earningsBySymbol.get(item.symbol.trim().toUpperCase());
+                const showEarningsBadge =
+                  upcoming !== undefined && upcoming.days_until >= 0 && upcoming.days_until <= 7;
+                const signals = computeWatchlistSignals(item, heldSectors);
+                return (
+                  <button
+                    key={item.symbol}
+                    type="button"
+                    onClick={() => onSelectSymbol(item.symbol)}
+                    className="w-full text-left px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-sm leading-tight">{item.symbol}</span>
+                        {item.quote_type === 'ETF' && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0">
+                            ETF
+                          </span>
+                        )}
+                        {item.name && (
+                          <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
+                            {item.name}
+                          </span>
+                        )}
+                        {signals.entryPoint && (
+                          <span
+                            title={signals.entryPoint.tooltip}
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/25 shrink-0"
+                          >
+                            Point d&apos;entrée
+                          </span>
+                        )}
+                        {signals.diversifies && (
+                          <span
+                            title={
+                              item.sector
+                                ? `Secteur absent du portefeuille (${item.sector})`
+                                : 'Secteur absent du portefeuille'
+                            }
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#6366F1]/15 text-[#6366F1] border border-[#6366F1]/25 shrink-0"
+                          >
+                            Diversifie
+                          </span>
+                        )}
+                        {showEarningsBadge && upcoming && (
+                          <span
+                            title="Réévaluation IA auto après publication"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#F59E0B]/15 text-[#F59E0B] border border-[#F59E0B]/25 shrink-0 tabular-nums"
+                          >
+                            {upcoming.days_until === 0
+                              ? "Résultats aujourd'hui"
+                              : `Résultats J-${upcoming.days_until}`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5 leading-tight">
+                        Cours {item.price != null ? formatMoney(item.price, item.currency ?? currency) : '—'}
+                        {item.sector ? ` · ${item.sector}` : ''}
+                      </div>
                     </div>
-                    <div className="text-xs text-slate-500 dark:text-[#94A3B8] tabular-nums mt-0.5 leading-tight">
-                      Cours {item.price != null ? formatMoney(item.price, item.currency ?? currency) : '—'}
-                      {item.sector ? ` · ${item.sector}` : ''}
-                    </div>
-                  </div>
-                  <VerdictBadge
-                    verdict={item.evaluation?.verdict}
-                    score={item.evaluation?.score}
-                  />
-                </button>
-              ))}
+                    <VerdictBadge
+                      verdict={item.evaluation?.verdict}
+                      score={item.evaluation?.score}
+                    />
+                  </button>
+                );
+              })}
             </div>
 
             {watchlistItems.length > WATCHLIST_INITIAL_LIMIT && (

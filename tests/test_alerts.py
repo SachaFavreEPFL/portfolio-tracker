@@ -9,19 +9,23 @@ import pytest
 
 from portfolio_tracker.alerts import (
     JsonAlertStateStore,
+    build_weekly_digest_payload,
     compute_profile_weights,
     create_alert_state_store,
     evaluate_profile_alerts,
 )
 from portfolio_tracker.contracts import (
+    AlertHistoryEntry,
     AlertSettings,
     CatalogEntry,
+    PortfolioHealthSummary,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
     StockAlert,
     StockData,
     StockEvaluation,
+    UpcomingEarning,
     Verdict,
 )
 
@@ -680,3 +684,88 @@ def test_compute_profile_weights_returns_empty_on_missing_currency_with_known_cu
         update={"stock": noc_base.stock.model_copy(update={"currency": None})}
     )
     assert compute_profile_weights(profile, {"MC.PA": mc_entry, "NOCURR": noc_entry}) == {}
+
+
+def test_alert_settings_weekly_digest_default_true() -> None:
+    assert AlertSettings().weekly_digest_enabled is True
+    assert AlertSettings.model_validate({"enabled": True}).weekly_digest_enabled is True
+    assert AlertSettings(weekly_digest_enabled=False).weekly_digest_enabled is False
+
+
+def test_build_weekly_digest_payload_active_and_calm_without_quota() -> None:
+    health = PortfolioHealthSummary(
+        score=74,
+        weekly_delta=2,
+        evaluated_weight_pct=100.0,
+        buy_count=3,
+        hold_count=1,
+        sell_count=0,
+    )
+    earnings = [
+        UpcomingEarning(
+            symbol="AAPL",
+            name="Apple",
+            is_held=True,
+            earnings_date="2026-12-25T16:00:00+00:00",
+            days_until=2,
+        ),
+        UpcomingEarning(
+            symbol="MSFT",
+            name="Microsoft",
+            is_held=False,
+            earnings_date="2026-12-23T20:00:00+00:00",
+            days_until=0,
+        ),
+    ]
+    alerts = [
+        AlertHistoryEntry(
+            id="a1",
+            symbol="NVDA",
+            kind="REBALANCE",
+            title="Position surpondérée",
+            detail="Détail",
+            triggered_at=datetime(2026, 12, 22, 8, 0, tzinfo=UTC),
+        )
+    ]
+
+    title, body = build_weekly_digest_payload(
+        health=health,
+        upcoming_earnings_7d=earnings,
+        recent_alerts=alerts,
+    )
+    assert title == "Bilan hebdo · Santé 74/100 (+2)"
+    assert "AAPL (J-2)" in body
+    assert "MSFT (Aujourd'hui)" in body
+    assert "NVDA (Position surpondérée)" in body
+    assert "Voir les 3 points à vérifier" in body
+    assert "quota" not in title.lower()
+    assert "quota" not in body.lower()
+
+    calm_title, calm_body = build_weekly_digest_payload(
+        health=health.model_copy(update={"weekly_delta": None}),
+        upcoming_earnings_7d=[],
+        recent_alerts=[],
+    )
+    assert calm_title == "Bilan hebdo · Santé 74/100"
+    assert calm_body == "Tout est calme cette semaine."
+    assert "quota" not in calm_body.lower()
+
+    empty_title, empty_body = build_weekly_digest_payload(
+        health=None,
+        upcoming_earnings_7d=[],
+        recent_alerts=[],
+    )
+    assert empty_title == "Bilan hebdo"
+    assert empty_body == "Tout est calme cette semaine."
+
+
+def test_json_alert_state_store_weekly_digest_state_roundtrip(tmp_path: Path) -> None:
+    store = JsonAlertStateStore(directory=tmp_path)
+    assert store.get_weekly_digest_state("alice") == (None, None)
+
+    ts = datetime(2026, 12, 23, 7, 0, tzinfo=UTC)
+    store.save_weekly_digest_state("alice", 72, now=ts)
+    score, score_at = store.get_weekly_digest_state("alice")
+    assert score == 72
+    assert score_at == ts
+    assert store.get_weekly_digest_state("bob") == (None, None)
