@@ -114,7 +114,7 @@ export const EtfDetailsCard: React.FC<EtfDetailsCardProps> = ({ details, currenc
               <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
                 Principales lignes (Top {holdings.length})
               </h4>
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-1 [scrollbar-width:thin] [scrollbar-color:rgba(148,163,184,0.45)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300/70 dark:[&::-webkit-scrollbar-thumb]:bg-white/15">
                 {holdings.map((holding, idx) => {
                   const barWidth = Math.max(
                     2,

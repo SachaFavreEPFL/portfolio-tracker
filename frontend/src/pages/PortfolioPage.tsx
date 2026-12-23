@@ -42,8 +42,8 @@ const WEIGHT_PCT_FORMATTER = new Intl.NumberFormat('fr-FR', {
   maximumFractionDigits: 1,
 });
 
-const POSITIONS_INITIAL_LIMIT = 8;
-const WATCHLIST_INITIAL_LIMIT = 5;
+const SCROLLABLE_LIST_CLASSES =
+  'overflow-y-auto [scrollbar-width:thin] [scrollbar-color:rgba(148,163,184,0.45)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300/70 dark:[&::-webkit-scrollbar-thumb]:bg-white/15';
 
 type PositionFilter = 'all' | 'stocks' | 'etf';
 type PositionSort = 'value' | 'name';
@@ -130,8 +130,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [positionFilter, setPositionFilter] = useState<PositionFilter>('all');
   const [positionSort, setPositionSort] = useState<PositionSort>('value');
-  const [showAllPositions, setShowAllPositions] = useState(false);
-  const [showAllWatchlist, setShowAllWatchlist] = useState(false);
   const alertsRequestSeqRef = useRef(0);
   const activeProfileIdRef = useRef(profile.id);
 
@@ -259,16 +257,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
     });
   }, [portfolio, positionFilter, positionSort]);
 
-  const visiblePositions = showAllPositions
-    ? filteredPositions
-    : filteredPositions.slice(0, POSITIONS_INITIAL_LIMIT);
-  const hiddenPositionsCount = Math.max(0, filteredPositions.length - POSITIONS_INITIAL_LIMIT);
-
   const watchlistItems = portfolio?.watchlist ?? [];
-  const visibleWatchlist = showAllWatchlist
-    ? watchlistItems
-    : watchlistItems.slice(0, WATCHLIST_INITIAL_LIMIT);
-  const hiddenWatchlistCount = Math.max(0, watchlistItems.length - WATCHLIST_INITIAL_LIMIT);
 
   const health = portfolio?.health ?? null;
   const upcomingEarnings = portfolio?.upcoming_earnings ?? [];
@@ -382,7 +371,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 >
                   {group.label} ({group.items.length})
                 </h3>
-                <div className="space-y-2">
+                <div className={`space-y-2 max-h-[280px] pr-1 ${SCROLLABLE_LIST_CLASSES}`}>
                   {group.items.map((alert) => (
                     <div
                       key={alert.id}
@@ -553,7 +542,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               Réévaluation IA auto après publication
             </span>
           </div>
-          <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
+          <div className={`divide-y divide-slate-200 dark:divide-white/[0.06] max-h-[280px] ${SCROLLABLE_LIST_CLASSES}`}>
             {upcomingEarnings.map((earning) => {
               const isImminent = earning.days_until >= 0 && earning.days_until <= 7;
               return (
@@ -667,9 +656,8 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               : 'Aucune action (hors ETF) détenue dans le portefeuille.'}
           </div>
         ) : (
-          <>
-            <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
-              {visiblePositions.map((pos) => {
+            <div className={`divide-y divide-slate-200 dark:divide-white/[0.06] max-h-[420px] sm:max-h-[480px] ${SCROLLABLE_LIST_CLASSES}`}>
+              {filteredPositions.map((pos) => {
                 const overweight =
                   pos.exceeds_max_weight ||
                   (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
@@ -770,21 +758,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 );
               })}
             </div>
-
-            {filteredPositions.length > POSITIONS_INITIAL_LIMIT && (
-              <div className="flex justify-center border-t border-slate-200 dark:border-white/[0.06] px-4 py-2.5">
-                <button
-                  type="button"
-                  onClick={() => setShowAllPositions((prev) => !prev)}
-                  className="px-3 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
-                >
-                  {showAllPositions
-                    ? 'Réduire'
-                    : `Afficher les ${hiddenPositionsCount} autres`}
-                </button>
-              </div>
-            )}
-          </>
         )}
       </section>
 
@@ -802,9 +775,8 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
             Aucune action suivie en watchlist.
           </div>
         ) : (
-          <>
-            <div className="divide-y divide-slate-200 dark:divide-white/[0.06]">
-              {visibleWatchlist.map((item) => {
+            <div className={`divide-y divide-slate-200 dark:divide-white/[0.06] max-h-[320px] sm:max-h-[360px] ${SCROLLABLE_LIST_CLASSES}`}>
+              {watchlistItems.map((item) => {
                 const upcoming = earningsBySymbol.get(item.symbol.trim().toUpperCase());
                 const showEarningsBadge =
                   upcoming !== undefined && upcoming.days_until >= 0 && upcoming.days_until <= 7;
@@ -874,21 +846,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 );
               })}
             </div>
-
-            {watchlistItems.length > WATCHLIST_INITIAL_LIMIT && (
-              <div className="flex justify-center border-t border-slate-200 dark:border-white/[0.06] px-4 py-2.5">
-                <button
-                  type="button"
-                  onClick={() => setShowAllWatchlist((prev) => !prev)}
-                  className="px-3 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
-                >
-                  {showAllWatchlist
-                    ? 'Réduire'
-                    : `Afficher les ${hiddenWatchlistCount} autres`}
-                </button>
-              </div>
-            )}
-          </>
         )}
       </section>
         </>
