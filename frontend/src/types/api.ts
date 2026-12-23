@@ -340,6 +340,15 @@ export interface TestAlertResponse {
   };
 }
 
+export interface QuotaStatus {
+  month: string;
+  limit: number;
+  used: number;
+  remaining: number;
+  reset_at: string;
+  symbols: string[];
+}
+
 export interface ImportCommitResponse {
   status: 'ok';
   mode: ImportMode;

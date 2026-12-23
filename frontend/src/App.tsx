@@ -1,12 +1,15 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, setOnUnauthorized } from './api/client';
+import { ActiveAiBanner, type ActiveAiTask } from './components/ActiveAiBanner';
 import { Navigation, type NavTab } from './components/Navigation';
 import { PortfolioPage } from './pages/PortfolioPage';
 import type {
   DiversificationSuggestions,
+  EvalResponse,
   PortfolioAdvice,
   PortfolioResponse,
   ProfileOut,
+  QuotaStatus,
 } from './types/api';
 
 const AdvisorySettingsPage = lazy(() =>
@@ -95,6 +98,12 @@ export const App: React.FC = () => {
   const [portfolio, setPortfolio] = useState<PortfolioResponse | null>(null);
   const [portfolioLoading, setPortfolioLoading] = useState(false);
   const [portfolioError, setPortfolioError] = useState<string | null>(null);
+  const [quota, setQuota] = useState<QuotaStatus | null>(null);
+
+  const [evalJob, setEvalJob] = useState<{ symbol: string; startedAt: number } | null>(null);
+  const [evalResult, setEvalResult] = useState<EvalResponse | null>(null);
+  const [evalError, setEvalError] = useState<{ symbol: string; message: string } | null>(null);
+  const evalInFlightRef = useRef(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>('portfolio');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('');
@@ -106,6 +115,8 @@ export const App: React.FC = () => {
   const [adviseBudgetInput, setAdviseBudgetInput] = useState('');
   const [suggestInFlightSince, setSuggestInFlightSince] = useState<number | null>(null);
   const [adviseInFlightSince, setAdviseInFlightSince] = useState<number | null>(null);
+  const [suggestRemoteSince, setSuggestRemoteSince] = useState<number | null>(null);
+  const [adviseRemoteSince, setAdviseRemoteSince] = useState<number | null>(null);
   const [suggestInProgressRemote, setSuggestInProgressRemote] = useState(false);
   const [adviseInProgressRemote, setAdviseInProgressRemote] = useState(false);
   const [suggestError, setSuggestError] = useState<string | null>(null);
@@ -139,6 +150,8 @@ export const App: React.FC = () => {
     setAdviseBudgetInput('');
     setSuggestInFlightSince(null);
     setAdviseInFlightSince(null);
+    setSuggestRemoteSince(null);
+    setAdviseRemoteSince(null);
     setSuggestInProgressRemote(false);
     setAdviseInProgressRemote(false);
     setSuggestError(null);
@@ -151,6 +164,18 @@ export const App: React.FC = () => {
       } catch {
         // Ignorer si sessionStorage est indisponible
       }
+    }
+  }, []);
+
+  const fetchQuota = useCallback(async () => {
+    const reqProfileId = activeProfileIdRef.current;
+    if (!reqProfileId) return;
+    try {
+      const nextQuota = await api.getQuota();
+      if (activeProfileIdRef.current !== reqProfileId) return;
+      setQuota(nextQuota);
+    } catch {
+      // Tolérer gracieusement un échec ponctuel de /api/quota sans bloquer l'app
     }
   }, []);
 
@@ -168,6 +193,22 @@ export const App: React.FC = () => {
       }
       setSuggestInProgressRemote(state.suggest_in_progress);
       setAdviseInProgressRemote(state.advise_in_progress);
+      const parsedSuggestSince = state.suggest_in_progress_since
+        ? Date.parse(state.suggest_in_progress_since)
+        : NaN;
+      setSuggestRemoteSince(
+        state.suggest_in_progress && Number.isFinite(parsedSuggestSince)
+          ? parsedSuggestSince
+          : null,
+      );
+      const parsedAdviseSince = state.advise_in_progress_since
+        ? Date.parse(state.advise_in_progress_since)
+        : NaN;
+      setAdviseRemoteSince(
+        state.advise_in_progress && Number.isFinite(parsedAdviseSince)
+          ? parsedAdviseSince
+          : null,
+      );
       if (!state.suggest_in_progress && !suggestInFlightRef.current) {
         setSuggestInFlightSince(null);
       }
@@ -279,12 +320,18 @@ export const App: React.FC = () => {
       const data = await api.getPortfolio();
       if (activeProfileIdRef.current !== reqProfileId) return;
       setPortfolio(data);
+      void fetchQuota();
     } catch (err) {
       if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 401) {
         activeProfileIdRef.current = null;
         setProfile(null);
         setPortfolio(null);
+        setQuota(null);
+        setEvalJob(null);
+        setEvalResult(null);
+        setEvalError(null);
+        evalInFlightRef.current = false;
         clearAdvisoryState(loadedAdvisoryProfileRef.current);
         loadedAdvisoryProfileRef.current = null;
         setActiveTab('profile');
@@ -300,7 +347,42 @@ export const App: React.FC = () => {
         setPortfolioLoading(false);
       }
     }
-  }, [clearAdvisoryState]);
+  }, [clearAdvisoryState, fetchQuota]);
+
+  const handleEvalSymbol = useCallback(
+    async (symbol: string) => {
+      const reqProfileId = activeProfileIdRef.current;
+      const cleaned = symbol.trim().toUpperCase();
+      if (!reqProfileId || !cleaned || evalInFlightRef.current) return;
+      evalInFlightRef.current = true;
+      setEvalJob({ symbol: cleaned, startedAt: Date.now() });
+      setEvalError(null);
+      try {
+        const res = await api.evaluateSymbol(cleaned);
+        if (activeProfileIdRef.current !== reqProfileId) return;
+        setEvalResult(res);
+        void fetchPortfolio();
+      } catch (err) {
+        if (activeProfileIdRef.current !== reqProfileId) return;
+        if (err instanceof ApiError && err.status === 429) {
+          void fetchQuota();
+        }
+        setEvalError({
+          symbol: cleaned,
+          message:
+            err instanceof ApiError
+              ? err.message
+              : `Impossible d'évaluer ${cleaned}.`,
+        });
+      } finally {
+        if (activeProfileIdRef.current === reqProfileId) {
+          evalInFlightRef.current = false;
+          setEvalJob(null);
+        }
+      }
+    },
+    [fetchPortfolio, fetchQuota],
+  );
 
   const bootstrap = useCallback(async () => {
     setBootstrapping(true);
@@ -320,6 +402,7 @@ export const App: React.FC = () => {
       setActiveTab('portfolio');
       setPortfolioLoading(true);
       setBootstrapping(false);
+      void fetchQuota();
 
       const portfolioResult = await portfolioPromise;
       if (activeProfileIdRef.current !== me.id) return;
@@ -331,6 +414,11 @@ export const App: React.FC = () => {
           activeProfileIdRef.current = null;
           setProfile(null);
           setPortfolio(null);
+          setQuota(null);
+          setEvalJob(null);
+          setEvalResult(null);
+          setEvalError(null);
+          evalInFlightRef.current = false;
           clearAdvisoryState(loadedAdvisoryProfileRef.current);
           loadedAdvisoryProfileRef.current = null;
           setActiveTab('profile');
@@ -349,6 +437,7 @@ export const App: React.FC = () => {
       if (err instanceof ApiError && err.status === 401) {
         setProfile(null);
         setPortfolio(null);
+        setQuota(null);
         setActiveTab('profile');
       } else {
         setBootstrapError(
@@ -359,7 +448,7 @@ export const App: React.FC = () => {
       }
       setBootstrapping(false);
     }
-  }, [clearAdvisoryState]);
+  }, [clearAdvisoryState, fetchQuota]);
 
   useEffect(() => {
     void bootstrap();
@@ -404,6 +493,8 @@ export const App: React.FC = () => {
 
   const suggestBusy = suggestInProgressRemote || isLocalLockFresh(suggestInFlightSince);
   const adviseBusy = adviseInProgressRemote || isLocalLockFresh(adviseInFlightSince);
+  const effectiveSuggestStartedAt = suggestInFlightSince ?? suggestRemoteSince;
+  const effectiveAdviseStartedAt = adviseInFlightSince ?? adviseRemoteSince;
 
   useEffect(() => {
     const timers: number[] = [];
@@ -475,6 +566,11 @@ export const App: React.FC = () => {
     loadedAdvisoryProfileRef.current = null;
     setProfile(null);
     setPortfolio(null);
+    setQuota(null);
+    setEvalJob(null);
+    setEvalResult(null);
+    setEvalError(null);
+    evalInFlightRef.current = false;
     setSelectedSymbol('');
     setStockIntent(null);
     tabScrollPositionsRef.current = {};
@@ -514,6 +610,36 @@ export const App: React.FC = () => {
     setActiveTab('stock');
   };
 
+  const activeAiTasks: ActiveAiTask[] = [];
+  if (
+    profile &&
+    evalJob &&
+    !(activeTab === 'stock' && selectedSymbol.toUpperCase() === evalJob.symbol.toUpperCase())
+  ) {
+    activeAiTasks.push({
+      id: `eval-${evalJob.symbol}`,
+      label: `Analyse IA de ${evalJob.symbol} en cours`,
+      startedAt: evalJob.startedAt,
+      onOpen: () => handleSelectSymbol(evalJob.symbol),
+    });
+  }
+  if (profile && suggestBusy && activeTab !== 'advisory') {
+    activeAiTasks.push({
+      id: 'suggest',
+      label: 'Idées de diversification en cours',
+      startedAt: effectiveSuggestStartedAt,
+      onOpen: () => handleSelectTab('advisory'),
+    });
+  }
+  if (profile && adviseBusy && activeTab !== 'advisory') {
+    activeAiTasks.push({
+      id: 'advise',
+      label: 'Diagnostic IA en cours',
+      startedAt: effectiveAdviseStartedAt,
+      onOpen: () => handleSelectTab('advisory'),
+    });
+  }
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B0F17] dark:text-[#F8FAFC]">
       <Navigation
@@ -527,6 +653,9 @@ export const App: React.FC = () => {
 
       <main className="md:pl-64 pb-24 md:pb-10 overflow-x-hidden">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+          {!bootstrapping && !bootstrapError && profile && (
+            <ActiveAiBanner tasks={activeAiTasks} />
+          )}
           {bootstrapping ? (
             <div className="card-surface p-8 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
               Chargement de la session…
@@ -555,6 +684,7 @@ export const App: React.FC = () => {
             >
               <LoginOnboardingPage
                 profile={profile}
+                quota={quota}
                 onAuthenticated={handleAuthenticated}
                 onProfileUpdated={setProfile}
                 onLoggedOut={handleLoggedOut}
@@ -582,6 +712,12 @@ export const App: React.FC = () => {
                 intent={stockIntent}
                 onIntentConsumed={() => setStockIntent(null)}
                 portfolio={portfolio}
+                quota={quota}
+                evalJob={evalJob}
+                evalResult={evalResult}
+                evalError={evalError}
+                onEvaluateSymbol={(sym) => void handleEvalSymbol(sym)}
+                onOpenProfile={() => handleSelectTab('profile')}
                 onSelectSymbol={setSelectedSymbol}
                 onPortfolioChanged={() => void fetchPortfolio()}
               />
@@ -602,9 +738,11 @@ export const App: React.FC = () => {
                 budgetInput={adviseBudgetInput}
                 onBudgetInputChange={setAdviseBudgetInput}
                 suggestLoading={suggestBusy}
+                suggestStartedAt={effectiveSuggestStartedAt}
                 suggestError={suggestError}
                 onRunSuggest={() => void handleSuggest()}
                 adviseLoading={adviseBusy}
+                adviseStartedAt={effectiveAdviseStartedAt}
                 adviseError={adviseError}
                 onRunAdvise={() => void handleAdvise()}
                 onSelectSymbol={handleSelectSymbol}

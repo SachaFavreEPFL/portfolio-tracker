@@ -12,19 +12,50 @@ import {
   TrendingDown,
 } from 'lucide-react';
 import { ApiError, api } from '../api/client';
+import { AiProgressCard } from '../components/AiProgressCard';
 import { SubscoreBars } from '../components/SubscoreBars';
 import { VerdictBadge } from '../components/VerdictBadge';
 import type {
+  EvalResponse,
   PortfolioResponse,
+  QuotaStatus,
   StockSearchResponse,
   TickerIndexEntry,
 } from '../types/api';
+
+const EVAL_PROGRESS_STEPS = [
+  'Récupération des données financières…',
+  'Analyse des fondamentaux et de la valorisation…',
+  "Recherche d'actualités et rédaction du verdict…",
+] as const;
+
+const EVAL_PROGRESS_THRESHOLDS = [4, 12] as const;
+
+function formatResetDateFr(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return isoString;
+  }
+  const formatted = date.toLocaleDateString('fr-FR', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  return formatted.replace(/^1\s/, '1er ');
+}
 
 interface StockDetailPageProps {
   selectedSymbol: string;
   intent?: 'buy' | null;
   onIntentConsumed?: () => void;
   portfolio: PortfolioResponse | null;
+  quota?: QuotaStatus | null;
+  evalJob: { symbol: string; startedAt: number } | null;
+  evalResult: EvalResponse | null;
+  evalError: { symbol: string; message: string } | null;
+  onEvaluateSymbol: (symbol: string) => void;
+  onOpenProfile?: () => void;
   onSelectSymbol: (symbol: string) => void;
   onPortfolioChanged: () => void;
 }
@@ -153,6 +184,12 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   intent = null,
   onIntentConsumed,
   portfolio,
+  quota = null,
+  evalJob,
+  evalResult,
+  evalError,
+  onEvaluateSymbol,
+  onOpenProfile,
   onSelectSymbol,
   onPortfolioChanged,
 }) => {
@@ -160,8 +197,6 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const [searchData, setSearchData] = useState<StockSearchResponse | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [evalLoading, setEvalLoading] = useState(false);
-  const [evalError, setEvalError] = useState<string | null>(null);
   const [evalCached, setEvalCached] = useState<boolean | null>(null);
   const [showSources, setShowSources] = useState(false);
 
@@ -179,10 +214,22 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
   const quickOpsRef = useRef<HTMLElement | null>(null);
   const quantityInputRef = useRef<HTMLInputElement | null>(null);
   const searchRequestSeqRef = useRef(0);
-  const evalRequestSeqRef = useRef(0);
   const tradeRequestSeqRef = useRef(0);
 
   const activeSymbol = (searchData?.symbol ?? selectedSymbol ?? '').toUpperCase();
+  const isEvalRunningForCurrent =
+    evalJob !== null && evalJob.symbol.toUpperCase() === activeSymbol;
+  const isAnotherEvalRunning = evalJob !== null && !isEvalRunningForCurrent;
+  const currentEvalError =
+    evalError && evalError.symbol.toUpperCase() === activeSymbol
+      ? evalError.message
+      : null;
+  const isSymbolCountedInQuota =
+    quota !== null && activeSymbol !== '' && quota.symbols.includes(activeSymbol);
+  const showLowQuotaWarning =
+    quota !== null && quota.remaining > 0 && quota.remaining <= 3;
+  const showQuotaExhaustedWarning =
+    quota !== null && quota.remaining === 0 && !isSymbolCountedInQuota;
 
   const currentPosition = portfolio?.positions.find(
     (p) => p.symbol.toUpperCase() === activeSymbol,
@@ -195,14 +242,11 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
     const reqId = ++searchRequestSeqRef.current;
-    // Toute nouvelle recherche invalide une évaluation IA ou un trade encore en vol sur l'ancien titre.
-    evalRequestSeqRef.current += 1;
+    // Toute nouvelle recherche invalide un trade encore en vol sur l'ancien titre.
     tradeRequestSeqRef.current += 1;
     setSearchLoading(true);
-    setEvalLoading(false);
     setTradeLoading(false);
     setSearchError(null);
-    setEvalError(null);
     setEvalCached(null);
     setShowSources(false);
     setTradeMessage(null);
@@ -225,46 +269,34 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     }
   };
 
-  const runEval = async (sym: string) => {
-    const cleaned = sym.trim().toUpperCase();
-    if (!cleaned) return;
-    const reqId = ++evalRequestSeqRef.current;
-    const searchSeq = searchRequestSeqRef.current;
-    setEvalLoading(true);
-    setEvalError(null);
-    try {
-      const res = await api.evaluateSymbol(cleaned);
-      if (reqId !== evalRequestSeqRef.current || searchSeq !== searchRequestSeqRef.current) {
-        return;
+  useEffect(() => {
+    if (!evalResult) return;
+    const resSym = evalResult.symbol.toUpperCase();
+    if (resSym !== activeSymbol) return;
+    setSearchData((prev) => {
+      if (!prev || prev.symbol.toUpperCase() !== resSym) {
+        return {
+          symbol: evalResult.symbol,
+          stock: evalResult.stock,
+          market_updated_at: evalResult.updated_at,
+          evaluation: evalResult.evaluation,
+          evaluation_updated_at: evalResult.updated_at,
+        };
       }
-      setSearchData((prev) => ({
-        symbol: res.symbol,
-        stock: res.stock,
-        market_updated_at:
-          prev && prev.symbol === res.symbol && prev.market_updated_at
-            ? prev.market_updated_at
-            : res.updated_at,
-        evaluation: res.evaluation,
-        evaluation_updated_at: res.updated_at,
-      }));
-      setEvalCached(res.cached);
-      setShowSources(false);
-      onPortfolioChanged();
-    } catch (err) {
-      if (reqId !== evalRequestSeqRef.current || searchSeq !== searchRequestSeqRef.current) {
-        return;
+      if (prev.evaluation_updated_at === evalResult.updated_at && prev.evaluation !== null) {
+        return prev;
       }
-      setEvalError(
-        err instanceof ApiError
-          ? err.message
-          : `Impossible d'évaluer ${cleaned}.`,
-      );
-    } finally {
-      if (reqId === evalRequestSeqRef.current && searchSeq === searchRequestSeqRef.current) {
-        setEvalLoading(false);
-      }
-    }
-  };
+      return {
+        symbol: evalResult.symbol,
+        stock: evalResult.stock,
+        market_updated_at: prev.market_updated_at || evalResult.updated_at,
+        evaluation: evalResult.evaluation,
+        evaluation_updated_at: evalResult.updated_at,
+      };
+    });
+    setEvalCached(evalResult.cached);
+    setShowSources(false);
+  }, [evalResult, activeSymbol]);
 
   useEffect(() => {
     let cancelled = false;
@@ -309,16 +341,13 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
       void runSearch(selectedSymbol);
     } else {
       searchRequestSeqRef.current += 1;
-      evalRequestSeqRef.current += 1;
       tradeRequestSeqRef.current += 1;
       setSearchLoading(false);
-      setEvalLoading(false);
       setTradeLoading(false);
       setTradeMessage(null);
       setSymbolInput('');
       setSearchData(null);
       setSearchError(null);
-      setEvalError(null);
       setEvalCached(null);
       setShowSources(false);
     }
@@ -646,12 +675,12 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
         </div>
       )}
 
-      {evalError && (
+      {currentEvalError && (
         <div
           role="alert"
           className="rounded-xl border border-[#EF4444]/30 bg-[#EF4444]/10 px-4 py-3 text-sm text-[#EF4444]"
         >
-          {evalError}
+          {currentEvalError}
         </div>
       )}
 
@@ -704,18 +733,66 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
                 />
               )}
               {!searchData.evaluation && (
-                <button
-                  type="button"
-                  onClick={() => void runEval(searchData.symbol)}
-                  disabled={evalLoading || searchLoading}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
-                >
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  {evalLoading ? 'Analyse IA…' : 'Analyser (IA)'}
-                </button>
+                <div className="flex flex-col items-start sm:items-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onEvaluateSymbol(searchData.symbol)}
+                    disabled={isEvalRunningForCurrent || isAnotherEvalRunning || searchLoading}
+                    title={
+                      isAnotherEvalRunning && evalJob
+                        ? `Analyse de ${evalJob.symbol} déjà en cours`
+                        : undefined
+                    }
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+                      isEvalRunningForCurrent
+                        ? 'bg-[#6366F1]/15 text-[#4F46E5] dark:text-[#A5B4FC] border border-[#6366F1]/30 cursor-wait'
+                        : 'bg-[#6366F1] hover:bg-[#4F46E5] text-white disabled:opacity-50'
+                    }`}
+                  >
+                    <Sparkles
+                      className={`w-3.5 h-3.5 shrink-0 ${isEvalRunningForCurrent ? 'animate-pulse' : ''}`}
+                    />
+                    {isEvalRunningForCurrent ? 'En cours…' : 'Analyser (IA)'}
+                  </button>
+
+                  {showLowQuotaWarning && quota && (
+                    <span className="text-[11px] font-medium text-[#D97706] dark:text-[#F59E0B] tabular-nums">
+                      {quota.remaining} analyse{quota.remaining > 1 ? 's' : ''} restante
+                      {quota.remaining > 1 ? 's' : ''} ce mois-ci
+                    </span>
+                  )}
+
+                  {showQuotaExhaustedWarning && quota && (
+                    <span className="text-[11px] font-medium text-[#EF4444] bg-[#EF4444]/10 border border-[#EF4444]/25 rounded-lg px-2 py-1">
+                      Quota atteint · Reset le {formatResetDateFr(quota.reset_at)}
+                      {onOpenProfile && (
+                        <>
+                          {' · '}
+                          <button
+                            type="button"
+                            onClick={onOpenProfile}
+                            className="underline hover:no-underline font-semibold"
+                          >
+                            Voir le profil
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  )}
+                </div>
               )}
             </div>
           </div>
+
+          {isEvalRunningForCurrent && evalJob && (
+            <AiProgressCard
+              title={`Analyse IA de ${evalJob.symbol} en cours`}
+              startedAt={evalJob.startedAt}
+              steps={EVAL_PROGRESS_STEPS}
+              thresholds={EVAL_PROGRESS_THRESHOLDS}
+              hint="Vous pouvez changer d'onglet : la recherche continue en arrière-plan."
+            />
+          )}
 
           {searchData.evaluation ? (
             <>
@@ -815,7 +892,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
                 </div>
               )}
             </>
-          ) : (
+          ) : isEvalRunningForCurrent ? null : (
             <div className="rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] text-xs text-slate-500 dark:text-[#94A3B8]">
               Aucune analyse IA en cache pour ce titre. Cliquez sur{' '}
               <strong className="text-slate-700 dark:text-[#F8FAFC]">Analyser (IA)</strong>{' '}

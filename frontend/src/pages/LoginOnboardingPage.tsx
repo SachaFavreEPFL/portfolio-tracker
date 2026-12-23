@@ -1,14 +1,29 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, LogOut, Save, Settings, ShieldCheck, UserPlus } from 'lucide-react';
+import { Bell, ChevronDown, Gauge, LogOut, Save, Settings, ShieldCheck, UserPlus } from 'lucide-react';
 import { ApiError, api } from '../api/client';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
-import type { AccountType, AlertSettings, ProfileOut } from '../types/api';
+import type { AccountType, AlertSettings, ProfileOut, QuotaStatus } from '../types/api';
 
 interface LoginOnboardingPageProps {
   profile: ProfileOut | null;
+  quota: QuotaStatus | null;
   onAuthenticated: (profile: ProfileOut) => void;
   onProfileUpdated: (profile: ProfileOut) => void;
   onLoggedOut: () => void;
+}
+
+function formatResetDateFr(isoString: string): string {
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) {
+    return isoString;
+  }
+  const formatted = date.toLocaleDateString('fr-FR', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  return formatted.replace(/^1\s/, '1er ');
 }
 
 const SW_READY_TIMEOUT_MS = 10_000;
@@ -78,13 +93,16 @@ function supportsWebPush(): boolean {
 
 interface AuthenticatedProfileSettingsProps {
   profile: ProfileOut;
+  quota: QuotaStatus | null;
   onProfileUpdated: (profile: ProfileOut) => void;
 }
 
 const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> = ({
   profile,
+  quota,
   onProfileUpdated,
 }) => {
+  const [showQuotaSymbols, setShowQuotaSymbols] = useState(false);
   // AlertSettings
   const [alerts, setAlerts] = useState<AlertSettings>(profile.alerts);
   const [scoreDropInput, setScoreDropInput] = useState(String(profile.alerts.score_drop_threshold));
@@ -367,8 +385,108 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
     }
   };
 
+  const quotaPct =
+    quota && quota.limit > 0
+      ? Math.min(100, Math.round((quota.used / quota.limit) * 100))
+      : quota && quota.used >= quota.limit
+        ? 100
+        : 0;
+  const quotaTone =
+    quota && (quota.remaining === 0 || quota.used >= quota.limit)
+      ? {
+          bar: 'bg-[#EF4444]',
+          badge: 'bg-[#EF4444]/15 text-[#EF4444]',
+        }
+      : quotaPct >= 80
+        ? {
+            bar: 'bg-[#F59E0B]',
+            badge: 'bg-[#F59E0B]/15 text-[#F59E0B]',
+          }
+        : {
+            bar: 'bg-[#6366F1]',
+            badge: 'bg-[#6366F1]/15 text-[#6366F1]',
+          };
+
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      {quota && (
+        <section className="card-surface p-5 space-y-4 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Gauge className="w-4 h-4 text-[#6366F1]" />
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                Quota mensuel d&apos;analyses IA
+              </h2>
+            </div>
+            <span
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold tabular-nums ${quotaTone.badge}`}
+            >
+              {quota.used} / {quota.limit}
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            <div
+              role="progressbar"
+              aria-valuenow={quota.used}
+              aria-valuemin={0}
+              aria-valuemax={quota.limit}
+              aria-label="Utilisation du quota mensuel d'analyses IA"
+              className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden"
+            >
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${quotaTone.bar}`}
+                style={{ width: `${quotaPct}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#94A3B8]">
+              <p>
+                Inclut les titres de votre portefeuille, votre watchlist et vos recherches
+                individuelles (cache inclus).
+              </p>
+              <span className="font-medium text-slate-700 dark:text-[#CBD5E1] shrink-0">
+                Réinitialisation le {formatResetDateFr(quota.reset_at)}
+              </span>
+            </div>
+          </div>
+
+          <div className="pt-1 border-t border-slate-200 dark:border-white/[0.08]">
+            <button
+              type="button"
+              aria-expanded={showQuotaSymbols}
+              onClick={() => setShowQuotaSymbols((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-[#CBD5E1] hover:text-slate-900 dark:hover:text-[#F8FAFC] transition-colors"
+            >
+              <ChevronDown
+                className={`w-4 h-4 transition-transform ${showQuotaSymbols ? 'rotate-180' : ''}`}
+              />
+              Symboles décomptés ce mois-ci ({quota.symbols.length})
+            </button>
+            {showQuotaSymbols && (
+              <div className="mt-2.5">
+                {quota.symbols.length > 0 ? (
+                  <ul className="flex flex-wrap gap-1.5">
+                    {quota.symbols.map((sym) => (
+                      <li
+                        key={sym}
+                        className="px-2.5 py-0.5 rounded-lg bg-slate-100 dark:bg-white/[0.06] border border-slate-200 dark:border-white/[0.08] text-xs font-semibold text-slate-700 dark:text-[#F8FAFC] tabular-nums"
+                      >
+                        {sym}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
+                    Aucun symbole décompté pour ce mois.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       <form onSubmit={handleSaveAlerts} className="card-surface p-5 space-y-4">
         <div className="flex items-center gap-2">
           <Bell className="w-4 h-4 text-[#10B981]" />
@@ -594,6 +712,7 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
 
 export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
   profile,
+  quota,
   onAuthenticated,
   onProfileUpdated,
   onLoggedOut,
@@ -719,6 +838,7 @@ export const LoginOnboardingPage: React.FC<LoginOnboardingPageProps> = ({
 
         <AuthenticatedProfileSettings
           profile={profile}
+          quota={quota}
           onProfileUpdated={onProfileUpdated}
         />
       </div>

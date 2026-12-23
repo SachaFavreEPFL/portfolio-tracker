@@ -26,3 +26,38 @@
     @apply bg-slate-50 dark:bg-[#0B0F17] border border-slate-300 dark:border-white/[0.12] rounded-xl text-slate-900 dark:text-[#F8FAFC] placeholder:text-slate-400 dark:placeholder:text-[#94A3B8]/60 focus:outline-none focus:ring-2 focus:ring-[#6366F1]/60 focus:border-[#6366F1];
   }
 }
+
+@keyframes ai-progress-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.ai-progress-bar {
+  position: relative;
+  overflow: hidden;
+  border-radius: 9999px;
+}
+
+.ai-progress-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 35%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, rgba(99, 102, 241, 0.25), #6366f1, rgba(99, 102, 241, 0.25));
+  animation: ai-progress-slide 1.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-progress-bar::after {
+    animation: none;
+    width: 100%;
+    transform: none;
+    opacity: 0.45;
+  }
+}

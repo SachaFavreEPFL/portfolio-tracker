@@ -25,12 +25,15 @@ from portfolio_tracker.contracts import (
     ApiUsageStore,
     CatalogEntry,
     EvaluationBaseline,
+    MonthlyAiQuotaUsage,
+    MonthlyQuotaStore,
     PendingAlert,
     PortfolioPosition,
     PortfolioProfile,
     PortfolioSnapshot,
     PortfolioStore,
     PreferencesConfig,
+    QuotaStatus,
     StockAlert,
     StockCatalogStore,
     StockData,
@@ -53,6 +56,9 @@ DEFAULT_API_USAGE_LOGS_COLLECTION = "api_usage_logs"
 DEFAULT_API_USAGE_TTL_DAYS = 90
 DEFAULT_ADVISORY_STATES_COLLECTION = "advisory_states"
 ADVISORY_LOCK_TTL_SECONDS = 180
+DEFAULT_MONTHLY_AI_QUOTA_ENV_VAR = "DEFAULT_MONTHLY_AI_QUOTA"
+DEFAULT_MONTHLY_AI_QUOTA = 20
+DEFAULT_AI_QUOTA_SUBCOLLECTION = "ai_quota"
 DEFAULT_FIRESTORE_TIMEOUT_SECONDS = 10.0
 FIRESTORE_MAX_BATCH_OPERATIONS = 500
 
@@ -2029,3 +2035,412 @@ def create_advisory_state_store(
             client=client,
         )
     return InMemoryAdvisoryStateStore()
+
+
+_MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _validate_month(month: Any) -> str:
+    if not isinstance(month, str):
+        raise ValueError("month doit être une chaîne au format YYYY-MM.")
+    cleaned = month.strip()
+    if _MONTH_PATTERN.fullmatch(cleaned) is None:
+        raise ValueError(f"month invalide : '{cleaned}' (format attendu : YYYY-MM).")
+    return cleaned
+
+
+def _validate_quota_limit(limit: Any) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"La limite de quota doit être un entier >= 0 (reçu : {limit!r}).")
+    return limit
+
+
+def resolve_default_monthly_ai_quota(value: int | None = None) -> int:
+    """Résout le quota mensuel par défaut depuis l'argument, l'env ou la constante."""
+    if value is not None:
+        return _validate_quota_limit(value)
+    raw = os.environ.get(DEFAULT_MONTHLY_AI_QUOTA_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_MONTHLY_AI_QUOTA
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{DEFAULT_MONTHLY_AI_QUOTA_ENV_VAR} doit être un entier >= 0 (reçu : {raw!r})."
+        ) from exc
+    if parsed < 0:
+        raise ValueError(
+            f"{DEFAULT_MONTHLY_AI_QUOTA_ENV_VAR} doit être un entier >= 0 (reçu : {raw!r})."
+        )
+    return parsed
+
+
+def current_month_utc(now: datetime | None = None) -> str:
+    """Retourne le mois calendaire courant en UTC au format YYYY-MM."""
+    ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+    return f"{ref_now.year:04d}-{ref_now.month:02d}"
+
+
+def next_month_reset_utc(now: datetime | None = None) -> datetime:
+    """Retourne le 1er du mois suivant à 00:00 UTC."""
+    ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+    if ref_now.month == 12:
+        return datetime(ref_now.year + 1, 1, 1, 0, 0, tzinfo=UTC)
+    return datetime(ref_now.year, ref_now.month + 1, 1, 0, 0, tzinfo=UTC)
+
+
+def build_quota_status(
+    usage: MonthlyAiQuotaUsage | None,
+    *,
+    limit: int,
+    now: datetime | None = None,
+) -> QuotaStatus:
+    """Construit la vue QuotaStatus exposée par l'API à partir de l'usage courant."""
+    validated_limit = _validate_quota_limit(limit)
+    ref_now = _to_utc(now if now is not None else datetime.now(UTC))
+    month = usage.month if usage is not None else current_month_utc(ref_now)
+    symbols = list(usage.symbols) if usage is not None else []
+    used = len(symbols)
+    return QuotaStatus(
+        month=month,
+        limit=validated_limit,
+        used=used,
+        remaining=max(0, validated_limit - used),
+        reset_at=next_month_reset_utc(ref_now),
+        symbols=symbols,
+    )
+
+
+def _normalize_ordered_symbols(symbols: Sequence[str]) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        sym = normalize_symbol(raw, field_name="symbol")
+        if sym not in seen:
+            seen.add(sym)
+            ordered.append(sym)
+    return ordered
+
+
+def _deserialize_quota_usage(
+    data: Any,
+    *,
+    profile_id: str,
+    month: str,
+) -> MonthlyAiQuotaUsage | None:
+    if not isinstance(data, Mapping):
+        raise FirestoreStoreError(
+            f"Document quota invalide dans Firestore ('{profile_id}/{month}') : dictionnaire attendu."
+        )
+    raw_updated_at = data.get("updated_at")
+    updated_at = _parse_optional_timestamp(raw_updated_at) or datetime.now(UTC)
+    payload = {
+        "month": month,
+        "symbols": data.get("symbols", []),
+        "updated_at": updated_at,
+    }
+    try:
+        return MonthlyAiQuotaUsage.model_validate(payload)
+    except ValidationError as exc:
+        raise FirestoreStoreError(
+            f"Quota mensuel invalide dans Firestore ('{profile_id}/{month}') : {exc}"
+        ) from exc
+
+
+class InMemoryMonthlyQuotaStore(MonthlyQuotaStore):
+    """Stockage mémoire thread-safe du quota mensuel d'analyses IA (local et tests)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._usages: dict[tuple[str, str], MonthlyAiQuotaUsage] = {}
+
+    def get_usage(self, profile_id: str, month: str) -> MonthlyAiQuotaUsage | None:
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        with self._lock:
+            return self._usages.get((validated_id, validated_month))
+
+    def try_claim_symbols(
+        self,
+        profile_id: str,
+        month: str,
+        symbols: Sequence[str],
+        *,
+        limit: int,
+        now: datetime,
+    ) -> MonthlyAiQuotaUsage:
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        validated_limit = _validate_quota_limit(limit)
+        now_utc = _to_utc(now)
+        candidates = _normalize_ordered_symbols(symbols)
+
+        with self._lock:
+            key = (validated_id, validated_month)
+            existing = self._usages.get(key)
+            claimed: set[str] = set(existing.symbols) if existing is not None else set()
+            changed = False
+            for sym in candidates:
+                if sym in claimed:
+                    continue
+                if len(claimed) >= validated_limit:
+                    break
+                claimed.add(sym)
+                changed = True
+            if existing is not None and not changed:
+                return existing
+            updated = MonthlyAiQuotaUsage(
+                month=validated_month,
+                symbols=sorted(claimed),
+                updated_at=now_utc,
+            )
+            self._usages[key] = updated
+            return updated
+
+    def release_symbol(
+        self,
+        profile_id: str,
+        month: str,
+        symbol: str,
+        *,
+        now: datetime,
+    ) -> MonthlyAiQuotaUsage | None:
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        normalized_sym = normalize_symbol(symbol, field_name="symbol")
+        now_utc = _to_utc(now)
+
+        with self._lock:
+            key = (validated_id, validated_month)
+            existing = self._usages.get(key)
+            if existing is None:
+                return None
+            if normalized_sym not in existing.symbols:
+                return existing
+            updated = MonthlyAiQuotaUsage(
+                month=validated_month,
+                symbols=[sym for sym in existing.symbols if sym != normalized_sym],
+                updated_at=now_utc,
+            )
+            self._usages[key] = updated
+            return updated
+
+    def get_quota_status(
+        self,
+        profile_id: str,
+        *,
+        limit: int,
+        now: datetime,
+    ) -> QuotaStatus:
+        month = current_month_utc(now)
+        usage = self.get_usage(profile_id, month)
+        return build_quota_status(usage, limit=limit, now=now)
+
+
+class FirestoreMonthlyQuotaStore(_BaseFirestoreStore, MonthlyQuotaStore):
+    """Stockage Firestore transactionnel (`profiles/{profile_id}/ai_quota/{YYYY-MM}`)."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str | None = None,
+        database: str | None = None,
+        collection_name: str = DEFAULT_PROFILES_COLLECTION,
+        subcollection_name: str = DEFAULT_AI_QUOTA_SUBCOLLECTION,
+        client: Any | None = None,
+    ) -> None:
+        super().__init__(
+            project_id=project_id,
+            database=database,
+            collection_name=collection_name,
+            client=client,
+        )
+        self._subcollection_name = _require_non_empty_name(
+            subcollection_name,
+            field_name="subcollection_name",
+        )
+
+    def _doc_ref(self, profile_id: str, month: str) -> Any:
+        return (
+            self._collection()
+            .document(profile_id)
+            .collection(self._subcollection_name)
+            .document(month)
+        )
+
+    def get_usage(self, profile_id: str, month: str) -> MonthlyAiQuotaUsage | None:
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        doc_ref = self._doc_ref(validated_id, validated_month)
+        try:
+            snapshot = _call_with_timeout(doc_ref.get)
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture du quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire le quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+        if not getattr(snapshot, "exists", False):
+            return None
+        return _deserialize_quota_usage(
+            snapshot.to_dict(),
+            profile_id=validated_id,
+            month=validated_month,
+        )
+
+    def try_claim_symbols(
+        self,
+        profile_id: str,
+        month: str,
+        symbols: Sequence[str],
+        *,
+        limit: int,
+        now: datetime,
+    ) -> MonthlyAiQuotaUsage:
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        validated_limit = _validate_quota_limit(limit)
+        now_utc = _to_utc(now)
+        candidates = _normalize_ordered_symbols(symbols)
+        doc_ref = self._doc_ref(validated_id, validated_month)
+
+        def _tx_claim(transaction: Any) -> MonthlyAiQuotaUsage:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            existing = (
+                _deserialize_quota_usage(
+                    snapshot.to_dict(),
+                    profile_id=validated_id,
+                    month=validated_month,
+                )
+                if getattr(snapshot, "exists", False)
+                else None
+            )
+            claimed: set[str] = set(existing.symbols) if existing is not None else set()
+            changed = False
+            for sym in candidates:
+                if sym in claimed:
+                    continue
+                if len(claimed) >= validated_limit:
+                    break
+                claimed.add(sym)
+                changed = True
+            if existing is not None and not changed:
+                return existing
+            updated = MonthlyAiQuotaUsage(
+                month=validated_month,
+                symbols=sorted(claimed),
+                updated_at=now_utc,
+            )
+            transaction.set(
+                doc_ref,
+                {
+                    "month": updated.month,
+                    "symbols": updated.symbols,
+                    "updated_at": updated.updated_at,
+                },
+            )
+            return updated
+
+        try:
+            return _run_transaction(self._get_client(), _tx_claim)
+        except (FirestoreStoreError, ValueError, ValidationError):
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur transactionnelle Firestore sur le quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible d'attribuer le quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+
+    def release_symbol(
+        self,
+        profile_id: str,
+        month: str,
+        symbol: str,
+        *,
+        now: datetime,
+    ) -> MonthlyAiQuotaUsage | None:
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        normalized_sym = normalize_symbol(symbol, field_name="symbol")
+        now_utc = _to_utc(now)
+        doc_ref = self._doc_ref(validated_id, validated_month)
+
+        def _tx_release(transaction: Any) -> MonthlyAiQuotaUsage | None:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            if not getattr(snapshot, "exists", False):
+                return None
+            existing = _deserialize_quota_usage(
+                snapshot.to_dict(),
+                profile_id=validated_id,
+                month=validated_month,
+            )
+            if existing is None or normalized_sym not in existing.symbols:
+                return existing
+            updated = MonthlyAiQuotaUsage(
+                month=validated_month,
+                symbols=[sym for sym in existing.symbols if sym != normalized_sym],
+                updated_at=now_utc,
+            )
+            transaction.set(
+                doc_ref,
+                {
+                    "month": updated.month,
+                    "symbols": updated.symbols,
+                    "updated_at": updated.updated_at,
+                },
+            )
+            return updated
+
+        try:
+            return _run_transaction(self._get_client(), _tx_release)
+        except (FirestoreStoreError, ValueError, ValidationError):
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur transactionnelle Firestore lors de la libération du quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de libérer le symbole '{normalized_sym}' du quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+
+    def get_quota_status(
+        self,
+        profile_id: str,
+        *,
+        limit: int,
+        now: datetime,
+    ) -> QuotaStatus:
+        month = current_month_utc(now)
+        usage = self.get_usage(profile_id, month)
+        return build_quota_status(usage, limit=limit, now=now)
+
+
+def create_monthly_quota_store(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+    collection_name: str = DEFAULT_PROFILES_COLLECTION,
+    subcollection_name: str = DEFAULT_AI_QUOTA_SUBCOLLECTION,
+    client: Any | None = None,
+    require_firestore: bool | None = None,
+) -> MonthlyQuotaStore:
+    """Sélectionne FirestoreMonthlyQuotaStore sur Cloud Run / GCP configuré, sinon InMemoryMonthlyQuotaStore."""
+    resolved_project = resolve_firestore_project_id(project_id)
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+    if resolved_project or is_cloud_run or require_firestore is True:
+        return FirestoreMonthlyQuotaStore(
+            project_id=resolved_project,
+            database=database,
+            collection_name=collection_name,
+            subcollection_name=subcollection_name,
+            client=client,
+        )
+    return InMemoryMonthlyQuotaStore()

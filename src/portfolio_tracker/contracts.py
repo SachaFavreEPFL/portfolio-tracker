@@ -17,6 +17,7 @@ MAX_PORTFOLIO_POSITIONS = 200
 MAX_CATALOG_ENTRIES = 500
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9.\-^=]{1,16}$")
 EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MONTH_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 Verdict = Literal["ACHAT", "CONSERVER", "VENDRE"]
 QuoteType = Literal["EQUITY", "ETF"]
@@ -496,6 +497,7 @@ class PortfolioProfile(BaseModel):
     base_currency: str | None = None
     account_type: AccountType = "CTO_PEA"
     include_etfs: bool = True
+    monthly_ai_quota_limit: int | None = Field(default=None, ge=0)
     alerts: AlertSettings = Field(default_factory=AlertSettings)
     snapshot: PortfolioSnapshot = Field(
         default_factory=lambda: PortfolioSnapshot(updated_at=datetime.now(UTC))
@@ -619,6 +621,13 @@ class PortfolioProfile(BaseModel):
     @classmethod
     def _reject_bool_max_pct(cls, value: Any) -> Any:
         return _reject_bool_number(value, field_name="max_position_pct")
+
+    @field_validator("monthly_ai_quota_limit", mode="before")
+    @classmethod
+    def _reject_bool_monthly_ai_quota_limit(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_number(value, field_name="monthly_ai_quota_limit")
 
     @field_validator("alerts", mode="before")
     @classmethod
@@ -1072,6 +1081,107 @@ class ApiUsageStore(Protocol):
     """Contrat d'interface pour la journalisation des appels API externes."""
 
     def record_call(self, log: ApiUsageLog) -> None: ...
+
+
+def _validate_month_str(value: Any, *, field_name: str = "month") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} doit être une chaîne au format YYYY-MM.")
+    cleaned = value.strip()
+    if MONTH_PATTERN.fullmatch(cleaned) is None:
+        raise ValueError(f"{field_name} invalide : '{cleaned}' (format attendu : YYYY-MM).")
+    return cleaned
+
+
+def _normalize_unique_sorted_symbols(value: Any, *, field_name: str = "symbols") -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ValueError(f"{field_name} doit être une liste de symboles.")
+    unique: set[str] = {normalize_symbol(item, field_name=field_name) for item in value}
+    return sorted(unique)
+
+
+class MonthlyAiQuotaUsage(BaseModel):
+    """Consommation mensuelle de symboles analysés par IA pour un profil."""
+
+    model_config = ConfigDict(frozen=True)
+
+    month: str
+    symbols: list[str] = Field(default_factory=list)
+    updated_at: datetime
+
+    @field_validator("month", mode="before")
+    @classmethod
+    def _validate_month(cls, value: Any) -> str:
+        return _validate_month_str(value, field_name="month")
+
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def _validate_symbols(cls, value: Any) -> list[str]:
+        return _normalize_unique_sorted_symbols(value, field_name="symbols")
+
+    @field_validator("updated_at", mode="after")
+    @classmethod
+    def _normalize_updated_at(cls, value: datetime) -> datetime:
+        return _ensure_utc_datetime(value, field_name="updated_at")
+
+
+class QuotaStatus(BaseModel):
+    """Vue exposée à l'API et à la PWA pour l'affichage du quota mensuel."""
+
+    model_config = ConfigDict(frozen=True)
+
+    month: str
+    limit: int = Field(ge=0)
+    used: int = Field(ge=0)
+    remaining: int = Field(ge=0)
+    reset_at: datetime
+    symbols: list[str] = Field(default_factory=list)
+
+    @field_validator("month", mode="before")
+    @classmethod
+    def _validate_month(cls, value: Any) -> str:
+        return _validate_month_str(value, field_name="month")
+
+    @field_validator("limit", "used", "remaining", mode="before")
+    @classmethod
+    def _reject_bool_counts(cls, value: Any) -> Any:
+        return _reject_bool_number(value, field_name="La valeur de quota")
+
+    @field_validator("reset_at", mode="after")
+    @classmethod
+    def _normalize_reset_at(cls, value: datetime) -> datetime:
+        return _ensure_utc_datetime(value, field_name="reset_at")
+
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def _validate_symbols(cls, value: Any) -> list[str]:
+        return _normalize_unique_sorted_symbols(value, field_name="symbols")
+
+
+class MonthlyQuotaStore(Protocol):
+    """Contrat de lecture et d'attribution atomique du quota mensuel d'analyses IA."""
+
+    def get_usage(self, profile_id: str, month: str) -> MonthlyAiQuotaUsage | None: ...
+
+    def try_claim_symbols(
+        self,
+        profile_id: str,
+        month: str,
+        symbols: Sequence[str],
+        *,
+        limit: int,
+        now: datetime,
+    ) -> MonthlyAiQuotaUsage: ...
+
+    def release_symbol(
+        self,
+        profile_id: str,
+        month: str,
+        symbol: str,
+        *,
+        now: datetime,
+    ) -> MonthlyAiQuotaUsage | None: ...
 
 
 ImportMode = Literal["merge", "replace"]

@@ -19,6 +19,7 @@ import type {
   ProfileOut,
   PushPublicKeyResponse,
   PushSubscriptionPayload,
+  QuotaStatus,
   RegisterRequest,
   StockSearchResponse,
   TestAlertResponse,
@@ -163,6 +164,8 @@ export const api = {
     request('/api/auth/logout', { method: 'POST' }),
 
   getMe: (): Promise<ProfileOut> => request('/api/me'),
+
+  getQuota: (): Promise<QuotaStatus> => request('/api/quota'),
 
   getPortfolio: (): Promise<PortfolioResponse> => request('/api/portfolio'),
 

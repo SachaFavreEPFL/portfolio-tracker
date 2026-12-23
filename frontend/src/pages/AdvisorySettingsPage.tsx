@@ -1,5 +1,6 @@
 import React from 'react';
-import { Compass, Lightbulb, ShoppingCart, TrendingDown } from 'lucide-react';
+import { Compass, Lightbulb, ShoppingCart, Sparkles, TrendingDown } from 'lucide-react';
+import { AiProgressCard } from '../components/AiProgressCard';
 import type {
   DiversificationSuggestions,
   PortfolioAdvice,
@@ -9,6 +10,20 @@ import type {
   ProfileOut,
 } from '../types/api';
 
+const SUGGEST_PROGRESS_STEPS = [
+  'Analyse de la répartition actuelle du portefeuille…',
+  'Recherche de titres complémentaires…',
+  'Finalisation des 3 recommandations…',
+] as const;
+
+const ADVISE_PROGRESS_STEPS = [
+  'Synthèse des positions et scores…',
+  'Élaboration des arbitrages et cibles…',
+  "Finalisation du plan d'action…",
+] as const;
+
+const ADVISORY_PROGRESS_THRESHOLDS = [5, 15] as const;
+
 interface AdvisorySettingsPageProps {
   profile: ProfileOut;
   portfolio: PortfolioResponse | null;
@@ -17,9 +32,11 @@ interface AdvisorySettingsPageProps {
   budgetInput: string;
   onBudgetInputChange: (value: string) => void;
   suggestLoading: boolean;
+  suggestStartedAt?: number | null;
   suggestError: string | null;
   onRunSuggest: () => void;
   adviseLoading: boolean;
+  adviseStartedAt?: number | null;
   adviseError: string | null;
   onRunAdvise: () => void;
   onSelectSymbol: (symbol: string, options?: { intent?: 'buy' }) => void;
@@ -127,9 +144,11 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   budgetInput,
   onBudgetInputChange,
   suggestLoading,
+  suggestStartedAt = null,
   suggestError,
   onRunSuggest,
   adviseLoading,
+  adviseStartedAt = null,
   adviseError,
   onRunAdvise,
   onSelectSymbol,
@@ -181,11 +200,26 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             onClick={handleSuggest}
             disabled={suggestLoading || isPortfolioPendingEval}
             title={isPortfolioPendingEval ? pendingEvalMessage : undefined}
-            className="px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+              suggestLoading
+                ? 'bg-[#6366F1]/15 text-[#4F46E5] dark:text-[#A5B4FC] border border-[#6366F1]/30 cursor-wait'
+                : 'bg-[#6366F1] hover:bg-[#4F46E5] text-white disabled:opacity-50'
+            }`}
           >
-            {suggestLoading ? 'Génération…' : 'Générer 3 idées'}
+            {suggestLoading && <Sparkles className="w-3.5 h-3.5 animate-pulse shrink-0" />}
+            {suggestLoading ? 'En cours…' : 'Générer 3 idées'}
           </button>
         </div>
+
+        {suggestLoading && (
+          <AiProgressCard
+            title="Génération de 3 idées de diversification"
+            startedAt={suggestStartedAt}
+            steps={SUGGEST_PROGRESS_STEPS}
+            thresholds={ADVISORY_PROGRESS_THRESHOLDS}
+            hint="Vous pouvez changer d'onglet : la recherche continue en arrière-plan."
+          />
+        )}
 
         {isPortfolioPendingEval && (
           <p className="text-xs rounded-lg px-3 py-2 bg-[#F59E0B]/10 text-[#F59E0B] border border-[#F59E0B]/25">
@@ -261,11 +295,26 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             type="submit"
             disabled={adviseLoading || isPortfolioPendingEval}
             title={isPortfolioPendingEval ? pendingEvalMessage : undefined}
-            className="px-4 py-2 rounded-xl bg-[#6366F1] hover:bg-[#4F46E5] text-white text-xs font-semibold transition-colors disabled:opacity-50"
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-colors ${
+              adviseLoading
+                ? 'bg-[#6366F1]/15 text-[#4F46E5] dark:text-[#A5B4FC] border border-[#6366F1]/30 cursor-wait'
+                : 'bg-[#6366F1] hover:bg-[#4F46E5] text-white disabled:opacity-50'
+            }`}
           >
-            {adviseLoading ? 'Analyse…' : 'Lancer le diagnostic'}
+            {adviseLoading && <Sparkles className="w-3.5 h-3.5 animate-pulse shrink-0" />}
+            {adviseLoading ? 'En cours…' : 'Lancer le diagnostic'}
           </button>
         </form>
+
+        {adviseLoading && (
+          <AiProgressCard
+            title="Diagnostic de portefeuille en cours"
+            startedAt={adviseStartedAt}
+            steps={ADVISE_PROGRESS_STEPS}
+            thresholds={ADVISORY_PROGRESS_THRESHOLDS}
+            hint="Vous pouvez changer d'onglet : le diagnostic continue en arrière-plan."
+          />
+        )}
 
         {isPortfolioPendingEval && (
           <p className="text-xs rounded-lg px-3 py-2 bg-[#F59E0B]/10 text-[#F59E0B] border border-[#F59E0B]/25">
