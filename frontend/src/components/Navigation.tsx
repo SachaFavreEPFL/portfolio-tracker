@@ -22,7 +22,7 @@ interface NavigationProps {
 const TABS: { id: NavTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'portfolio', label: 'Portefeuille', shortLabel: 'Portefeuille', icon: Briefcase },
   { id: 'stock', label: 'Actions & Eval', shortLabel: 'Actions', icon: LineChart },
-  { id: 'advisory', label: 'Conseils & Alertes', shortLabel: 'Conseils', icon: Sparkles },
+  { id: 'advisory', label: 'Conseils', shortLabel: 'Conseils', icon: Sparkles },
   { id: 'profile', label: 'Profil / Connexion', shortLabel: 'Profil', icon: UserCircle2 },
 ];
 

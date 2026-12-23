@@ -65,6 +65,15 @@ export const ALLOCATION_PALETTE = [
   '#0EA5E9', // Sky
 ] as const;
 
+// Palettes distinctes pour éviter que les vues à peu de catégories (Type, Devises) ne soient visuellement identiques.
+const DIMENSION_PALETTES: Readonly<Record<AllocationDimension, readonly string[]>> = {
+  symbol: ALLOCATION_PALETTE,
+  sector: ALLOCATION_PALETTE,
+  country: ALLOCATION_PALETTE,
+  quote_type: ['#10B981', '#F59E0B', '#0EA5E9', '#EC4899', '#6366F1'],
+  currency: ['#06B6D4', '#8B5CF6', '#F43F5E', '#14B8A6', '#3B82F6', '#F59E0B', '#EC4899', '#0EA5E9'],
+};
+
 export const OVERWEIGHT_COLOR = '#EF4444';
 export const FALLBACK_COLOR = '#64748B';
 export const CASH_COLOR = '#475569';
@@ -287,6 +296,7 @@ export function buildAllocationGroups(
   groups.sort((a, b) => b.weight_pct - a.weight_pct);
 
   // Assign colors after sorting so top slices always receive the strongest palette tones.
+  const palette = DIMENSION_PALETTES[dimension];
   let paletteIdx = 0;
   return groups.map((group) => {
     if (group.key === CASH_GROUP_KEY) {
@@ -298,7 +308,7 @@ export function buildAllocationGroups(
     if (group.isFallback) {
       return { ...group, color: FALLBACK_COLOR };
     }
-    const color = ALLOCATION_PALETTE[paletteIdx % ALLOCATION_PALETTE.length];
+    const color = palette[paletteIdx % palette.length];
     paletteIdx += 1;
     return { ...group, color };
   });
