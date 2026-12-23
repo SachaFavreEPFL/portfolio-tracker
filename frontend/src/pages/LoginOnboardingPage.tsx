@@ -88,7 +88,6 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
   // AlertSettings
   const [alerts, setAlerts] = useState<AlertSettings>(profile.alerts);
   const [scoreDropInput, setScoreDropInput] = useState(String(profile.alerts.score_drop_threshold));
-  const [cooldownInput, setCooldownInput] = useState(String(profile.alerts.cooldown_hours));
   const [alertsSaving, setAlertsSaving] = useState(false);
   const [alertsTesting, setAlertsTesting] = useState(false);
   const [pushLoading, setPushLoading] = useState(false);
@@ -110,7 +109,6 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
   useEffect(() => {
     setAlerts(profile.alerts);
     setScoreDropInput(String(profile.alerts.score_drop_threshold));
-    setCooldownInput(String(profile.alerts.cooldown_hours));
   }, [profile.alerts]);
 
   useEffect(() => {
@@ -163,7 +161,6 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
     e.preventDefault();
     setAlertsMsg(null);
     const parsedScoreDrop = Number(scoreDropInput);
-    const parsedCooldown = Number(cooldownInput);
     if (
       scoreDropInput.trim() === '' ||
       !Number.isFinite(parsedScoreDrop) ||
@@ -176,27 +173,14 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
       });
       return;
     }
-    if (
-      cooldownInput.trim() === '' ||
-      !Number.isFinite(parsedCooldown) ||
-      parsedCooldown < 0
-    ) {
-      setAlertsMsg({
-        type: 'error',
-        text: 'Le cooldown doit être un nombre d’heures positif ou nul.',
-      });
-      return;
-    }
     setAlertsSaving(true);
     try {
       const updated = await api.updateAlerts({
         ...alerts,
         score_drop_threshold: Math.round(parsedScoreDrop),
-        cooldown_hours: Math.round(parsedCooldown),
       });
       setAlerts(updated);
       setScoreDropInput(String(updated.score_drop_threshold));
-      setCooldownInput(String(updated.cooldown_hours));
       onProfileUpdated({ ...profile, alerts: updated });
       setAlertsMsg({ type: 'ok', text: 'Paramètres d’alertes enregistrés.' });
     } catch (err) {
@@ -427,34 +411,19 @@ const AuthenticatedProfileSettings: React.FC<AuthenticatedProfileSettingsProps> 
           />
         </label>
 
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
-              Chute de score min. (/100)
-            </label>
-            <input
-              type="number"
-              required
-              min={1}
-              max={100}
-              value={scoreDropInput}
-              onChange={(e) => setScoreDropInput(e.target.value)}
-              className="input-surface w-full px-3 py-2 text-sm tabular-nums"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
-              Cooldown (heures)
-            </label>
-            <input
-              type="number"
-              required
-              min={0}
-              value={cooldownInput}
-              onChange={(e) => setCooldownInput(e.target.value)}
-              className="input-surface w-full px-3 py-2 text-sm tabular-nums"
-            />
-          </div>
+        <div>
+          <label className="block text-xs text-slate-500 dark:text-[#94A3B8] mb-1">
+            Chute de score min. (/100)
+          </label>
+          <input
+            type="number"
+            required
+            min={1}
+            max={100}
+            value={scoreDropInput}
+            onChange={(e) => setScoreDropInput(e.target.value)}
+            className="input-surface w-full px-3 py-2 text-sm tabular-nums"
+          />
         </div>
 
         {alertsMsg && (

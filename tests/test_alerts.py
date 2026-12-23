@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from portfolio_tracker.alerts import (
     JsonAlertStateStore,
-    alert_cooldown_key,
     compute_profile_weights,
     create_alert_state_store,
     evaluate_profile_alerts,
-    filter_alerts_by_cooldown,
 )
 from portfolio_tracker.contracts import (
     AlertSettings,
@@ -335,54 +333,58 @@ def test_compute_profile_weights_returns_empty_when_cash_currency_mismatches_wit
     assert compute_profile_weights(profile, entries, market_data=None) == {}
 
 
-def test_filter_alerts_by_cooldown_prevents_duplicates_until_expiry() -> None:
-    t0 = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
-    alert = StockAlert(
+def test_overweight_alert_fires_only_on_threshold_crossing() -> None:
+    profile = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+        cash=1000.0,
+        max_position_pct=25.0,
+    )
+    # 100 * 2 / 1200 = 16.7% <= 25% -> 200 * 2 / 1400 = 28.6% > 25%
+    below = _make_entry("AAPL", price=100.0, currency="EUR")
+    above = _make_entry("AAPL", price=200.0, currency="EUR")
+
+    crossed = evaluate_profile_alerts(
+        profile,
+        previous_entries={"AAPL": below},
+        current_entries={"AAPL": above},
+    )
+    assert [a.kind for a in crossed] == ["REBALANCE"]
+
+    # Déjà surpondérée (28.6% > 25%) -> ne se redéclenche pas
+    stayed_above = evaluate_profile_alerts(
+        profile,
+        previous_entries={"AAPL": above},
+        current_entries={"AAPL": _make_entry("AAPL", price=210.0, currency="EUR")},
+    )
+    assert stayed_above == []
+
+
+def test_json_alert_state_store_records_global_history(tmp_path: Path) -> None:
+    store = JsonAlertStateStore(directory=tmp_path)
+    assert store.list_history() == []
+
+    ts1 = datetime(2026, 12, 16, 9, 30, tzinfo=UTC)
+    ts2 = datetime(2026, 12, 16, 10, 30, tzinfo=UTC)
+    a1 = StockAlert(
         symbol="NVDA",
         kind="WATCH",
         title="Dégradation à CONSERVER",
         detail="Verdict passé de ACHAT à CONSERVER.",
     )
-
-    first_batch, state_after_first = filter_alerts_by_cooldown(
-        [alert],
-        state={},
-        cooldown_hours=168,
-        now=t0,
+    a2 = StockAlert(
+        symbol="AAPL",
+        kind="REBALANCE",
+        title="Passage à VENDRE",
+        detail="Verdict passé de CONSERVER à VENDRE.",
     )
-    assert first_batch == [alert]
-    assert alert_cooldown_key("NVDA", "WATCH") in state_after_first
+    store.record_alerts([a1], now=ts1)
+    store.record_alerts([a2], now=ts2)
 
-    # 72h plus tard : encore dans le cooldown de 168h
-    second_batch, _ = filter_alerts_by_cooldown(
-        [alert],
-        state=state_after_first,
-        cooldown_hours=168,
-        now=t0 + timedelta(hours=72),
-    )
-    assert second_batch == []
-
-    # 168h plus tard : cooldown expiré
-    third_batch, _ = filter_alerts_by_cooldown(
-        [alert],
-        state=state_after_first,
-        cooldown_hours=168,
-        now=t0 + timedelta(hours=168),
-    )
-    assert third_batch == [alert]
-
-
-def test_json_alert_state_store_roundtrip_and_security(tmp_path: Path) -> None:
-    store = JsonAlertStateStore(directory=tmp_path)
-    assert store.load_state("p1") == {}
-
-    ts = datetime(2026, 12, 16, 9, 30, tzinfo=UTC)
-    store.save_state("p1", {"NVDA:PRICE_DROP": ts})
-    loaded = store.load_state("p1")
-    assert loaded == {"NVDA:PRICE_DROP": ts}
-
-    with pytest.raises(ValueError, match="profile_id invalide"):
-        store.load_state("../escape")
+    history = store.list_history()
+    assert [entry.symbol for entry in history] == ["AAPL", "NVDA"]
+    assert history[0].triggered_at == ts2
+    assert history[1].triggered_at == ts1
+    assert (tmp_path / "history.json").is_file()
 
 
 def test_alert_state_store_factory_defaults_to_json_locally(
@@ -573,36 +575,21 @@ def test_compute_profile_weights_ignores_unpriced_watchlist_positions() -> None:
     assert abs(sum(weights.values()) - 100.0) < 0.01
 
 
-def test_rebalance_sell_alert_not_suppressed_by_overweight_cooldown() -> None:
-    now = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
-    overweight_alert = StockAlert(
-        symbol="AAPL",
-        kind="REBALANCE",
-        title="Position surpondérée (35.0%)",
-        detail="Poids de 35.0% supérieur à la limite de 25.0%.",
+def test_rebalance_sell_alert_fires_even_when_already_overweight() -> None:
+    profile = _make_profile(
+        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)],
+        cash=1000.0,
+        max_position_pct=25.0,
     )
-    sell_alert = StockAlert(
-        symbol="AAPL",
-        kind="REBALANCE",
-        title="Passage à VENDRE",
-        detail="Verdict passé de CONSERVER à VENDRE (30/100).",
-    )
+    previous = _make_entry("AAPL", price=200.0, currency="EUR", verdict="CONSERVER", score=55)
+    current = _make_entry("AAPL", price=210.0, currency="EUR", verdict="VENDRE", score=30)
 
-    first, state = filter_alerts_by_cooldown(
-        [overweight_alert],
-        state={},
-        cooldown_hours=168,
-        now=now,
+    alerts = evaluate_profile_alerts(
+        profile,
+        previous_entries={"AAPL": previous},
+        current_entries={"AAPL": current},
     )
-    assert [a.title for a in first] == ["Position surpondérée (35.0%)"]
-
-    second, _state2 = filter_alerts_by_cooldown(
-        [overweight_alert, sell_alert],
-        state=state,
-        cooldown_hours=168,
-        now=now + timedelta(hours=24),
-    )
-    assert [a.title for a in second] == ["Passage à VENDRE"]
+    assert [a.title for a in alerts] == ["Passage à VENDRE"]
 
 
 def test_compute_profile_weights_returns_empty_on_missing_currency_with_known_currency() -> None:

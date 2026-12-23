@@ -262,7 +262,6 @@ from portfolio_tracker._web_security import (
 from portfolio_tracker.alerts import (
     create_alert_state_store,
     evaluate_profile_alerts,
-    filter_alerts_by_cooldown,
 )
 from portfolio_tracker.catalog_store import (
     _to_utc,
@@ -864,18 +863,8 @@ def _dispatch_refresh_alerts(
         try:
             if resolved_alert_store is None:
                 resolved_alert_store = get_alert_state_store()
-            state = resolved_alert_store.load_state(profile.id)
-            triggered, updated_state = filter_alerts_by_cooldown(
-                candidates,
-                state=state,
-                cooldown_hours=profile.alerts.cooldown_hours,
-                now=now,
-            )
-            if not triggered:
-                skipped_count += len(candidates)
-                continue
-
-            resolved_alert_store.save_state(profile.id, updated_state)
+            triggered = candidates
+            resolved_alert_store.record_alerts(triggered, now=now)
             if get_alert_inbox_store is not None:
                 if resolved_inbox_store is None:
                     resolved_inbox_store = get_alert_inbox_store()
@@ -1120,9 +1109,8 @@ class _AlertSettingsUpdateRequest(BaseModel):
     notify_rebalance: bool | None = None
     notify_watch: bool | None = None
     score_drop_threshold: int | None = Field(default=None, ge=1, le=100)
-    cooldown_hours: int | None = Field(default=None, ge=0, le=8760)
 
-    @field_validator("score_drop_threshold", "cooldown_hours", mode="before")
+    @field_validator("score_drop_threshold", mode="before")
     @classmethod
     def _reject_bool_numbers(cls, value: Any) -> Any:
         if isinstance(value, bool):

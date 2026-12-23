@@ -1,4 +1,4 @@
-"""Évaluation passive d'alertes d'évolution, anti-spam et stockage d'état par profil."""
+"""Évaluation passive d'alertes d'évolution et historique global des déclenchements."""
 
 from __future__ import annotations
 
@@ -6,16 +6,16 @@ import json
 import logging
 import math
 import os
-import re
 import tempfile
 import threading
+import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from portfolio_tracker.contracts import (
-    AlertKind,
+    AlertHistoryEntry,
     AlertStateStore,
     CatalogEntry,
     MarketDataProvider,
@@ -38,7 +38,7 @@ from portfolio_tracker.portfolio_math import (
 logger = logging.getLogger(__name__)
 
 ALERTS_STATE_DIR_ENV_VAR = "PORTFOLIO_ALERTS_STATE_DIR"
-_PROFILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
+DEFAULT_ALERT_HISTORY_FILENAME = "history.json"
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -46,18 +46,6 @@ def _to_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
-
-
-def _validate_profile_id(profile_id: Any) -> str:
-    """Valide un identifiant de profil pour le stockage d'alertes."""
-    if not isinstance(profile_id, str):
-        raise ValueError("profile_id doit être une chaîne de caractères non vide.")
-    cleaned = profile_id.strip()
-    if not cleaned:
-        raise ValueError("profile_id ne peut pas être vide.")
-    if _PROFILE_ID_PATTERN.fullmatch(cleaned) is None or ".." in cleaned:
-        raise ValueError(f"profile_id invalide pour le stockage d'alertes : {profile_id!r}.")
-    return cleaned
 
 
 def _resolve_default_alerts_state_dir() -> Path:
@@ -70,26 +58,6 @@ def _resolve_default_alerts_state_dir() -> Path:
     if (repo_root / "pyproject.toml").is_file():
         return repo_root / "data" / "alerts" / "state"
     return Path.cwd() / "data" / "alerts" / "state"
-
-
-def alert_cooldown_key(symbol: str, kind: AlertKind, *, reason: str | None = None) -> str:
-    """Retourne la clé canonique de cooldown pour un couple (symbole, type d'alerte)."""
-    base = f"{symbol.strip().upper()}:{kind}"
-    if reason:
-        return f"{base}:{reason}"
-    return base
-
-
-def _alert_cooldown_reason(alert: StockAlert) -> str | None:
-    """Distingue les causes de REBALANCE pour qu'un passage à VENDRE ne soit pas masqué."""
-    if alert.kind != "REBALANCE":
-        return None
-    has_sell = "VENDRE" in alert.title
-    if alert.title.startswith("Rééquilibrage recommandé"):
-        return "OVERWEIGHT_SELL"
-    if has_sell:
-        return "SELL"
-    return "OVERWEIGHT"
 
 
 class _CatalogFallbackMarketDataProvider:
@@ -223,15 +191,23 @@ def _evaluate_rebalance_alert(
     symbol: str,
     is_holder: bool,
     weight_pct: float | None,
+    previous_weight_pct: float | None,
     profile: PortfolioProfile,
     previous: CatalogEntry | None,
     current: CatalogEntry,
 ) -> StockAlert | None:
-    """Évalue la règle REBALANCE sur position détenue (surpondération ou passage à VENDRE)."""
+    """Évalue la règle REBALANCE sur position détenue (franchissement de seuil ou passage à VENDRE)."""
     if not is_holder or not profile.alerts.notify_rebalance:
         return None
 
-    is_overweight = weight_pct is not None and weight_pct > profile.max_position_pct
+    was_overweight = (
+        previous_weight_pct is not None and previous_weight_pct > profile.max_position_pct
+    )
+    is_overweight = (
+        weight_pct is not None
+        and weight_pct > profile.max_position_pct
+        and not was_overweight
+    )
     prev_eval = previous.evaluation if previous is not None else None
     curr_eval = current.evaluation
     became_sell = (
@@ -349,6 +325,7 @@ def evaluate_profile_alerts(
     previous_entries: Mapping[str, CatalogEntry | None],
     current_entries: Mapping[str, CatalogEntry],
     weights_by_symbol: Mapping[str, float] | None = None,
+    previous_weights_by_symbol: Mapping[str, float] | None = None,
     market_data: MarketDataProvider | None = None,
 ) -> list[StockAlert]:
     """Évalue les règles REBALANCE et WATCH pour un profil donné."""
@@ -362,6 +339,22 @@ def evaluate_profile_alerts(
         if weights_by_symbol is not None
         else compute_profile_weights(profile, current_entries, market_data=market_data)
     )
+    if previous_weights_by_symbol is not None:
+        resolved_previous_weights = previous_weights_by_symbol
+    elif weights_by_symbol is None:
+        non_null_previous = {
+            symbol: entry
+            for symbol, entry in previous_entries.items()
+            if entry is not None
+        }
+        held_symbols = [p.symbol for p in profile.snapshot.positions if p.shares > 0]
+        resolved_previous_weights = (
+            compute_profile_weights(profile, non_null_previous, market_data=market_data)
+            if held_symbols and all(symbol in non_null_previous for symbol in held_symbols)
+            else {}
+        )
+    else:
+        resolved_previous_weights = {}
 
     alerts: list[StockAlert] = []
     for position in profile.snapshot.positions:
@@ -372,12 +365,14 @@ def evaluate_profile_alerts(
 
         is_holder = position.shares > 0
         weight_pct = resolved_weights.get(symbol)
+        previous_weight_pct = resolved_previous_weights.get(symbol)
         previous = previous_entries.get(symbol)
 
         rebalance_alert = _evaluate_rebalance_alert(
             symbol=symbol,
             is_holder=is_holder,
             weight_pct=weight_pct,
+            previous_weight_pct=previous_weight_pct,
             profile=profile,
             previous=previous,
             current=current,
@@ -398,76 +393,8 @@ def evaluate_profile_alerts(
     return alerts
 
 
-def filter_alerts_by_cooldown(
-    alerts: Sequence[StockAlert],
-    *,
-    state: Mapping[str, datetime],
-    cooldown_hours: int,
-    now: datetime,
-) -> tuple[list[StockAlert], dict[str, datetime]]:
-    """Filtre les alertes déjà envoyées pendant la fenêtre de cooldown et met à jour l'état."""
-    now_utc = _to_utc(now)
-    updated_state = {key: _to_utc(ts) for key, ts in state.items()}
-    cooldown_delta = timedelta(hours=cooldown_hours)
-    triggered: list[StockAlert] = []
-
-    for alert in alerts:
-        key = alert_cooldown_key(alert.symbol, alert.kind, reason=_alert_cooldown_reason(alert))
-        last_sent = updated_state.get(key)
-        if cooldown_hours > 0 and last_sent is not None:
-            if (now_utc - last_sent) < cooldown_delta:
-                continue
-        triggered.append(alert)
-        updated_state[key] = now_utc
-
-    return triggered, updated_state
-
-
-def _serialize_alert_state(
-    state: Mapping[str, datetime],
-    *,
-    error_cls: type[Exception],
-) -> str:
-    serialized = {
-        key: _to_utc(ts).isoformat()
-        for key, ts in sorted(state.items())
-    }
-    try:
-        return json.dumps(serialized, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    except (TypeError, ValueError) as exc:
-        raise error_cls(f"Impossible de sérialiser l'état d'alertes : {exc}") from exc
-
-
-def _deserialize_alert_state(
-    raw: str,
-    *,
-    source_label: str,
-    error_cls: type[Exception],
-) -> dict[str, datetime]:
-    try:
-        payload = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise error_cls(f"Contenu JSON invalide dans {source_label} : {exc}") from exc
-
-    if not isinstance(payload, dict):
-        raise error_cls(f"État d'alertes invalide dans {source_label} : objet JSON attendu.")
-
-    parsed: dict[str, datetime] = {}
-    for raw_key, raw_ts in payload.items():
-        if not isinstance(raw_key, str) or not isinstance(raw_ts, str):
-            raise error_cls(f"Entrée d'état invalide dans {source_label} pour {raw_key!r}.")
-        try:
-            dt = datetime.fromisoformat(raw_ts)
-        except ValueError as exc:
-            raise error_cls(
-                f"Horodatage invalide dans {source_label} pour {raw_key!r} : {raw_ts!r}."
-            ) from exc
-        parsed[raw_key] = _to_utc(dt)
-    return parsed
-
-
 class JsonAlertStateStore(AlertStateStore):
-    """Stockage JSON local atomique de l'historique d'envoi d'alertes par profil."""
+    """Historique global JSON local atomique des alertes déclenchées (non trié par profil)."""
 
     def __init__(self, directory: Path | None = None) -> None:
         self._directory = (
@@ -479,27 +406,64 @@ class JsonAlertStateStore(AlertStateStore):
     def directory(self) -> Path:
         return self._directory
 
-    def _state_path(self, profile_id: str) -> Path:
-        validated = _validate_profile_id(profile_id)
-        return self._directory / f"{validated}.json"
+    def _history_path(self) -> Path:
+        return self._directory / DEFAULT_ALERT_HISTORY_FILENAME
 
-    def load_state(self, profile_id: str) -> dict[str, datetime]:
-        path = self._state_path(profile_id)
-        with self._lock:
-            if not path.exists():
-                return {}
-            try:
-                raw = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise JsonStoreError(
-                    f"Impossible de lire l'état d'alertes {path} : {exc}"
-                ) from exc
-        return _deserialize_alert_state(raw, source_label=str(path), error_cls=JsonStoreError)
+    def _load_unlocked(self, path: Path) -> list[AlertHistoryEntry]:
+        if not path.exists():
+            return []
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise JsonStoreError(
+                f"Impossible de lire l'historique d'alertes {path} : {exc}"
+            ) from exc
+        try:
+            payload = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise JsonStoreError(
+                f"Contenu JSON invalide dans {path} : {exc}"
+            ) from exc
+        if not isinstance(payload, list):
+            raise JsonStoreError(
+                f"Historique d'alertes invalide dans {path} : liste JSON attendu."
+            )
+        return [AlertHistoryEntry.model_validate(item) for item in payload]
 
-    def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None:
-        path = self._state_path(profile_id)
-        payload = _serialize_alert_state(state, error_cls=JsonStoreError)
+    def record_alerts(
+        self,
+        alerts: Sequence[StockAlert],
+        *,
+        now: datetime | None = None,
+    ) -> list[AlertHistoryEntry]:
+        """Ajoute chaque alerte déclenchée dans `history.json` sans clé de profil."""
+        if not alerts:
+            return []
+        timestamp = _to_utc(now) if now is not None else datetime.now(UTC)
+        new_entries = [
+            AlertHistoryEntry(
+                id=uuid.uuid4().hex,
+                symbol=alert.symbol,
+                kind=alert.kind,
+                title=alert.title,
+                detail=alert.detail,
+                triggered_at=timestamp,
+            )
+            for alert in alerts
+        ]
+        path = self._history_path()
         with self._lock:
+            existing = self._load_unlocked(path)
+            merged = existing + new_entries
+            serialized = (
+                json.dumps(
+                    [entry.model_dump(mode="json") for entry in merged],
+                    indent=2,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                + "\n"
+            )
             tmp_path: str | None = None
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -509,12 +473,12 @@ class JsonAlertStateStore(AlertStateStore):
                     suffix=".tmp",
                 )
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
+                    handle.write(serialized)
                 os.replace(tmp_path, path)
                 tmp_path = None
             except OSError as exc:
                 raise JsonStoreError(
-                    f"Impossible d'enregistrer l'état d'alertes {path} : {exc}"
+                    f"Impossible d'enregistrer l'historique d'alertes {path} : {exc}"
                 ) from exc
             finally:
                 if tmp_path is not None and os.path.exists(tmp_path):
@@ -522,6 +486,17 @@ class JsonAlertStateStore(AlertStateStore):
                         os.unlink(tmp_path)
                     except OSError:
                         pass
+        return new_entries
+
+    def list_history(self, *, limit: int = 100) -> list[AlertHistoryEntry]:
+        """Retourne l'historique global des alertes déclenchées, du plus récent au plus ancien."""
+        if limit <= 0:
+            return []
+        path = self._history_path()
+        with self._lock:
+            entries = self._load_unlocked(path)
+        entries.sort(key=lambda item: item.triggered_at, reverse=True)
+        return entries[:limit]
 
 
 def create_alert_state_store(

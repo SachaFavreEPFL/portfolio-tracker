@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from portfolio_tracker.contracts import (
     MAX_POSITION_SHARES,
     AccountType,
+    AlertHistoryEntry,
     AlertSettings,
     AlertStateStore,
     ApiUsageLog,
@@ -1138,23 +1139,12 @@ class FirestoreCatalogStore(_BaseFirestoreStore, StockCatalogStore):
         return entries
 
 
-def _parse_firestore_timestamp(raw_ts: Any, *, key: str, profile_id: str) -> datetime:
-    if isinstance(raw_ts, datetime):
-        return _to_utc(raw_ts)
-    if isinstance(raw_ts, str):
-        try:
-            return _to_utc(datetime.fromisoformat(raw_ts))
-        except ValueError as exc:
-            raise FirestoreStoreError(
-                f"Horodatage invalide dans alert_states/{profile_id} pour '{key}' : {raw_ts!r}."
-            ) from exc
-    raise FirestoreStoreError(
-        f"Horodatage invalide dans alert_states/{profile_id} pour '{key}'."
-    )
-
-
 class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
-    """Stockage Firestore (collection `alert_states`) de l'historique d'alertes par profil."""
+    """Historique global Firestore (collection `alert_states`) des alertes déclenchées.
+
+    Les documents ne sont plus indexés par profil : chaque déclenchement est
+    enregistré sous son propre identifiant avec son horodatage UTC.
+    """
 
     def __init__(
         self,
@@ -1171,64 +1161,91 @@ class FirestoreAlertStateStore(_BaseFirestoreStore, AlertStateStore):
             client=client,
         )
 
-    def load_state(self, profile_id: str) -> dict[str, datetime]:
-        """Charge les derniers horodatages d'alertes (UTC) pour un profil."""
-        validated_id = _validate_profile_id(profile_id)
-        doc_ref = self._collection().document(validated_id)
-        try:
-            snapshot = _call_with_timeout(doc_ref.get)
-        except FirestoreStoreError:
-            raise
-        except GoogleAPIError as exc:
-            raise FirestoreStoreError(
-                f"Erreur Firestore lors de la lecture de alert_states/{validated_id} : {exc}"
-            ) from exc
-        except Exception as exc:
-            raise FirestoreStoreError(
-                f"Impossible de lire alert_states/{validated_id} : {exc}"
-            ) from exc
-
-        if not getattr(snapshot, "exists", False):
-            return {}
-
-        data = snapshot.to_dict()
-        if data is None:
-            return {}
-        if not isinstance(data, Mapping):
-            raise FirestoreStoreError(
-                f"État d'alertes invalide dans alert_states/{validated_id} : dictionnaire attendu."
+    def record_alerts(
+        self,
+        alerts: Sequence[StockAlert],
+        *,
+        now: datetime | None = None,
+    ) -> list[AlertHistoryEntry]:
+        """Enregistre chaque alerte déclenchée dans `alert_states` sans clé de profil."""
+        if not alerts:
+            return []
+        timestamp = _to_utc(now) if now is not None else datetime.now(UTC)
+        recorded: list[AlertHistoryEntry] = []
+        col = self._collection()
+        for alert in alerts:
+            entry = AlertHistoryEntry(
+                id=uuid.uuid4().hex,
+                symbol=alert.symbol,
+                kind=alert.kind,
+                title=alert.title,
+                detail=alert.detail,
+                triggered_at=timestamp,
             )
-
-        parsed: dict[str, datetime] = {}
-        for raw_key, raw_ts in data.items():
-            if not isinstance(raw_key, str):
+            payload = {
+                "id": entry.id,
+                "symbol": entry.symbol,
+                "kind": entry.kind,
+                "title": entry.title,
+                "detail": entry.detail,
+                "triggered_at": entry.triggered_at,
+            }
+            doc_ref = col.document(entry.id)
+            try:
+                _call_with_timeout(doc_ref.set, payload)
+            except FirestoreStoreError:
+                raise
+            except GoogleAPIError as exc:
                 raise FirestoreStoreError(
-                    f"Clé invalide dans alert_states/{validated_id} : {raw_key!r}."
-                )
-            parsed[raw_key] = _parse_firestore_timestamp(
-                raw_ts,
-                key=raw_key,
-                profile_id=validated_id,
-            )
-        return parsed
+                    f"Erreur Firestore lors de l'écriture dans alert_states/{entry.id} : {exc}"
+                ) from exc
+            except Exception as exc:
+                raise FirestoreStoreError(
+                    f"Impossible d'enregistrer dans alert_states/{entry.id} : {exc}"
+                ) from exc
+            recorded.append(entry)
+        return recorded
 
-    def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None:
-        """Sauvegarde les horodatages d'alertes (UTC) d'un profil dans Firestore via transaction."""
-        validated_id = _validate_profile_id(profile_id)
-        payload = {key: _to_utc(ts) for key, ts in sorted(state.items())}
-        doc_ref = self._collection().document(validated_id)
+    def list_history(self, *, limit: int = 100) -> list[AlertHistoryEntry]:
+        """Retourne l'historique global des alertes déclenchées, du plus récent au plus ancien."""
+        if limit <= 0:
+            return []
         try:
-            self._save_doc_transactional(doc_ref, payload)
+            snapshots = _call_with_timeout(lambda: list(self._collection().stream()))
         except FirestoreStoreError:
             raise
         except GoogleAPIError as exc:
             raise FirestoreStoreError(
-                f"Erreur Firestore lors de l'écriture de alert_states/{validated_id} : {exc}"
+                f"Erreur Firestore lors de la lecture de alert_states : {exc}"
             ) from exc
         except Exception as exc:
             raise FirestoreStoreError(
-                f"Impossible d'enregistrer alert_states/{validated_id} : {exc}"
+                f"Impossible de lire alert_states : {exc}"
             ) from exc
+
+        entries: list[AlertHistoryEntry] = []
+        for snapshot in snapshots:
+            raw = snapshot.to_dict()
+            if not isinstance(raw, Mapping):
+                continue
+            payload = dict(raw)
+            payload.setdefault("id", getattr(snapshot, "id", ""))
+            raw_ts = payload.get("triggered_at")
+            if isinstance(raw_ts, str):
+                try:
+                    payload["triggered_at"] = _to_utc(datetime.fromisoformat(raw_ts))
+                except ValueError:
+                    continue
+            elif isinstance(raw_ts, datetime):
+                payload["triggered_at"] = _to_utc(raw_ts)
+            try:
+                entries.append(AlertHistoryEntry.model_validate(payload))
+            except ValidationError:
+                # Ignore les anciens documents par profil qui n'ont pas le schéma d'historique.
+                continue
+
+        entries.sort(key=lambda item: item.triggered_at, reverse=True)
+        return entries[:limit]
 
 
 class AlertInboxStore(Protocol):

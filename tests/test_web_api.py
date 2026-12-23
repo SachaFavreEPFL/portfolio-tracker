@@ -653,11 +653,12 @@ def test_business_api_endpoints_and_strict_session_isolation(
 
     patch_alerts = alice_client.patch(
         "/api/profile/alerts",
-        json={"enabled": False, "cooldown_hours": 48},
+        json={"enabled": False, "score_drop_threshold": 15},
     )
     assert patch_alerts.status_code == 200
     assert patch_alerts.json()["enabled"] is False
-    assert patch_alerts.json()["cooldown_hours"] == 48
+    assert patch_alerts.json()["score_drop_threshold"] == 15
+    assert "cooldown_hours" not in patch_alerts.json()
 
     # Vérifie que Bob n'a subi aucune mutation ni fuite
     bob_me = bob_client.get("/api/me").json()
@@ -2345,12 +2346,14 @@ def test_api_alerts_list_ack_and_refresh_catalog_inbox(
         name="Alice",
         email="alice@example.com",
         positions=[PortfolioPosition(symbol="AAPL", shares=2)],
+        cash=600.0,
     )
     bob = _make_profile(
         profile_id="bob",
         name="Bob",
         email="bob@example.com",
         positions=[PortfolioPosition(symbol="NVDA", shares=1)],
+        cash=600.0,
     )
     store = _FakePortfolioStore(PreferencesConfig(profiles=[alice, bob]))
     catalog_store = JsonCatalogStore(directory=tmp_path / "catalog")
@@ -2358,7 +2361,7 @@ def test_api_alerts_list_ack_and_refresh_catalog_inbox(
     catalog_store.save_entry(
         CatalogEntry(
             symbol="AAPL",
-            stock=StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            stock=StockData(symbol="AAPL", name="Apple", price=100.0, currency="USD"),
             evaluation=StockEvaluation(
                 symbol="AAPL",
                 verdict="CONSERVER",
@@ -3529,7 +3532,7 @@ def test_api_input_bounds_return_422(
 
     # Profil / alertes / conseil / ack
     assert client.patch("/api/profile", json={"base_currency": "ABCDEFGHIJK"}).status_code == 422
-    assert client.patch("/api/profile/alerts", json={"cooldown_hours": 8761}).status_code == 422
+    assert client.patch("/api/profile/alerts", json={"score_drop_threshold": 101}).status_code == 422
     assert client.post("/api/advise", json={"budget_amount": 1_000_000_001}).status_code == 422
     assert (
         client.post("/api/alerts/ack", json={"alert_ids": [f"a{i}" for i in range(101)]}).status_code

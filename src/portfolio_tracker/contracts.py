@@ -8,7 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MAX_COMMENT_LENGTH = 200
 MAX_RATIONALE_LENGTH = 280
 MAX_DIAGNOSIS_LENGTH = 240
-MAX_COOLDOWN_HOURS = 8760
 MAX_BASE_CURRENCY_LENGTH = 10
 MAX_POSITION_SHARES = 1_000_000_000.0
 MAX_POSITION_AVG_COST = 1_000_000_000.0
@@ -312,7 +311,6 @@ class AlertSettings(BaseModel):
     notify_rebalance: bool = True
     notify_watch: bool = True
     score_drop_threshold: int = Field(default=10, ge=1, le=100)
-    cooldown_hours: int = Field(default=168, ge=0, le=MAX_COOLDOWN_HOURS)
 
     @model_validator(mode="before")
     @classmethod
@@ -329,7 +327,6 @@ class AlertSettings(BaseModel):
 
     @field_validator(
         "score_drop_threshold",
-        "cooldown_hours",
         mode="before",
     )
     @classmethod
@@ -389,12 +386,47 @@ class PendingAlert(BaseModel):
         return value.astimezone(UTC)
 
 
+class AlertHistoryEntry(BaseModel):
+    """Entrée d'historique global de déclenchement d'une alerte (non triée par profil)."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False, extra="ignore")
+
+    id: str
+    symbol: str
+    kind: AlertKind
+    title: str
+    detail: str
+    triggered_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("id", "title", "detail", mode="before")
+    @classmethod
+    def _validate_non_empty_texts(cls, value: Any) -> str:
+        return _require_non_empty_str(value)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return normalize_symbol(value, field_name="symbol")
+
+    @field_validator("triggered_at", mode="after")
+    @classmethod
+    def _normalize_triggered_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+
 class AlertStateStore(Protocol):
-    """Contrat de lecture/écriture de l'historique d'envoi d'alertes par profil."""
+    """Contrat d'enregistrement de l'historique global de déclenchement des alertes."""
 
-    def load_state(self, profile_id: str) -> dict[str, datetime]: ...
+    def record_alerts(
+        self,
+        alerts: Sequence[StockAlert],
+        *,
+        now: datetime | None = None,
+    ) -> list[AlertHistoryEntry]: ...
 
-    def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None: ...
+    def list_history(self, *, limit: int = 100) -> list[AlertHistoryEntry]: ...
 
 
 class PushSubscriptionKeys(BaseModel):

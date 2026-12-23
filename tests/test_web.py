@@ -1907,7 +1907,7 @@ def test_refresh_catalog_skips_gemini_and_writes_when_all_fresh_returns_200(
         "gemini_skipped": 2,
         "deleted": [],
         "errors": [],
-        "alerts": {"sent": 0, "triggered": 2, "skipped": 0, "errors": []},
+        "alerts": {"sent": 0, "triggered": 0, "skipped": 0, "errors": []},
     }
     assert evaluator.calls == []
     assert catalog_store.save_calls == ["AAPL", "MSFT"]
@@ -3144,7 +3144,7 @@ def test_refresh_catalog_evaluates_passive_alerts_with_cooldown(
     catalog_store.save_entry(
         CatalogEntry(
             symbol="AAPL",
-            stock=StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            stock=StockData(symbol="AAPL", name="Apple", price=100.0, currency="USD"),
             evaluation=StockEvaluation(
                 symbol="AAPL",
                 verdict="CONSERVER",
@@ -3201,7 +3201,7 @@ def test_refresh_catalog_evaluates_passive_alerts_with_cooldown(
     assert unread[0].kind == "REBALANCE"
     assert unread[0].symbol == "AAPL"
 
-    # 2e run immédiat : cooldown actif -> aucune nouvelle alerte déclenchée
+    # 2e run immédiat : pas de nouveau franchissement de seuil -> aucune nouvelle alerte déclenchée
     resp2 = client.post("/jobs/refresh-catalog", headers={MONTHLY_JOB_SECRET_HEADER: secret})
     assert resp2.status_code == 200
     body2 = resp2.json()

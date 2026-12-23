@@ -554,7 +554,6 @@ def test_alert_settings_defaults_validation_and_legacy_migration() -> None:
     assert defaults.notify_rebalance is True
     assert defaults.notify_watch is True
     assert defaults.score_drop_threshold == 10
-    assert defaults.cooldown_hours == 168
 
     # Rétrocompatibilité des anciens profils : migration douce + extra="ignore"
     legacy = AlertSettings.model_validate(
@@ -572,7 +571,7 @@ def test_alert_settings_defaults_validation_and_legacy_migration() -> None:
     assert legacy.notify_rebalance is False
     assert legacy.notify_watch is True
     assert legacy.score_drop_threshold == 15
-    assert legacy.cooldown_hours == 72
+    assert not hasattr(legacy, "cooldown_hours")
     assert not hasattr(legacy, "price_change_pct_threshold")
     assert not hasattr(legacy, "near_52w_margin_pct")
     assert not hasattr(legacy, "score_delta_threshold")
@@ -595,8 +594,6 @@ def test_alert_settings_defaults_validation_and_legacy_migration() -> None:
         {"score_drop_threshold": True},
         {"score_drop_threshold": 0},
         {"score_drop_threshold": 101},
-        {"cooldown_hours": False},
-        {"cooldown_hours": -1},
     ):
         with pytest.raises(ValidationError):
             AlertSettings.model_validate(bad_payload)
@@ -761,12 +758,7 @@ def test_portfolio_profile_id_rejects_path_traversal_characters() -> None:
             )
 
 
-def test_alert_settings_cooldown_hours_bounds_and_base_currency_length() -> None:
-    assert AlertSettings(cooldown_hours=8760).cooldown_hours == 8760
-
-    with pytest.raises(ValidationError):
-        AlertSettings(cooldown_hours=8761)
-
+def test_profile_base_currency_length() -> None:
     with pytest.raises(ValidationError):
         PortfolioProfile(
             id="alice",

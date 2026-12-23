@@ -925,52 +925,66 @@ def test_catalog_store_update_market_data_handles_google_errors() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_alert_state_store_load_and_save() -> None:
+def test_alert_state_store_records_global_history() -> None:
     client = _FakeFirestoreClient()
     store = FirestoreAlertStateStore(client=client)
 
-    assert store.load_state("sacha") == {}
+    assert store.list_history() == []
 
     ts_utc = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
     ts_offset = datetime(2026, 12, 18, 11, 0, tzinfo=timezone(timedelta(hours=2)))
-    store.save_state("sacha", {"b:key": ts_offset, "a:key": ts_utc})
+    from portfolio_tracker.contracts import StockAlert
 
-    raw_doc = client.collections[DEFAULT_ALERT_STATES_COLLECTION]["sacha"]
-    assert list(raw_doc.keys()) == ["a:key", "b:key"]
-    assert raw_doc["b:key"] == ts_offset.astimezone(UTC)
+    a1 = StockAlert(
+        symbol="AAPL",
+        kind="REBALANCE",
+        title="Passage à VENDRE",
+        detail="Verdict passé à VENDRE.",
+    )
+    a2 = StockAlert(
+        symbol="NVDA",
+        kind="WATCH",
+        title="Passage à ACHAT",
+        detail="Verdict passé à ACHAT.",
+    )
+    recorded1 = store.record_alerts([a1], now=ts_utc)
+    recorded2 = store.record_alerts([a2], now=ts_offset)
 
-    # Supporte aussi les chaînes ISO si présentes dans Firestore
-    client.collections[DEFAULT_ALERT_STATES_COLLECTION]["iso-user"] = {
-        "AAPL:LOW": "2026-12-18T10:00:00+00:00"
-    }
-    loaded_iso = store.load_state("iso-user")
-    assert loaded_iso == {"AAPL:LOW": datetime(2026, 12, 18, 10, 0, tzinfo=UTC)}
+    raw_col = client.collections[DEFAULT_ALERT_STATES_COLLECTION]
+    assert len(raw_col) == 2
+    assert "profile_id" not in raw_col[recorded1[0].id]
+    assert "profile_id" not in raw_col[recorded2[0].id]
+    assert raw_col[recorded1[0].id]["triggered_at"] == ts_utc
+    assert raw_col[recorded2[0].id]["triggered_at"] == ts_offset.astimezone(UTC)
+
+    history = store.list_history()
+    assert [entry.symbol for entry in history] == ["AAPL", "NVDA"]
 
 
-def test_alert_state_store_rejects_corrupted_data_and_google_errors() -> None:
+def test_alert_state_store_ignores_legacy_docs_and_wraps_google_errors() -> None:
     client = _FakeFirestoreClient(
         {
             DEFAULT_ALERT_STATES_COLLECTION: {
+                "legacy-profile": {"AAPL:LOW": "2026-12-18T10:00:00+00:00"},
                 "bad-type": "not-a-dict",
-                "bad-ts": {"AAPL:LOW": "not-a-date"},
             }
         }
     )
     store = FirestoreAlertStateStore(client=client)
+    assert store.list_history() == []
 
-    with pytest.raises(FirestoreStoreError, match="dictionnaire attendu"):
-        store.load_state("bad-type")
-    with pytest.raises(FirestoreStoreError, match="Horodatage invalide"):
-        store.load_state("bad-ts")
-    with pytest.raises(ValueError, match="profile_id"):
-        store.load_state("../bad")
+    from portfolio_tracker.contracts import StockAlert
 
+    sample = StockAlert(
+        symbol="AAPL",
+        kind="WATCH",
+        title="Passage à ACHAT",
+        detail="Verdict passé à ACHAT.",
+    )
     err = GoogleAPIError("permission denied")
     with pytest.raises(FirestoreStoreError):
-        FirestoreAlertStateStore(client=_FakeFirestoreClient(get_error=err)).load_state("sacha")
-    with pytest.raises(FirestoreStoreError):
-        FirestoreAlertStateStore(client=_FakeFirestoreClient(set_error=err)).save_state(
-            "sacha", {}
+        FirestoreAlertStateStore(client=_FakeFirestoreClient(set_error=err)).record_alerts(
+            [sample]
         )
 
 

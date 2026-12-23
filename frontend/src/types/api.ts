@@ -6,7 +6,6 @@ export interface AlertSettings {
   notify_rebalance: boolean;
   notify_watch: boolean;
   score_drop_threshold: number;
-  cooldown_hours: number;
 }
 
 export type AlertKind = 'REBALANCE' | 'WATCH';
