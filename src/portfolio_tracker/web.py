@@ -264,6 +264,12 @@ from portfolio_tracker.alerts import (
     evaluate_profile_alerts,
     filter_alerts_by_cooldown,
 )
+from portfolio_tracker.catalog_store import (
+    _to_utc,
+    create_catalog_store,
+    is_catalog_entry_fresh,
+    resolve_catalog_max_age,
+)
 from portfolio_tracker.contracts import (
     ADVISE_BUY_ACTIONS,
     MAX_CATALOG_ENTRIES,
@@ -322,16 +328,11 @@ from portfolio_tracker.firestore_store import (
     create_advisory_state_store,
     create_alert_inbox_store,
     create_api_usage_store,
+    create_portfolio_store,
     is_advisory_lock_active,
     sanitize_usage_error_message,
 )
-from portfolio_tracker.gcs_catalog import (
-    _to_utc,
-    create_catalog_store,
-    is_catalog_entry_fresh,
-    resolve_catalog_max_age,
-)
-from portfolio_tracker.gcs_store import GcsPreconditionError, create_portfolio_store
+from portfolio_tracker.json_store import StorePreconditionError
 from portfolio_tracker.market_data import (
     MarketDataError,
     StockNotFoundError,
@@ -2786,9 +2787,9 @@ def create_app(
             try:
                 store_instance.save_preferences(updated_config, version_token=version_token)
                 return candidate
-            except GcsPreconditionError as exc:
+            except StorePreconditionError as exc:
                 if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
-                    logger.error("Conflit GCS persistant lors de l'inscription : %s", sanitize_usage_error_message(str(exc)))
+                    logger.error("Conflit concurrentiel persistant lors de l'inscription : %s", sanitize_usage_error_message(str(exc)))
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail="Conflit concurrentiel lors de la création du compte. Réessayez.",
@@ -2907,10 +2908,10 @@ def create_app(
             try:
                 store_instance.save_preferences(updated_config, version_token=version_token)
                 return updated_profile
-            except GcsPreconditionError as exc:
+            except StorePreconditionError as exc:
                 if attempt >= MAX_OPTIMISTIC_SAVE_RETRIES:
                     logger.error(
-                        "Conflit GCS persistant après %s (%s).",
+                        "Conflit concurrentiel persistant après %s (%s).",
                         action_label,
                         sanitize_usage_error_message(str(exc)),
                     )

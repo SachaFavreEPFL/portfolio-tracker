@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from google.oauth2 import id_token
 
 from portfolio_tracker.alerts import JsonAlertStateStore
+from portfolio_tracker.catalog_store import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.contracts import (
     MAX_CATALOG_ENTRIES,
     MAX_PORTFOLIO_POSITIONS,
@@ -39,8 +40,7 @@ from portfolio_tracker.firestore_store import (
     InMemoryAlertInboxStore,
     InMemoryApiUsageStore,
 )
-from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
-from portfolio_tracker.gcs_store import GcsPreconditionError
+from portfolio_tracker.json_store import StorePreconditionError
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
 from portfolio_tracker.web import (
     CONTENT_SECURITY_POLICY,
@@ -90,7 +90,7 @@ class _FakePortfolioStore:
         self.save_calls += 1
         if self.remaining_precondition_failures > 0:
             self.remaining_precondition_failures -= 1
-            raise GcsPreconditionError("Conflit optimiste simulé")
+            raise StorePreconditionError("Conflit optimiste simulé")
         self.config = config
         self.version += 1
 

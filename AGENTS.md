@@ -13,14 +13,13 @@ Application de suivi de portefeuille d'actions (Python / FastAPI / PWA) dévelop
   - `portfolio_math.py` : calculs de valorisation et d'allocation de portefeuille.
   - `alerts.py` : évaluation passive d'alertes d'évolution, anti-spam et stockage d'état par profil.
   - `json_store.py` : stockage local atomique de `preferences.json`.
-  - `gcs_store.py` : stockage des profils/préférences sur Google Cloud Storage (repli Firestore/local).
-  - `gcs_catalog.py` : catalogue de valeurs et données de marché sur GCS.
-  - `firestore_store.py` : stockage Google Cloud Firestore (mode Native) pour profils, catalogue et alertes.
+  - `catalog_store.py` : stockage local JSON du catalogue (`JsonCatalogStore`) et fabrique `create_catalog_store` (Firestore/JSON).
+  - `firestore_store.py` : stockage Google Cloud Firestore (mode Native) pour profils, catalogue, alertes et advisory.
   - `web.py` : service web FastAPI pour Cloud Run (API PWA et jobs Cloud Scheduler).
   - `data/` : données statiques embarquées (ex. `ticker_index.json` pour l'autocomplétion).
 - `frontend/` : PWA React / TypeScript / Vite / Tailwind CSS.
 - `tests/` : tests unitaires isolés (`pytest`, mocks, `tmp_path`, aucun appel réseau réel).
-- `scripts/` : lanceurs et utilitaires (`run.py`, `run_test.py`, `build_ticker_index.py`, `migrate_gcs_to_firestore.py`).
+- `scripts/` : lanceurs et utilitaires (`run.py`, `run_test.py`, `build_ticker_index.py`).
 - `harness/` : boucle de vérification déterministe (`check.py` : `ruff`, `mypy`, `pytest`).
 - `.agents/skills/` : rôles d'agents utilisables directement depuis le chat (`coder`, `test`, `doc`, `audit`, `verifier`, `orchestrator`).
 

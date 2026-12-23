@@ -10,6 +10,7 @@ import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -1918,6 +1919,37 @@ class InMemoryAdvisoryStateStore(AdvisoryStateStore):
             if current is None:
                 return
             self._states[validated_id] = current.model_copy(update={lock_field: None})
+
+
+def create_portfolio_store(
+    *,
+    project_id: str | None = None,
+    database: str | None = None,
+    json_path: Path | None = None,
+    client: Any | None = None,
+    require_firestore: bool | None = None,
+) -> PortfolioStore:
+    """Sélectionne FirestorePortfolioStore par défaut sur Cloud Run / GCP configuré, sinon JsonPortfolioStore."""
+    from portfolio_tracker.json_store import JsonPortfolioStore
+
+    resolved_project = resolve_firestore_project_id(project_id)
+    is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
+
+    if resolved_project or require_firestore is True:
+        return FirestorePortfolioStore(
+            project_id=resolved_project,
+            database=database,
+            client=client,
+        )
+
+    if is_cloud_run and json_path is None:
+        return FirestorePortfolioStore(
+            project_id=None,
+            database=database,
+            client=client,
+        )
+
+    return JsonPortfolioStore(path=json_path)
 
 
 def create_advisory_state_store(

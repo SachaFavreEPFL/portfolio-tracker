@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from portfolio_tracker.alerts import (
-    GcsAlertStateStore,
     JsonAlertStateStore,
     alert_cooldown_key,
     compute_profile_weights,
@@ -27,7 +26,6 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
     Verdict,
 )
-from portfolio_tracker.gcs_store import NotFound
 
 
 def _make_entry(
@@ -387,61 +385,16 @@ def test_json_alert_state_store_roundtrip_and_security(tmp_path: Path) -> None:
         store.load_state("../escape")
 
 
-class _FakeBlob:
-    def __init__(self, storage: dict[str, str], name: str) -> None:
-        self._storage = storage
-        self._name = name
-
-    def download_as_text(self, encoding: str = "utf-8") -> str:
-        _ = encoding
-        if self._name not in self._storage:
-            raise NotFound(self._name)
-        return self._storage[self._name]
-
-    def upload_from_string(self, data: str, content_type: str = "") -> None:
-        _ = content_type
-        self._storage[self._name] = data
-
-
-class _FakeBucket:
-    def __init__(self, storage: dict[str, str]) -> None:
-        self._storage = storage
-
-    def blob(self, name: str) -> _FakeBlob:
-        return _FakeBlob(self._storage, name)
-
-
-class _FakeGcsClient:
-    def __init__(self) -> None:
-        self.storage: dict[str, str] = {}
-
-    def bucket(self, name: str) -> _FakeBucket:
-        _ = name
-        return _FakeBucket(self.storage)
-
-
-def test_gcs_alert_state_store_roundtrip_and_factory(
+def test_alert_state_store_factory_defaults_to_json_locally(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    client = _FakeGcsClient()
-    store = GcsAlertStateStore("my-bucket", client=client)
-    assert store.load_state("p1") == {}
-
-    ts = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
-    store.save_state("p1", {"NVDA:WATCH": ts})
-    assert "alerts/state/p1.json" in client.storage
-    assert store.load_state("p1") == {"NVDA:WATCH": ts}
-
-    monkeypatch.delenv("PORTFOLIO_GCS_BUCKET", raising=False)
+    monkeypatch.delenv("PORTFOLIO_FIRESTORE_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("K_SERVICE", raising=False)
     local_store = create_alert_state_store(directory=tmp_path)
     assert isinstance(local_store, JsonAlertStateStore)
     assert local_store.directory == tmp_path
-
-    monkeypatch.setenv("PORTFOLIO_GCS_BUCKET", "prod-bucket")
-    gcs_store = create_alert_state_store(client=client)
-    assert isinstance(gcs_store, GcsAlertStateStore)
 
 
 class _StaticMarketDataProvider:

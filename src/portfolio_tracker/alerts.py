@@ -25,20 +25,11 @@ from portfolio_tracker.contracts import (
     StockData,
 )
 from portfolio_tracker.firestore_store import (
+    CLOUD_RUN_SERVICE_ENV_VAR,
     FirestoreAlertStateStore,
     resolve_firestore_project_id,
 )
-from portfolio_tracker.gcs_store import (
-    CLOUD_RUN_SERVICE_ENV_VAR,
-    GCS_BUCKET_ENV_VAR,
-    GcsStoreError,
-    GoogleAPIError,
-    NotFound,
-    _build_default_storage_client,
-    _reject_non_finite_json_constant,
-    _require_non_empty_name,
-)
-from portfolio_tracker.json_store import JsonStoreError
+from portfolio_tracker.json_store import JsonStoreError, _reject_non_finite_json_constant
 from portfolio_tracker.portfolio_math import (
     normalize_price_and_currency,
     valuate_snapshot,
@@ -47,8 +38,6 @@ from portfolio_tracker.portfolio_math import (
 logger = logging.getLogger(__name__)
 
 ALERTS_STATE_DIR_ENV_VAR = "PORTFOLIO_ALERTS_STATE_DIR"
-GCS_ALERTS_PREFIX_ENV_VAR = "PORTFOLIO_GCS_ALERTS_PREFIX"
-DEFAULT_GCS_ALERTS_PREFIX = "alerts/state"
 _PROFILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
 
 
@@ -60,22 +49,15 @@ def _to_utc(dt: datetime) -> datetime:
 
 
 def _validate_profile_id(profile_id: Any) -> str:
-    """Valide un identifiant de profil pour le stockage local et GCS."""
-    cleaned = _require_non_empty_name(profile_id, field_name="profile_id")
+    """Valide un identifiant de profil pour le stockage d'alertes."""
+    if not isinstance(profile_id, str):
+        raise ValueError("profile_id doit être une chaîne de caractères non vide.")
+    cleaned = profile_id.strip()
+    if not cleaned:
+        raise ValueError("profile_id ne peut pas être vide.")
     if _PROFILE_ID_PATTERN.fullmatch(cleaned) is None or ".." in cleaned:
         raise ValueError(f"profile_id invalide pour le stockage d'alertes : {profile_id!r}.")
     return cleaned
-
-
-def _normalize_gcs_prefix(prefix: Any) -> str:
-    """Normalise un préfixe GCS sans slash de début/fin ni segments relatifs."""
-    cleaned = _require_non_empty_name(prefix, field_name="prefix").strip("/")
-    if not cleaned:
-        raise ValueError("prefix ne peut pas être vide.")
-    segments = cleaned.split("/")
-    if any(segment in {"", ".", ".."} for segment in segments):
-        raise ValueError(f"prefix GCS invalide : '{prefix}'.")
-    return "/".join(segments)
 
 
 def _resolve_default_alerts_state_dir() -> Path:
@@ -542,113 +524,17 @@ class JsonAlertStateStore(AlertStateStore):
                         pass
 
 
-class GcsAlertStateStore(AlertStateStore):
-    """Stockage GCS de l'historique d'envoi d'alertes (alerts/state/<profile_id>.json)."""
-
-    def __init__(
-        self,
-        bucket_name: str,
-        prefix: str = DEFAULT_GCS_ALERTS_PREFIX,
-        *,
-        client: Any | None = None,
-    ) -> None:
-        self._bucket_name = _require_non_empty_name(bucket_name, field_name="bucket_name")
-        self._prefix = _normalize_gcs_prefix(prefix)
-        self._client = client
-        self._client_lock = threading.Lock()
-
-    def _get_client(self) -> Any:
-        with self._client_lock:
-            if self._client is None:
-                self._client = _build_default_storage_client()
-            return self._client
-
-    def _get_bucket(self) -> Any:
-        return self._get_client().bucket(self._bucket_name)
-
-    def _object_name(self, profile_id: str) -> str:
-        validated = _validate_profile_id(profile_id)
-        return f"{self._prefix}/{validated}.json"
-
-    def _uri(self, object_name: str) -> str:
-        return f"gs://{self._bucket_name}/{object_name}"
-
-    def load_state(self, profile_id: str) -> dict[str, datetime]:
-        object_name = self._object_name(profile_id)
-        uri = self._uri(object_name)
-        try:
-            blob = self._get_bucket().blob(object_name)
-            raw = blob.download_as_text(encoding="utf-8")
-        except NotFound:
-            return {}
-        except GcsStoreError:
-            raise
-        except GoogleAPIError as exc:
-            raise GcsStoreError(
-                f"Erreur Google Cloud Storage lors de la lecture de {uri} : {exc}"
-            ) from exc
-        except UnicodeDecodeError as exc:
-            raise GcsStoreError(f"Encodage UTF-8 invalide dans {uri} : {exc}") from exc
-        except Exception as exc:
-            raise GcsStoreError(f"Impossible de lire {uri} : {exc}") from exc
-
-        return _deserialize_alert_state(raw, source_label=uri, error_cls=GcsStoreError)
-
-    def save_state(self, profile_id: str, state: Mapping[str, datetime]) -> None:
-        object_name = self._object_name(profile_id)
-        uri = self._uri(object_name)
-        payload = _serialize_alert_state(state, error_cls=GcsStoreError)
-        try:
-            blob = self._get_bucket().blob(object_name)
-            blob.upload_from_string(payload, content_type="application/json; charset=utf-8")
-        except GcsStoreError:
-            raise
-        except GoogleAPIError as exc:
-            raise GcsStoreError(
-                f"Erreur Google Cloud Storage lors de l'écriture de {uri} : {exc}"
-            ) from exc
-        except Exception as exc:
-            raise GcsStoreError(f"Impossible d'enregistrer {uri} : {exc}") from exc
-
-
 def create_alert_state_store(
     *,
     project_id: str | None = None,
     database: str | None = None,
-    bucket_name: str | None = None,
-    prefix: str | None = None,
     directory: Path | None = None,
     client: Any | None = None,
-    require_gcs: bool | None = None,
     require_firestore: bool | None = None,
 ) -> AlertStateStore:
     """Sélectionne FirestoreAlertStateStore par défaut sur Cloud Run ou si un projet GCP est configuré."""
     resolved_project = resolve_firestore_project_id(project_id)
-    resolved_bucket = (
-        bucket_name.strip()
-        if bucket_name is not None and bucket_name.strip()
-        else os.environ.get(GCS_BUCKET_ENV_VAR, "").strip()
-    )
     is_cloud_run = bool(os.environ.get(CLOUD_RUN_SERVICE_ENV_VAR, "").strip())
-
-    if require_gcs is True:
-        if resolved_bucket:
-            resolved_prefix = (
-                prefix.strip()
-                if prefix is not None and prefix.strip()
-                else os.environ.get(GCS_ALERTS_PREFIX_ENV_VAR, "").strip()
-                or DEFAULT_GCS_ALERTS_PREFIX
-            )
-            return GcsAlertStateStore(
-                bucket_name=resolved_bucket,
-                prefix=resolved_prefix,
-                client=client,
-            )
-        if directory is None:
-            raise GcsStoreError(
-                f"{GCS_BUCKET_ENV_VAR} est obligatoire lorsque require_gcs=True."
-            )
-        return JsonAlertStateStore(directory=directory)
 
     if resolved_project or require_firestore is True:
         return FirestoreAlertStateStore(
@@ -657,20 +543,7 @@ def create_alert_state_store(
             client=client,
         )
 
-    if resolved_bucket:
-        resolved_prefix = (
-            prefix.strip()
-            if prefix is not None and prefix.strip()
-            else os.environ.get(GCS_ALERTS_PREFIX_ENV_VAR, "").strip()
-            or DEFAULT_GCS_ALERTS_PREFIX
-        )
-        return GcsAlertStateStore(
-            bucket_name=resolved_bucket,
-            prefix=resolved_prefix,
-            client=client,
-        )
-
-    if is_cloud_run and directory is None and require_gcs is not False:
+    if is_cloud_run and directory is None:
         return FirestoreAlertStateStore(
             project_id=None,
             database=database,

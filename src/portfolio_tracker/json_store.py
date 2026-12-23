@@ -16,6 +16,10 @@ class JsonStoreError(Exception):
     """Erreur de lecture, d'écriture ou de validation du stockage JSON local."""
 
 
+class StorePreconditionError(Exception):
+    """Erreur levée lors d'un conflit de concurrence optimiste sur un store."""
+
+
 def _resolve_default_preferences_path() -> Path:
     """Résout le chemin de preferences.json depuis l'env, la racine du dépôt ou le CWD."""
     env_override = os.environ.get(PREFERENCES_PATH_ENV_VAR, "").strip()

@@ -10,10 +10,10 @@ from typing import Any, get_args
 import pytest
 
 from portfolio_tracker.alerts import (
-    GcsAlertStateStore,
     JsonAlertStateStore,
     create_alert_state_store,
 )
+from portfolio_tracker.catalog_store import JsonCatalogStore, create_catalog_store
 from portfolio_tracker.contracts import (
     AlertKind,
     AlertSettings,
@@ -57,17 +57,11 @@ from portfolio_tracker.firestore_store import (
     create_advisory_state_store,
     create_alert_inbox_store,
     create_api_usage_store,
+    create_portfolio_store,
     is_advisory_lock_active,
     resolve_firestore_database,
     resolve_firestore_project_id,
     sanitize_usage_error_message,
-)
-from portfolio_tracker.gcs_catalog import GcsCatalogStore, JsonCatalogStore, create_catalog_store
-from portfolio_tracker.gcs_store import (
-    GCS_BUCKET_ENV_VAR,
-    GcsPortfolioStore,
-    GcsStoreError,
-    create_portfolio_store,
 )
 from portfolio_tracker.json_store import JsonPortfolioStore
 
@@ -991,7 +985,6 @@ def _clear_store_env(monkeypatch: pytest.MonkeyPatch) -> None:
         FIRESTORE_PROJECT_ENV_VAR,
         GOOGLE_CLOUD_PROJECT_ENV_VAR,
         FIRESTORE_DATABASE_ENV_VAR,
-        GCS_BUCKET_ENV_VAR,
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -1047,34 +1040,18 @@ def test_factories_select_firestore_on_cloud_run_without_json_fallback(
     assert isinstance(create_alert_state_store(directory=tmp_path / "alerts"), JsonAlertStateStore)
 
 
-def test_factories_respect_gcs_and_require_flags(
+def test_factories_default_to_json_locally_and_firestore_with_require_flag(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     _clear_store_env(monkeypatch)
-    monkeypatch.setenv(CLOUD_RUN_SERVICE_ENV_VAR, "portfolio-tracker")
-    monkeypatch.setenv(FIRESTORE_PROJECT_ENV_VAR, "my-proj")
-
-    # require_gcs=True sans bucket ni chemin local échoue explicitement même sur Cloud Run
-    with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
-        create_portfolio_store(require_gcs=True)
-    with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
-        create_catalog_store(require_gcs=True)
-    with pytest.raises(GcsStoreError, match=GCS_BUCKET_ENV_VAR):
-        create_alert_state_store(require_gcs=True)
-
-    # Sans projet Firestore mais avec bucket, bascule sur GCS
-    monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR)
-    monkeypatch.setenv(GCS_BUCKET_ENV_VAR, "legacy-bucket")
-    assert isinstance(create_portfolio_store(), GcsPortfolioStore)
-    assert isinstance(create_catalog_store(), GcsCatalogStore)
-    assert isinstance(create_alert_state_store(), GcsAlertStateStore)
-
-    # Local sans variable GCP -> JSON
-    _clear_store_env(monkeypatch)
     assert isinstance(create_portfolio_store(json_path=tmp_path / "p.json"), JsonPortfolioStore)
     assert isinstance(create_catalog_store(directory=tmp_path / "c"), JsonCatalogStore)
     assert isinstance(create_alert_state_store(directory=tmp_path / "a"), JsonAlertStateStore)
+
+    assert isinstance(create_portfolio_store(require_firestore=True), FirestorePortfolioStore)
+    assert isinstance(create_catalog_store(require_firestore=True), FirestoreCatalogStore)
+    assert isinstance(create_alert_state_store(require_firestore=True), FirestoreAlertStateStore)
 
 
 def test_get_profile_by_email_uses_targeted_query_without_full_scan(

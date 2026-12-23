@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from portfolio_tracker.alerts import JsonAlertStateStore
+from portfolio_tracker.catalog_store import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.contracts import (
     CatalogEntry,
     EvaluationBaseline,
@@ -25,7 +26,6 @@ from portfolio_tracker.contracts import (
 )
 from portfolio_tracker.evaluator import EvaluationError
 from portfolio_tracker.firestore_store import InMemoryAlertInboxStore, InMemoryApiUsageStore
-from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.market_data import (
     MarketDataError,
     StockNotFoundError,

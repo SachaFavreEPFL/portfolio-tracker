@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from portfolio_tracker.catalog_store import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.contracts import (
     MAX_PORTFOLIO_POSITIONS,
     CatalogEntry,
@@ -22,7 +23,6 @@ from portfolio_tracker.contracts import (
     StockEvaluation,
 )
 from portfolio_tracker.firestore_store import InMemoryApiUsageStore
-from portfolio_tracker.gcs_catalog import CATALOG_DIR_ENV_VAR, JsonCatalogStore
 from portfolio_tracker.portfolio_import import MAX_IMPORT_IMAGE_BYTES, PortfolioImportError
 from portfolio_tracker.web import (
     MAX_SYNC_EVAL_PER_IMPORT,
