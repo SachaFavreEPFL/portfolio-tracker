@@ -155,6 +155,16 @@ def valuate_snapshot(
             position_currencies.add(currency)
         fetched_positions.append((position.symbol, position.shares, price, currency))
 
+    if (
+        snapshot.cash > 0
+        and _normalize_currency(base_currency) is None
+        and len(position_currencies) > 1
+        and "EUR" not in position_currencies
+    ):
+        raise PortfolioMathError(
+            "base_currency est requis pour additionner du cash sur un portefeuille multi-devises sans EUR."
+        )
+
     target_currency = _determine_target_currency(base_currency, position_currencies)
     normalized_fx_rates = (
         {key.strip().upper(): value for key, value in fx_rates.items()} if fx_rates else {}

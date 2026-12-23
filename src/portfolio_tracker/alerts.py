@@ -347,12 +347,28 @@ def evaluate_profile_alerts(
             for symbol, entry in previous_entries.items()
             if entry is not None
         }
-        held_symbols = [p.symbol for p in profile.snapshot.positions if p.shares > 0]
-        resolved_previous_weights = (
-            compute_profile_weights(profile, non_null_previous, market_data=market_data)
-            if held_symbols and all(symbol in non_null_previous for symbol in held_symbols)
-            else {}
-        )
+        held_positions = [p for p in profile.snapshot.positions if p.shares > 0]
+        if held_positions and any(p.symbol in non_null_previous for p in held_positions):
+            previous_entries_filled = {
+                **{
+                    p.symbol: current_entries[p.symbol]
+                    for p in held_positions
+                    if p.symbol in current_entries
+                },
+                **non_null_previous,
+            }
+            computed_previous = compute_profile_weights(
+                profile,
+                previous_entries_filled,
+                market_data=market_data,
+            )
+            resolved_previous_weights = {
+                symbol: weight
+                for symbol, weight in computed_previous.items()
+                if symbol in non_null_previous
+            }
+        else:
+            resolved_previous_weights = {}
     else:
         resolved_previous_weights = {}
 
@@ -393,13 +409,24 @@ def evaluate_profile_alerts(
     return alerts
 
 
+DEFAULT_MAX_ALERT_HISTORY_ENTRIES = 1000
+
+
 class JsonAlertStateStore(AlertStateStore):
     """Historique global JSON local atomique des alertes déclenchées (non trié par profil)."""
 
-    def __init__(self, directory: Path | None = None) -> None:
+    def __init__(
+        self,
+        directory: Path | None = None,
+        *,
+        max_entries: int = DEFAULT_MAX_ALERT_HISTORY_ENTRIES,
+    ) -> None:
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
+            raise ValueError("max_entries doit être un entier strictement positif.")
         self._directory = (
             directory if directory is not None else _resolve_default_alerts_state_dir()
         )
+        self._max_entries = max_entries
         self._lock = threading.Lock()
 
     @property
@@ -455,6 +482,9 @@ class JsonAlertStateStore(AlertStateStore):
         with self._lock:
             existing = self._load_unlocked(path)
             merged = existing + new_entries
+            if len(merged) > self._max_entries:
+                merged.sort(key=lambda item: item.triggered_at)
+                merged = merged[-self._max_entries :]
             serialized = (
                 json.dumps(
                     [entry.model_dump(mode="json") for entry in merged],

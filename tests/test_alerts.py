@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -385,6 +385,80 @@ def test_json_alert_state_store_records_global_history(tmp_path: Path) -> None:
     assert history[0].triggered_at == ts2
     assert history[1].triggered_at == ts1
     assert (tmp_path / "history.json").is_file()
+
+
+def test_json_alert_state_store_caps_history_to_max_entries(tmp_path: Path) -> None:
+    store = JsonAlertStateStore(directory=tmp_path, max_entries=2)
+    base_ts = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+    for idx, symbol in enumerate(["AAA", "BBB", "CCC"]):
+        store.record_alerts(
+            [
+                StockAlert(
+                    symbol=symbol,
+                    kind="WATCH",
+                    title=f"Alerte {symbol}",
+                    detail=f"Détail {symbol}",
+                )
+            ],
+            now=base_ts + timedelta(minutes=idx),
+        )
+
+    history = store.list_history(limit=10)
+    assert [entry.symbol for entry in history] == ["CCC", "BBB"]
+
+
+def test_evaluate_profile_alerts_no_false_rebalance_when_new_position_added() -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=8.0),
+            PortfolioPosition(symbol="MSFT", shares=2.0),
+            PortfolioPosition(symbol="NVDA", shares=1.0),
+        ],
+        max_position_pct=50.0,
+    )
+    prev_entries: dict[str, CatalogEntry | None] = {
+        "AAPL": _make_entry("AAPL", price=100.0, verdict="ACHAT", score=80),
+        "MSFT": _make_entry("MSFT", price=100.0, verdict="ACHAT", score=80),
+    }
+    curr_entries: dict[str, CatalogEntry] = {
+        "AAPL": _make_entry("AAPL", price=100.0, verdict="ACHAT", score=80),
+        "MSFT": _make_entry("MSFT", price=100.0, verdict="ACHAT", score=80),
+        "NVDA": _make_entry("NVDA", price=100.0, verdict="ACHAT", score=80),
+    }
+
+    alerts = evaluate_profile_alerts(
+        profile,
+        previous_entries=prev_entries,
+        current_entries=curr_entries,
+    )
+    assert [a for a in alerts if a.symbol == "AAPL" and a.kind == "REBALANCE"] == []
+
+
+def test_evaluate_profile_alerts_keeps_full_denominator_when_previous_entry_is_none() -> None:
+    profile = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=4.0),
+            PortfolioPosition(symbol="MSFT", shares=4.0),
+        ],
+        max_position_pct=50.0,
+    )
+    # Sans MSFT dans le dénominateur, le poids précédent d'AAPL serait faussé à 100%,
+    # ce qui supprimerait à tort l'alerte de franchissement (50.0% -> 54.5%).
+    prev_entries: dict[str, CatalogEntry | None] = {
+        "AAPL": _make_entry("AAPL", price=100.0, verdict="ACHAT", score=80),
+        "MSFT": None,
+    }
+    curr_entries: dict[str, CatalogEntry] = {
+        "AAPL": _make_entry("AAPL", price=120.0, verdict="ACHAT", score=80),
+        "MSFT": _make_entry("MSFT", price=100.0, verdict="ACHAT", score=80),
+    }
+
+    alerts = evaluate_profile_alerts(
+        profile,
+        previous_entries=prev_entries,
+        current_entries=curr_entries,
+    )
+    assert [a.symbol for a in alerts if a.kind == "REBALANCE"] == ["AAPL"]
 
 
 def test_alert_state_store_factory_defaults_to_json_locally(

@@ -47,6 +47,27 @@ function isLocalLockFresh(ts: number | null | undefined): boolean {
   return Date.now() - ts < ADVISORY_LOCAL_LOCK_TTL_MS;
 }
 
+function isValidSuggestions(value: unknown): value is DiversificationSuggestions {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    Array.isArray(candidate.ideas) &&
+    typeof candidate.model === 'string' &&
+    Array.isArray(candidate.sources)
+  );
+}
+
+function isValidAdvice(value: unknown): value is PortfolioAdvice {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.diagnosis === 'string' &&
+    Array.isArray(candidate.recommendations) &&
+    typeof candidate.model === 'string' &&
+    Array.isArray(candidate.sources)
+  );
+}
+
 function loadAdvisoryFromSession(profileId: string): StoredAdvisoryState {
   try {
     const raw = window.sessionStorage.getItem(`${ADVISORY_STORAGE_PREFIX}${profileId}`);
@@ -61,8 +82,8 @@ function loadAdvisoryFromSession(profileId: string): StoredAdvisoryState {
     }
     const parsed = JSON.parse(raw) as Partial<StoredAdvisoryState>;
     return {
-      suggestions: parsed.suggestions ?? null,
-      advice: parsed.advice ?? null,
+      suggestions: isValidSuggestions(parsed.suggestions) ? parsed.suggestions : null,
+      advice: isValidAdvice(parsed.advice) ? parsed.advice : null,
       adviseBudgetInput: typeof parsed.adviseBudgetInput === 'string' ? parsed.adviseBudgetInput : '',
       suggestInFlightSince: isLocalLockFresh(parsed.suggestInFlightSince)
         ? (parsed.suggestInFlightSince ?? null)
@@ -237,6 +258,7 @@ export const App: React.FC = () => {
       if (activeProfileIdRef.current !== reqProfileId) return;
       setSuggestions(res);
       setSuggestInProgressRemote(false);
+      void fetchQuota();
     } catch (err) {
       if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 409) {
@@ -259,7 +281,7 @@ export const App: React.FC = () => {
         setSuggestInFlightSince(null);
       }
     }
-  }, [fetchAdvisory, suggestInProgressRemote]);
+  }, [fetchAdvisory, fetchQuota, suggestInProgressRemote]);
 
   const handleAdvise = useCallback(async () => {
     const reqProfileId = activeProfileIdRef.current;
@@ -287,6 +309,7 @@ export const App: React.FC = () => {
       if (activeProfileIdRef.current !== reqProfileId) return;
       setAdvice(res);
       setAdviseInProgressRemote(false);
+      void fetchQuota();
     } catch (err) {
       if (activeProfileIdRef.current !== reqProfileId) return;
       if (err instanceof ApiError && err.status === 409) {
@@ -309,7 +332,7 @@ export const App: React.FC = () => {
         setAdviseInFlightSince(null);
       }
     }
-  }, [adviseBudgetInput, adviseInProgressRemote, fetchAdvisory]);
+  }, [adviseBudgetInput, adviseInProgressRemote, fetchAdvisory, fetchQuota]);
 
   const fetchPortfolio = useCallback(async () => {
     const reqProfileId = activeProfileIdRef.current;

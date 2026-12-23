@@ -658,3 +658,65 @@ def test_suggest_and_advise_not_blocked_by_quota_excluded_positions(
 
     # MSFT (exclue par le quota) n'a pas déclenché d'évaluation Gemini cachée.
     assert "MSFT" not in fake_eval.calls
+
+
+def test_advisory_quota_increments_and_enforces_429(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Les appels lourds (suggest/advise) incrémentent le quota partagé et bloquent à 429."""
+    monkeypatch.setenv("PWA_SESSION_SECRET", _SESSION_SECRET)
+    monkeypatch.delenv("PORTFOLIO_FIRESTORE_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+
+    catalog = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog.save_entry(_make_fresh_catalog_entry("AAPL", price=200.0))
+    suggester = _FakeSuggester()
+    advisor = _FakeAdvisor()
+    adv_quota_store = InMemoryMonthlyQuotaStore()
+    app = create_app(
+        store=_FakePortfolioStore(
+            PreferencesConfig(
+                profiles=[
+                    _make_profile(
+                        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)]
+                    )
+                ]
+            )
+        ),
+        catalog_store=catalog,
+        monthly_quota_store=InMemoryMonthlyQuotaStore(),
+        advisory_quota_store=adv_quota_store,
+        default_monthly_advisory_quota=2,
+        market_data=_FakeMarketDataProvider(stocks={"AAPL": _make_stock("AAPL", price=200.0)}),
+        evaluator=_FakeEvaluator(),
+        suggester=suggester,
+        advisor=advisor,
+        ai_cooldown_seconds=0.0,
+    )
+    client = _make_authenticated_client(app)
+
+    assert client.get("/api/quota").json()["advisory"]["used"] == 0
+
+    resp_suggest = client.post("/api/suggest")
+    assert resp_suggest.status_code == 200
+    assert len(suggester.calls) == 1
+    adv_after_suggest = client.get("/api/quota").json()["advisory"]
+    assert adv_after_suggest["used"] == 1
+    assert adv_after_suggest["remaining"] == 1
+    assert len(adv_after_suggest["symbols"]) == 1
+    assert adv_after_suggest["symbols"][0].startswith("SG-")
+    assert len(adv_after_suggest["symbols"][0]) <= 16
+
+    resp_advise = client.post("/api/advise", json={"budget_amount": 500.0})
+    assert resp_advise.status_code == 200
+    assert len(advisor.calls) == 1
+    adv_after_advise = client.get("/api/quota").json()["advisory"]
+    assert adv_after_advise["used"] == 2
+    assert adv_after_advise["remaining"] == 0
+    assert any(s.startswith("AD-") and len(s) <= 16 for s in adv_after_advise["symbols"])
+
+    resp_blocked = client.post("/api/suggest")
+    assert resp_blocked.status_code == 429
+    assert len(suggester.calls) == 1

@@ -39,6 +39,8 @@ from portfolio_tracker.firestore_store import (
     FirestoreStoreError,
     InMemoryAlertInboxStore,
     InMemoryApiUsageStore,
+    InMemoryMonthlyQuotaStore,
+    current_month_utc,
 )
 from portfolio_tracker.json_store import StorePreconditionError
 from portfolio_tracker.market_data import MarketDataError, StockNotFoundError
@@ -1527,10 +1529,19 @@ def test_api_search_stock_updates_market_data_and_preserves_existing_evaluation(
         monkeypatch,
         {"alice-token": {"email": "alice@example.com", "email_verified": True}},
     )
+    quota_store = InMemoryMonthlyQuotaStore()
+    quota_store.try_claim_symbols(
+        alice.id,
+        current_month_utc(datetime.now(UTC)),
+        ["AAPL"],
+        limit=10,
+        now=datetime.now(UTC),
+    )
     app = create_app(
         store=store,
         catalog_store=catalog_store,
         market_data=market_data,
+        monthly_quota_store=quota_store,
         google_oauth_client_id="test-client-id",
     )
     client = TestClient(app, headers={"Origin": "http://testserver"})
@@ -1809,10 +1820,19 @@ def test_api_search_stock_preserves_concurrent_evaluation_via_atomic_update(
         monkeypatch,
         {"alice-token": {"email": "alice@example.com", "email_verified": True}},
     )
+    quota_store = InMemoryMonthlyQuotaStore()
+    quota_store.try_claim_symbols(
+        alice.id,
+        current_month_utc(datetime.now(UTC)),
+        ["AAPL"],
+        limit=10,
+        now=datetime.now(UTC),
+    )
     app = create_app(
         store=store,
         catalog_store=catalog_store,
         market_data=_ConcurrentMarketDataProvider(),
+        monthly_quota_store=quota_store,
         google_oauth_client_id="test-client-id",
     )
     client = TestClient(app, headers={"Origin": "http://testserver"})
@@ -1862,10 +1882,19 @@ def test_api_search_stock_creates_new_catalog_entry_via_atomic_update(
         monkeypatch,
         {"alice-token": {"email": "alice@example.com", "email_verified": True}},
     )
+    quota_store = InMemoryMonthlyQuotaStore()
+    quota_store.try_claim_symbols(
+        alice.id,
+        current_month_utc(datetime.now(UTC)),
+        ["AAPL"],
+        limit=10,
+        now=datetime.now(UTC),
+    )
     app = create_app(
         store=store,
         catalog_store=catalog_store,
         market_data=market_data,
+        monthly_quota_store=quota_store,
         google_oauth_client_id="test-client-id",
     )
     client = TestClient(app, headers={"Origin": "http://testserver"})
@@ -3817,10 +3846,19 @@ def test_api_search_stock_respects_max_catalog_entries(
             "AAPL": StockData(symbol="AAPL", name="Apple Inc.", price=210.0, currency="USD"),
         }
     )
+    quota_store = InMemoryMonthlyQuotaStore()
+    quota_store.try_claim_symbols(
+        alice.id,
+        current_month_utc(datetime.now(UTC)),
+        ["MSFT"],
+        limit=10,
+        now=datetime.now(UTC),
+    )
     app = create_app(
         store=store,
         catalog_store=catalog_store,
         market_data=market_data,
+        monthly_quota_store=quota_store,
     )
     client = TestClient(app, headers={"Origin": "http://testserver"})
     assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
@@ -4188,10 +4226,19 @@ def test_api_search_stock_respects_30min_market_cooldown(
         monkeypatch,
         {"alice-token": {"email": "alice@example.com", "email_verified": True}},
     )
+    quota_store = InMemoryMonthlyQuotaStore()
+    quota_store.try_claim_symbols(
+        alice.id,
+        current_month_utc(datetime.now(UTC)),
+        ["MSFT"],
+        limit=10,
+        now=datetime.now(UTC),
+    )
     app = create_app(
         store=store,
         catalog_store=catalog_store,
         market_data=market_data,
+        monthly_quota_store=quota_store,
     )
     client = TestClient(app, headers={"Origin": "http://testserver"})
     assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
@@ -4218,6 +4265,128 @@ def test_api_search_stock_respects_30min_market_cooldown(
     assert msft_entry.stock.price == 400.0
     assert msft_entry.market_updated_at is not None and msft_entry.market_updated_at > stale_ts
     assert msft_entry.evaluation_updated_at == old_eval_ts
+
+
+def test_monthly_quota_blocks_search_eval_leak_and_watch_gemini_call(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile(
+        profile_id="alice",
+        email="alice@example.com",
+        positions=[],
+    ).model_copy(update={"monthly_ai_quota_limit": 0})
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-quota-block")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=200.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=85,
+                comment="Solide.",
+                summary="Synthèse AAPL.",
+                strengths=["Marges"],
+                risks=["Valorisation"],
+                model="gemini-existing",
+            ),
+            updated_at=datetime.now(UTC),
+            market_updated_at=datetime.now(UTC),
+            evaluation_updated_at=datetime.now(UTC),
+        )
+    )
+    market_data = _FakeMarketDataProvider(
+        {"NVDA": StockData(symbol="NVDA", name="NVIDIA", price=120.0, currency="USD")}
+    )
+    evaluator = _FakeEvaluator()
+    quota_store = InMemoryMonthlyQuotaStore()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=evaluator,
+        monthly_quota_store=quota_store,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp_search = client.post("/api/stocks/AAPL/search")
+    assert resp_search.status_code == 200
+    assert resp_search.json()["evaluation"] is None
+    assert resp_search.json()["evaluation_updated_at"] is None
+
+    resp_watch = client.post("/api/positions/watch", json={"symbol": "NVDA"})
+    assert resp_watch.status_code == 200
+    assert resp_watch.json()["evaluation_queued"] is False
+    assert evaluator.calls == []
+
+
+def test_api_portfolio_does_not_claim_quota_for_unevaluated_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    alice = _make_profile(
+        profile_id="alice",
+        email="alice@example.com",
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0),
+            PortfolioPosition(symbol="NOEVAL", shares=10.0),
+        ],
+    ).model_copy(update={"monthly_ai_quota_limit": 1})
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-portfolio-claim")
+    now = datetime.now(UTC)
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=100.0, currency="USD"),
+            evaluation=StockEvaluation(
+                symbol="AAPL",
+                verdict="ACHAT",
+                score=82,
+                comment="Solide.",
+                summary="Synthèse AAPL.",
+                strengths=["Marges"],
+                risks=["Valorisation"],
+                model="gemini-existing",
+            ),
+            updated_at=now,
+            market_updated_at=now,
+            evaluation_updated_at=now,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="NOEVAL",
+            stock=StockData(symbol="NOEVAL", name="NoEval Corp", price=50.0, currency="USD"),
+            evaluation=None,
+            updated_at=now,
+            market_updated_at=now,
+        )
+    )
+    quota_store = InMemoryMonthlyQuotaStore()
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider({}),
+        monthly_quota_store=quota_store,
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/portfolio")
+    assert resp.status_code == 200
+    assert client.get("/api/quota").json()["symbols"] == ["AAPL"]
 
 
 def test_api_suggest_and_advise_blocked_until_portfolio_evaluated(

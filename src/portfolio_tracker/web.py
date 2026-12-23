@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1398,6 +1399,12 @@ def create_app(
             return profile.monthly_advisory_quota_limit
         return resolved_default_monthly_advisory_quota
 
+    _advisory_slot_prefixes: dict[str, str] = {
+        "suggest": "SG",
+        "advise": "AD",
+        "import_ocr": "OC",
+    }
+
     def _claim_advisory_quota_slot(
         profile: PortfolioProfile,
         kind: str,
@@ -1405,16 +1412,30 @@ def create_app(
         ref_now = datetime.now(UTC)
         month = current_month_utc(ref_now)
         limit = _effective_monthly_advisory_quota(profile)
-        slot = f"{kind.upper()}-{ref_now.strftime('%Y%m%d%H%M%S%f')}"
+        prefix = _advisory_slot_prefixes.get(kind) or re.sub(
+            r"[^A-Z0-9]", "", kind.upper()
+        )[:2] or "AV"
+        # Format strictement compatible SYMBOL_PATTERN (max 16 car., sans '_').
+        slot = f"{prefix}-{ref_now.strftime('%d%H%M%S')}-{secrets.token_hex(2).upper()}"
         try:
-            _get_advisory_quota_store().try_claim_symbols(
+            updated = _get_advisory_quota_store().try_claim_symbols(
                 profile.id,
                 month,
                 [slot],
                 limit=limit,
                 now=ref_now,
             )
+            if slot not in updated.symbols:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        f"Quota mensuel d'analyses IA atteint "
+                        f"({limit}/mois : suggest, advise ou import OCR)."
+                    ),
+                )
             return month, slot, True
+        except HTTPException:
+            raise
         except FirestoreLimitError as exc:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,

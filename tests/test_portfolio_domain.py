@@ -638,6 +638,28 @@ def test_valuate_snapshot_multi_currency_converts_usd_to_eur_and_caches_fx_looku
     assert fx_calls == [("USDEUR=X", True)]
 
 
+def test_valuate_snapshot_rejects_ambiguous_cash_on_multi_currency_without_eur() -> None:
+    now = datetime(2026, 12, 10, 20, 0, tzinfo=UTC)
+    snapshot = PortfolioSnapshot(
+        updated_at=now,
+        cash=100.0,
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=1.0),
+            PortfolioPosition(symbol="NESN.SW", shares=1.0),
+        ],
+    )
+    provider = _FakeMarketDataProvider(
+        {
+            "AAPL": _make_stock("AAPL", 100.0, currency="USD"),
+            "NESN.SW": _make_stock("NESN.SW", 90.0, currency="CHF"),
+            "USDCHF=X": _make_stock("USDCHF=X", 0.9, currency="CHF"),
+        }
+    )
+
+    with pytest.raises(PortfolioMathError, match="base_currency"):
+        valuate_snapshot(snapshot, provider, profile_id="ambiguous")
+
+
 @pytest.mark.parametrize("direct_fx_price", ["missing", None, 0.0, -0.9])
 def test_valuate_snapshot_falls_back_to_inverse_fx_pair(
     direct_fx_price: str | float | None,
