@@ -3239,11 +3239,25 @@ def create_app(
         resolved_stocks: dict[str, StockData] = {}
         bulk_catalog_entries: dict[str, CatalogEntry] | None = None
         if profile.snapshot.positions:
+            requested_symbols = list(
+                dict.fromkeys(
+                    pos.symbol.strip().upper()
+                    for pos in profile.snapshot.positions
+                    if pos.symbol.strip()
+                )
+            )
             try:
                 catalog_store = _get_catalog_store()
+                get_entries = getattr(catalog_store, "get_entries", None)
                 list_entries = getattr(catalog_store, "list_entries", None)
-                if callable(list_entries):
-                    # Lecture groupée pour éviter le schéma N+1 quand list_entries est disponible.
+                if callable(get_entries):
+                    # Lecture ciblée des seuls symboles du portefeuille (évite un scan complet).
+                    bulk_catalog_entries = {
+                        sym.strip().upper(): entry
+                        for sym, entry in get_entries(requested_symbols).items()
+                    }
+                elif callable(list_entries):
+                    # Repli lecture groupée si le store ne fournit pas get_entries().
                     bulk_catalog_entries = {
                         entry.symbol.strip().upper(): entry for entry in list_entries()
                     }

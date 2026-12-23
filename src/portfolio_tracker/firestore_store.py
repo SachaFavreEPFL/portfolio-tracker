@@ -1071,6 +1071,47 @@ class FirestoreCatalogStore(_BaseFirestoreStore, StockCatalogStore):
                 continue
         return symbols
 
+    def get_entries(self, symbols: Sequence[str]) -> dict[str, CatalogEntry]:
+        """Lit de façon ciblée et groupée les seules entrées du catalogue demandées."""
+        normalized_symbols: list[str] = []
+        seen: set[str] = set()
+        for raw_symbol in symbols:
+            normalized = normalize_symbol(raw_symbol, field_name="symbol")
+            if normalized not in seen:
+                seen.add(normalized)
+                normalized_symbols.append(normalized)
+        if not normalized_symbols:
+            return {}
+
+        collection_ref = self._collection()
+        doc_refs = [collection_ref.document(sym) for sym in normalized_symbols]
+        client = self._get_client()
+        get_all_fn = getattr(client, "get_all", None)
+        try:
+            if callable(get_all_fn):
+                snapshots = list(_call_with_timeout(get_all_fn, doc_refs))
+            else:
+                snapshots = [_call_with_timeout(ref.get) for ref in doc_refs]
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la lecture groupée du catalogue : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de lire les entrées ciblées du catalogue Firestore : {exc}"
+            ) from exc
+
+        entries: dict[str, CatalogEntry] = {}
+        for snapshot in snapshots:
+            if not getattr(snapshot, "exists", False):
+                continue
+            raw_symbol = str(getattr(snapshot, "id", ""))
+            entry = _deserialize_catalog_entry(snapshot.to_dict(), symbol=raw_symbol)
+            entries[entry.symbol.strip().upper()] = entry
+        return entries
+
     def list_entries(self) -> list[CatalogEntry]:
         """Retourne toutes les entrées du catalogue triées par symbole."""
         collection_ref = self._collection()

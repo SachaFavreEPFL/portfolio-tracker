@@ -1541,3 +1541,35 @@ def test_create_advisory_state_store_factory(monkeypatch: pytest.MonkeyPatch) ->
         create_advisory_state_store(client=_FakeFirestoreClient(), require_firestore=True),
         FirestoreAdvisoryStateStore,
     )
+
+
+def test_firestore_catalog_get_entries_uses_targeted_get_all() -> None:
+    class _GetAllClient(_FakeFirestoreClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_all_calls: list[list[str]] = []
+
+        def get_all(self, refs: list[Any], timeout: float | None = None) -> list[_FakeSnapshot]:
+            _ = timeout
+            self.get_all_calls.append([ref.id for ref in refs])
+            return [ref.get() for ref in refs]
+
+    client = _GetAllClient()
+    store = FirestoreCatalogStore(client=client)
+    now = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    for sym, price in (("AAPL", 200.0), ("MSFT", 400.0), ("NVDA", 130.0)):
+        store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=f"{sym} Corp", price=price, currency="USD"),
+                updated_at=now,
+            )
+        )
+
+    assert store.get_entries([]) == {}
+    assert client.get_all_calls == []
+
+    entries = store.get_entries(["aapl", "AAPL", "MISSING"])
+    assert set(entries.keys()) == {"AAPL"}
+    assert entries["AAPL"].stock.price == 200.0
+    assert client.get_all_calls == [["AAPL", "MISSING"]]

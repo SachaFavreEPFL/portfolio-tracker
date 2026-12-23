@@ -3661,6 +3661,66 @@ def test_api_portfolio_uses_list_entries_when_available(
     assert catalog_store.get_entry_calls == 0
 
 
+def test_api_portfolio_prefers_targeted_get_entries_over_list_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice = _make_profile(
+        positions=[
+            PortfolioPosition(symbol="AAPL", shares=2.0, avg_cost=150.0),
+            PortfolioPosition(symbol="MSFT", shares=1.0, avg_cost=300.0),
+        ]
+    )
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+
+    class _TargetedCatalogStore(JsonCatalogStore):
+        def __init__(self, directory: Path) -> None:
+            super().__init__(directory=directory)
+            self.get_entries_calls: list[list[str]] = []
+            self.list_entries_calls = 0
+
+        def get_entries(self, symbols: Sequence[str]) -> dict[str, CatalogEntry]:
+            requested = [sym.strip().upper() for sym in symbols]
+            self.get_entries_calls.append(requested)
+            out: dict[str, CatalogEntry] = {}
+            for sym in requested:
+                entry = super().get_entry(sym)
+                if entry is not None:
+                    out[sym] = entry
+            return out
+
+        def list_entries(self) -> list[CatalogEntry]:
+            self.list_entries_calls += 1
+            return []
+
+    catalog_store = _TargetedCatalogStore(directory=tmp_path / "catalog")
+    for sym, price in (("AAPL", 200.0), ("MSFT", 400.0), ("NVDA", 130.0)):
+        catalog_store.save_entry(
+            CatalogEntry(
+                symbol=sym,
+                stock=StockData(symbol=sym, name=f"{sym} Corp", price=price, currency="USD"),
+                updated_at=datetime.now(UTC),
+            )
+        )
+
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=_FakeMarketDataProvider({}),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    resp = client.get("/api/portfolio")
+    assert resp.status_code == 200
+    assert catalog_store.get_entries_calls == [["AAPL", "MSFT"]]
+    assert catalog_store.list_entries_calls == 0
+
+
 def test_api_positions_buy_and_sell_reject_quantity_above_max(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -1419,3 +1419,26 @@ def test_get_extracts_earnings_date_and_ignores_invalid_values(tmp_path: Path) -
             ),
         )
         assert provider_bad.get("AAPL").earnings_date is None
+
+
+def test_importing_market_data_does_not_eagerly_import_yfinance() -> None:
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "import portfolio_tracker.market_data as md; "
+                "assert 'yfinance' not in sys.modules; "
+                "md.YFinanceMarketDataProvider(ticker_factory=lambda s: None); "
+                "assert 'yfinance' not in sys.modules"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

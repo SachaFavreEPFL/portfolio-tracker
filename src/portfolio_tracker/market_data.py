@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -11,7 +12,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import yfinance as yf
 from pydantic import ValidationError
 
 from portfolio_tracker.contracts import QuoteType, StockData
@@ -57,13 +57,21 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _default_ticker_factory(symbol: str) -> Any:
+    """Importe yfinance paresseusement afin d'alléger le cold start Cloud Run."""
+    import yfinance as yf
+
+    _ensure_yfinance_exceptions_visible(yf)
+    return yf.Ticker(symbol)
+
+
 class YFinanceMarketDataProvider:
     """Récupère les données financières via yfinance avec mise en cache JSON locale."""
 
     def __init__(
         self,
         cache_path: Path | None = None,
-        ticker_factory: Callable[[str], Any] = yf.Ticker,
+        ticker_factory: Callable[[str], Any] | None = None,
         cache_ttl: timedelta = DEFAULT_CACHE_TTL,
         clock: Callable[[], datetime] = _utc_now,
         *,
@@ -93,7 +101,9 @@ class YFinanceMarketDataProvider:
         if isinstance(max_cache_entries, bool) or max_cache_entries < 1:
             raise MarketDataError("max_cache_entries doit être un entier supérieur ou égal à 1.")
         self._cache_path = cache_path if cache_path is not None else _resolve_default_cache_path()
-        self._ticker_factory = ticker_factory
+        self._ticker_factory: Callable[[str], Any] = (
+            ticker_factory if ticker_factory is not None else _default_ticker_factory
+        )
         self._cache_ttl = cache_ttl
         self._clock = clock
         self._max_retries = max_retries
@@ -106,8 +116,7 @@ class YFinanceMarketDataProvider:
         self._cache_lock = threading.Lock()
         self._last_cache_state = threading.local()
         self._sleep = sleep
-        if ticker_factory is yf.Ticker:
-            _ensure_yfinance_exceptions_visible()
+        _ensure_yfinance_exceptions_visible()
 
     def get(self, symbol: str, *, force_refresh: bool = False) -> StockData:
         normalized = symbol.strip().upper()
@@ -492,9 +501,12 @@ def _call_with_timeout(
     return outcome[0]
 
 
-def _ensure_yfinance_exceptions_visible() -> None:
-    """Désactive hide_exceptions dans yfinance (>=1.x) afin que les erreurs HTTP remontent."""
-    config = getattr(yf, "config", None)
+def _ensure_yfinance_exceptions_visible(yf_module: Any | None = None) -> None:
+    """Désactive hide_exceptions dans yfinance (>=1.x) sans forcer l'import du module."""
+    module = yf_module if yf_module is not None else sys.modules.get("yfinance")
+    if module is None:
+        return
+    config = getattr(module, "config", None)
     debug_cfg = getattr(config, "debug", None)
     if debug_cfg is not None and getattr(debug_cfg, "hide_exceptions", False):
         debug_cfg.hide_exceptions = False
@@ -504,7 +516,12 @@ def _extract_http_status_code(exc: BaseException) -> int | None:
     """Extrait un code HTTP depuis urllib, requests, curl_cffi ou yfinance sans coupler au backend."""
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code
-    rate_limit_cls = getattr(getattr(yf, "exceptions", None), "YFRateLimitError", None)
+    yf_module = sys.modules.get("yfinance")
+    rate_limit_cls = (
+        getattr(getattr(yf_module, "exceptions", None), "YFRateLimitError", None)
+        if yf_module is not None
+        else None
+    )
     if isinstance(rate_limit_cls, type) and isinstance(exc, rate_limit_cls):
         return 429
     response = getattr(exc, "response", None)

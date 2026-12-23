@@ -1,16 +1,29 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, setOnUnauthorized } from './api/client';
 import { Navigation, type NavTab } from './components/Navigation';
-import { AdvisorySettingsPage } from './pages/AdvisorySettingsPage';
-import { LoginOnboardingPage } from './pages/LoginOnboardingPage';
 import { PortfolioPage } from './pages/PortfolioPage';
-import { StockDetailPage } from './pages/StockDetailPage';
 import type {
   DiversificationSuggestions,
   PortfolioAdvice,
   PortfolioResponse,
   ProfileOut,
 } from './types/api';
+
+const AdvisorySettingsPage = lazy(() =>
+  import('./pages/AdvisorySettingsPage').then((mod) => ({
+    default: mod.AdvisorySettingsPage,
+  })),
+);
+const LoginOnboardingPage = lazy(() =>
+  import('./pages/LoginOnboardingPage').then((mod) => ({
+    default: mod.LoginOnboardingPage,
+  })),
+);
+const StockDetailPage = lazy(() =>
+  import('./pages/StockDetailPage').then((mod) => ({
+    default: mod.StockDetailPage,
+  })),
+);
 
 const ADVISORY_STORAGE_PREFIX = 'pt_advisory_';
 const ADVISORY_POLL_INTERVAL_MS = 5000;
@@ -100,6 +113,7 @@ export const App: React.FC = () => {
   const suggestInFlightRef = useRef(false);
   const adviseInFlightRef = useRef(false);
   const loadedAdvisoryProfileRef = useRef<string | null>(null);
+  const skipNextPortfolioFetchRef = useRef<string | null>(null);
 
   const profileId = profile?.id ?? null;
   const activeProfileIdRef = useRef<string | null>(profileId);
@@ -291,13 +305,50 @@ export const App: React.FC = () => {
   const bootstrap = useCallback(async () => {
     setBootstrapping(true);
     setBootstrapError(null);
+    setPortfolioError(null);
+    // Lance /api/me et /api/portfolio en parallèle pour éviter une cascade réseau au démarrage.
+    const mePromise = api.getMe();
+    const portfolioPromise = api.getPortfolio().then(
+      (data) => ({ ok: true as const, data }),
+      (err: unknown) => ({ ok: false as const, err }),
+    );
     try {
-      const me = await api.getMe();
+      const me = await mePromise;
+      activeProfileIdRef.current = me.id;
+      skipNextPortfolioFetchRef.current = me.id;
       setProfile(me);
       setActiveTab('portfolio');
+      setPortfolioLoading(true);
+      setBootstrapping(false);
+
+      const portfolioResult = await portfolioPromise;
+      if (activeProfileIdRef.current !== me.id) return;
+      if (portfolioResult.ok) {
+        setPortfolio(portfolioResult.data);
+      } else {
+        const err = portfolioResult.err;
+        if (err instanceof ApiError && err.status === 401) {
+          activeProfileIdRef.current = null;
+          setProfile(null);
+          setPortfolio(null);
+          clearAdvisoryState(loadedAdvisoryProfileRef.current);
+          loadedAdvisoryProfileRef.current = null;
+          setActiveTab('profile');
+        } else {
+          setPortfolioError(
+            err instanceof ApiError
+              ? err.message
+              : 'Impossible de charger le portefeuille.',
+          );
+        }
+      }
+      setPortfolioLoading(false);
     } catch (err) {
+      skipNextPortfolioFetchRef.current = null;
+      void portfolioPromise;
       if (err instanceof ApiError && err.status === 401) {
         setProfile(null);
+        setPortfolio(null);
         setActiveTab('profile');
       } else {
         setBootstrapError(
@@ -306,19 +357,21 @@ export const App: React.FC = () => {
             : 'Impossible de contacter le serveur. Veuillez réessayer.',
         );
       }
-    } finally {
       setBootstrapping(false);
     }
-  }, []);
+  }, [clearAdvisoryState]);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
 
   useEffect(() => {
-    if (profileId) {
-      void fetchPortfolio();
+    if (!profileId) return;
+    if (skipNextPortfolioFetchRef.current === profileId) {
+      skipNextPortfolioFetchRef.current = null;
+      return;
     }
+    void fetchPortfolio();
   }, [profileId, fetchPortfolio]);
 
   useEffect(() => {
@@ -493,12 +546,20 @@ export const App: React.FC = () => {
               </button>
             </div>
           ) : !profile || activeTab === 'profile' ? (
-            <LoginOnboardingPage
-              profile={profile}
-              onAuthenticated={handleAuthenticated}
-              onProfileUpdated={setProfile}
-              onLoggedOut={handleLoggedOut}
-            />
+            <Suspense
+              fallback={
+                <div className="card-surface p-8 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
+                  Chargement…
+                </div>
+              }
+            >
+              <LoginOnboardingPage
+                profile={profile}
+                onAuthenticated={handleAuthenticated}
+                onProfileUpdated={setProfile}
+                onLoggedOut={handleLoggedOut}
+              />
+            </Suspense>
           ) : activeTab === 'portfolio' ? (
             <PortfolioPage
               profile={profile}
@@ -509,30 +570,46 @@ export const App: React.FC = () => {
               onSelectSymbol={handleSelectSymbol}
             />
           ) : activeTab === 'stock' ? (
-            <StockDetailPage
-              selectedSymbol={selectedSymbol}
-              intent={stockIntent}
-              onIntentConsumed={() => setStockIntent(null)}
-              portfolio={portfolio}
-              onSelectSymbol={setSelectedSymbol}
-              onPortfolioChanged={() => void fetchPortfolio()}
-            />
+            <Suspense
+              fallback={
+                <div className="card-surface p-8 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
+                  Chargement…
+                </div>
+              }
+            >
+              <StockDetailPage
+                selectedSymbol={selectedSymbol}
+                intent={stockIntent}
+                onIntentConsumed={() => setStockIntent(null)}
+                portfolio={portfolio}
+                onSelectSymbol={setSelectedSymbol}
+                onPortfolioChanged={() => void fetchPortfolio()}
+              />
+            </Suspense>
           ) : (
-            <AdvisorySettingsPage
-              profile={profile}
-              portfolio={portfolio}
-              suggestions={suggestions}
-              advice={advice}
-              budgetInput={adviseBudgetInput}
-              onBudgetInputChange={setAdviseBudgetInput}
-              suggestLoading={suggestBusy}
-              suggestError={suggestError}
-              onRunSuggest={() => void handleSuggest()}
-              adviseLoading={adviseBusy}
-              adviseError={adviseError}
-              onRunAdvise={() => void handleAdvise()}
-              onSelectSymbol={handleSelectSymbol}
-            />
+            <Suspense
+              fallback={
+                <div className="card-surface p-8 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
+                  Chargement…
+                </div>
+              }
+            >
+              <AdvisorySettingsPage
+                profile={profile}
+                portfolio={portfolio}
+                suggestions={suggestions}
+                advice={advice}
+                budgetInput={adviseBudgetInput}
+                onBudgetInputChange={setAdviseBudgetInput}
+                suggestLoading={suggestBusy}
+                suggestError={suggestError}
+                onRunSuggest={() => void handleSuggest()}
+                adviseLoading={adviseBusy}
+                adviseError={adviseError}
+                onRunAdvise={() => void handleAdvise()}
+                onSelectSymbol={handleSelectSymbol}
+              />
+            </Suspense>
           )}
         </div>
       </main>
