@@ -1807,9 +1807,11 @@ class AdvisoryState(BaseModel):
     suggestions: dict[str, Any] | None = None
     suggestions_updated_at: datetime | None = None
     suggest_in_progress_since: datetime | None = None
+    suggest_lock_token: str | None = None
     advice: dict[str, Any] | None = None
     advice_updated_at: datetime | None = None
     advise_in_progress_since: datetime | None = None
+    advise_lock_token: str | None = None
 
 
 def _advisory_field_names(kind: AdvisoryKind) -> tuple[str, str, str]:
@@ -1817,6 +1819,14 @@ def _advisory_field_names(kind: AdvisoryKind) -> tuple[str, str, str]:
         return ("suggestions", "suggestions_updated_at", "suggest_in_progress_since")
     if kind == "advise":
         return ("advice", "advice_updated_at", "advise_in_progress_since")
+    raise ValueError(f"Type d'analyse invalide : {kind!r}.")
+
+
+def _advisory_lock_token_field(kind: AdvisoryKind) -> str:
+    if kind == "suggest":
+        return "suggest_lock_token"
+    if kind == "advise":
+        return "advise_lock_token"
     raise ValueError(f"Type d'analyse invalide : {kind!r}.")
 
 
@@ -1855,13 +1865,17 @@ def _deserialize_advisory_state(data: Any) -> AdvisoryState:
         return AdvisoryState()
     raw_suggestions = data.get("suggestions")
     raw_advice = data.get("advice")
+    raw_suggest_token = data.get("suggest_lock_token")
+    raw_advise_token = data.get("advise_lock_token")
     return AdvisoryState(
         suggestions=dict(raw_suggestions) if isinstance(raw_suggestions, Mapping) else None,
         suggestions_updated_at=_parse_optional_timestamp(data.get("suggestions_updated_at")),
         suggest_in_progress_since=_parse_optional_timestamp(data.get("suggest_in_progress_since")),
+        suggest_lock_token=raw_suggest_token if isinstance(raw_suggest_token, str) else None,
         advice=dict(raw_advice) if isinstance(raw_advice, Mapping) else None,
         advice_updated_at=_parse_optional_timestamp(data.get("advice_updated_at")),
         advise_in_progress_since=_parse_optional_timestamp(data.get("advise_in_progress_since")),
+        advise_lock_token=raw_advise_token if isinstance(raw_advise_token, str) else None,
     )
 
 
@@ -1879,6 +1893,7 @@ class AdvisoryStateStore(Protocol):
         *,
         now: datetime | None = None,
         ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+        lock_token: str | None = None,
     ) -> bool:
         """Acquiert atomiquement le verrou d'exécution si aucun autre appel actif n'est en cours."""
         ...
@@ -1890,11 +1905,18 @@ class AdvisoryStateStore(Protocol):
         payload: dict[str, Any],
         *,
         now: datetime | None = None,
+        lock_token: str | None = None,
     ) -> AdvisoryState:
         """Écrase le dernier résultat pour `kind` et libère le verrou correspondant."""
         ...
 
-    def release_lock(self, profile_id: str, kind: AdvisoryKind) -> None:
+    def release_lock(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        *,
+        lock_token: str | None = None,
+    ) -> None:
         """Libère le verrou `in_progress` pour `kind` (best-effort en cas d'échec)."""
         ...
 
@@ -1937,9 +1959,11 @@ class FirestoreAdvisoryStateStore(_BaseFirestoreStore, AdvisoryStateStore):
         *,
         now: datetime | None = None,
         ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+        lock_token: str | None = None,
     ) -> bool:
         validated_id = _validate_profile_id(profile_id)
         _, _, lock_field = _advisory_field_names(kind)
+        token_field = _advisory_lock_token_field(kind)
         ref_now = _to_utc(now if now is not None else datetime.now(UTC))
         doc_ref = self._collection().document(validated_id)
 
@@ -1950,7 +1974,11 @@ class FirestoreAdvisoryStateStore(_BaseFirestoreStore, AdvisoryStateStore):
                 existing_lock = getattr(state, lock_field)
                 if is_advisory_lock_active(existing_lock, now=ref_now, ttl_seconds=ttl_seconds):
                     return False
-            transaction.set(doc_ref, {lock_field: ref_now}, merge=True)
+            transaction.set(
+                doc_ref,
+                {lock_field: ref_now, token_field: lock_token},
+                merge=True,
+            )
             return True
 
         try:
@@ -1967,33 +1995,75 @@ class FirestoreAdvisoryStateStore(_BaseFirestoreStore, AdvisoryStateStore):
         payload: dict[str, Any],
         *,
         now: datetime | None = None,
+        lock_token: str | None = None,
     ) -> AdvisoryState:
         validated_id = _validate_profile_id(profile_id)
         result_field, updated_field, lock_field = _advisory_field_names(kind)
+        token_field = _advisory_lock_token_field(kind)
         ref_now = _to_utc(now if now is not None else datetime.now(UTC))
         doc_ref = self._collection().document(validated_id)
         update_data: dict[str, Any] = {
             result_field: dict(payload),
             updated_field: ref_now,
             lock_field: None,
+            token_field: None,
         }
+
+        def _op(transaction: Any) -> AdvisoryState:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            current_state = (
+                _deserialize_advisory_state(snapshot.to_dict())
+                if getattr(snapshot, "exists", False)
+                else AdvisoryState()
+            )
+            # Évite qu'une exécution lente (verrou expiré puis repris) n'écrase un état plus récent.
+            if lock_token is not None and getattr(current_state, token_field) != lock_token:
+                return current_state
+            transaction.set(doc_ref, update_data, merge=True)
+            return current_state.model_copy(update=update_data)
+
         try:
-            _call_with_timeout(doc_ref.set, update_data, merge=True)
-            snapshot = _call_with_timeout(doc_ref.get)
+            result_state: AdvisoryState = _run_transaction(self._get_client(), _op)
+            return result_state
         except GoogleAPIError as exc:
             raise FirestoreStoreError(
                 f"Impossible de sauvegarder le résultat {kind} pour '{validated_id}' : {exc}"
             ) from exc
-        if not getattr(snapshot, "exists", False):
-            return AdvisoryState(**update_data)
-        return _deserialize_advisory_state(snapshot.to_dict())
 
-    def release_lock(self, profile_id: str, kind: AdvisoryKind) -> None:
+    def release_lock(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        *,
+        lock_token: str | None = None,
+    ) -> None:
         validated_id = _validate_profile_id(profile_id)
         _, _, lock_field = _advisory_field_names(kind)
+        token_field = _advisory_lock_token_field(kind)
         doc_ref = self._collection().document(validated_id)
         try:
-            _call_with_timeout(doc_ref.set, {lock_field: None}, merge=True)
+            if lock_token is None:
+                _call_with_timeout(
+                    doc_ref.set,
+                    {lock_field: None, token_field: None},
+                    merge=True,
+                )
+                return
+
+            def _op(transaction: Any) -> None:
+                snapshot = _get_doc_in_transaction(doc_ref, transaction)
+                if not getattr(snapshot, "exists", False):
+                    return
+                current_state = _deserialize_advisory_state(snapshot.to_dict())
+                if getattr(current_state, token_field) != lock_token:
+                    return
+                transaction.set(
+                    doc_ref,
+                    {lock_field: None, token_field: None},
+                    merge=True,
+                )
+
+            _run_transaction(self._get_client(), _op)
         except Exception as exc:
             logger.warning(
                 "Échec best-effort de libération du verrou %s pour '%s' : %s",
@@ -2022,16 +2092,20 @@ class InMemoryAdvisoryStateStore(AdvisoryStateStore):
         *,
         now: datetime | None = None,
         ttl_seconds: int = ADVISORY_LOCK_TTL_SECONDS,
+        lock_token: str | None = None,
     ) -> bool:
         validated_id = _validate_profile_id(profile_id)
         _, _, lock_field = _advisory_field_names(kind)
+        token_field = _advisory_lock_token_field(kind)
         ref_now = _to_utc(now if now is not None else datetime.now(UTC))
         with self._lock:
             current = self._states.get(validated_id, AdvisoryState())
             existing_lock = getattr(current, lock_field)
             if is_advisory_lock_active(existing_lock, now=ref_now, ttl_seconds=ttl_seconds):
                 return False
-            self._states[validated_id] = current.model_copy(update={lock_field: ref_now})
+            self._states[validated_id] = current.model_copy(
+                update={lock_field: ref_now, token_field: lock_token}
+            )
             return True
 
     def save_result(
@@ -2041,30 +2115,46 @@ class InMemoryAdvisoryStateStore(AdvisoryStateStore):
         payload: dict[str, Any],
         *,
         now: datetime | None = None,
+        lock_token: str | None = None,
     ) -> AdvisoryState:
         validated_id = _validate_profile_id(profile_id)
         result_field, updated_field, lock_field = _advisory_field_names(kind)
+        token_field = _advisory_lock_token_field(kind)
         ref_now = _to_utc(now if now is not None else datetime.now(UTC))
         with self._lock:
             current = self._states.get(validated_id, AdvisoryState())
+            if lock_token is not None and getattr(current, token_field) != lock_token:
+                return current
             updated = current.model_copy(
                 update={
                     result_field: dict(payload),
                     updated_field: ref_now,
                     lock_field: None,
+                    token_field: None,
                 }
             )
             self._states[validated_id] = updated
             return updated
 
-    def release_lock(self, profile_id: str, kind: AdvisoryKind) -> None:
+    def release_lock(
+        self,
+        profile_id: str,
+        kind: AdvisoryKind,
+        *,
+        lock_token: str | None = None,
+    ) -> None:
         validated_id = _validate_profile_id(profile_id)
         _, _, lock_field = _advisory_field_names(kind)
+        token_field = _advisory_lock_token_field(kind)
         with self._lock:
             current = self._states.get(validated_id)
             if current is None:
                 return
-            self._states[validated_id] = current.model_copy(update={lock_field: None})
+            if lock_token is not None and getattr(current, token_field) != lock_token:
+                return
+            self._states[validated_id] = current.model_copy(
+                update={lock_field: None, token_field: None}
+            )
 
 
 def create_portfolio_store(
@@ -2262,6 +2352,49 @@ class InMemoryMonthlyQuotaStore(MonthlyQuotaStore):
         with self._lock:
             return self._usages.get((validated_id, validated_month))
 
+    def try_claim_symbol_with_status(
+        self,
+        profile_id: str,
+        month: str,
+        symbol: str,
+        *,
+        limit: int,
+        now: datetime,
+    ) -> tuple[MonthlyAiQuotaUsage, bool]:
+        """Tente d'attribuer un symbole de façon atomique et indique s'il a été nouvellement ajouté."""
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        validated_limit = _validate_quota_limit(limit)
+        now_utc = _to_utc(now)
+        normalized_sym = normalize_symbol(symbol, field_name="symbol")
+
+        with self._lock:
+            key = (validated_id, validated_month)
+            existing = self._usages.get(key)
+            claimed: set[str] = set(existing.symbols) if existing is not None else set()
+            if normalized_sym in claimed:
+                assert existing is not None
+                return existing, False
+            if len(claimed) >= validated_limit:
+                return (
+                    existing
+                    if existing is not None
+                    else MonthlyAiQuotaUsage(
+                        month=validated_month,
+                        symbols=[],
+                        updated_at=now_utc,
+                    ),
+                    False,
+                )
+            claimed.add(normalized_sym)
+            updated = MonthlyAiQuotaUsage(
+                month=validated_month,
+                symbols=sorted(claimed),
+                updated_at=now_utc,
+            )
+            self._usages[key] = updated
+            return updated, True
+
     def try_claim_symbols(
         self,
         profile_id: str,
@@ -2393,6 +2526,82 @@ class FirestoreMonthlyQuotaStore(_BaseFirestoreStore, MonthlyQuotaStore):
             profile_id=validated_id,
             month=validated_month,
         )
+
+    def try_claim_symbol_with_status(
+        self,
+        profile_id: str,
+        month: str,
+        symbol: str,
+        *,
+        limit: int,
+        now: datetime,
+    ) -> tuple[MonthlyAiQuotaUsage, bool]:
+        """Tente d'attribuer un symbole en transaction et indique s'il a été nouvellement ajouté."""
+        validated_id = _validate_profile_id(profile_id)
+        validated_month = _validate_month(month)
+        validated_limit = _validate_quota_limit(limit)
+        now_utc = _to_utc(now)
+        normalized_sym = normalize_symbol(symbol, field_name="symbol")
+        doc_ref = self._doc_ref(validated_id, validated_month)
+
+        def _tx_claim(transaction: Any) -> tuple[MonthlyAiQuotaUsage, bool]:
+            snapshot = _get_doc_in_transaction(doc_ref, transaction)
+            existing = (
+                _deserialize_quota_usage(
+                    snapshot.to_dict(),
+                    profile_id=validated_id,
+                    month=validated_month,
+                )
+                if getattr(snapshot, "exists", False)
+                else None
+            )
+            claimed: set[str] = set(existing.symbols) if existing is not None else set()
+            if normalized_sym in claimed:
+                assert existing is not None
+                return existing, False
+            if len(claimed) >= validated_limit:
+                return (
+                    existing
+                    if existing is not None
+                    else MonthlyAiQuotaUsage(
+                        month=validated_month,
+                        symbols=[],
+                        updated_at=now_utc,
+                    ),
+                    False,
+                )
+            claimed.add(normalized_sym)
+            updated = MonthlyAiQuotaUsage(
+                month=validated_month,
+                symbols=sorted(claimed),
+                updated_at=now_utc,
+            )
+            transaction.set(
+                doc_ref,
+                {
+                    "month": updated.month,
+                    "symbols": updated.symbols,
+                    "updated_at": updated.updated_at,
+                },
+            )
+            return updated, True
+
+        try:
+            result: tuple[MonthlyAiQuotaUsage, bool] = _run_transaction(
+                self._get_client(),
+                _tx_claim,
+            )
+            return result
+        except FirestoreStoreError:
+            raise
+        except GoogleAPIError as exc:
+            raise FirestoreStoreError(
+                f"Erreur Firestore lors de la mise à jour du quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
+        except Exception as exc:
+            raise FirestoreStoreError(
+                f"Impossible de mettre à jour le quota '{validated_id}/{validated_month}' : {exc}"
+            ) from exc
 
     def try_claim_symbols(
         self,

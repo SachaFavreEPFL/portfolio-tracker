@@ -153,16 +153,31 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
   onRunAdvise,
   onSelectSymbol,
 }) => {
-  const unevaluatedSymbols = (portfolio?.positions ?? [])
-    .filter((pos) => pos.evaluation == null)
+  const unevaluatedPositions = (portfolio?.positions ?? []).filter(
+    (pos) => pos.evaluation == null,
+  );
+  const quotaExceededSymbols = unevaluatedPositions
+    .filter((pos) => pos.quota_exceeded)
     .map((pos) => pos.symbol);
-  const isPortfolioPendingEval = unevaluatedSymbols.length > 0;
-  const pendingEvalPreview = unevaluatedSymbols.slice(0, 5).join(', ');
-  const pendingEvalSuffix =
-    unevaluatedSymbols.length > 5
-      ? ` (+${unevaluatedSymbols.length - 5} autre${unevaluatedSymbols.length - 5 > 1 ? 's' : ''})`
-      : '';
-  const pendingEvalMessage = `En attente de l'évaluation du portefeuille (${unevaluatedSymbols.length} position${unevaluatedSymbols.length > 1 ? 's' : ''} en cours d'évaluation : ${pendingEvalPreview}${pendingEvalSuffix}).`;
+  const unevaluatedSymbols = unevaluatedPositions
+    .filter((pos) => !pos.quota_exceeded)
+    .map((pos) => pos.symbol);
+  const isPortfolioPendingEval =
+    unevaluatedSymbols.length > 0 || quotaExceededSymbols.length > 0;
+  const formatSymbolList = (symbols: string[]): string => {
+    const preview = symbols.slice(0, 5).join(', ');
+    const suffix =
+      symbols.length > 5
+        ? ` (+${symbols.length - 5} autre${symbols.length - 5 > 1 ? 's' : ''})`
+        : '';
+    return `${preview}${suffix}`;
+  };
+  const pendingEvalMessage =
+    quotaExceededSymbols.length > 0 && unevaluatedSymbols.length === 0
+      ? `Quota mensuel d'analyses IA atteint : ${quotaExceededSymbols.length} position${quotaExceededSymbols.length > 1 ? 's' : ''} non évaluée${quotaExceededSymbols.length > 1 ? 's' : ''} (${formatSymbolList(quotaExceededSymbols)}).`
+      : quotaExceededSymbols.length > 0
+        ? `Quota mensuel d'analyses IA atteint (${formatSymbolList(quotaExceededSymbols)}) et ${unevaluatedSymbols.length} position${unevaluatedSymbols.length > 1 ? 's' : ''} en cours d'évaluation (${formatSymbolList(unevaluatedSymbols)}).`
+        : `En attente de l'évaluation du portefeuille (${unevaluatedSymbols.length} position${unevaluatedSymbols.length > 1 ? 's' : ''} en cours d'évaluation : ${formatSymbolList(unevaluatedSymbols)}).`;
 
   const handleSuggest = () => {
     onRunSuggest();

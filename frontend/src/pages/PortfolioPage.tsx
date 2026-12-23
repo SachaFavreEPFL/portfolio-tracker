@@ -727,6 +727,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                       <VerdictBadge
                         verdict={pos.evaluation?.verdict}
                         score={pos.evaluation?.score}
+                        quotaExceeded={pos.quota_exceeded}
                       />
                     </div>
                   </button>
@@ -831,6 +832,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                     <VerdictBadge
                       verdict={item.evaluation?.verdict}
                       score={item.evaluation?.score}
+                      quotaExceeded={item.quota_exceeded}
                     />
                   </button>
                 );

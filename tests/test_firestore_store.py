@@ -1606,6 +1606,109 @@ def test_firestore_advisory_state_store_merge_and_lock_ttl() -> None:
     assert store.get_state("user-1").suggest_in_progress_since is None
 
 
+def test_advisory_lock_fencing_token_prevents_stale_overwrite_and_release() -> None:
+    t0 = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+    for store in (
+        InMemoryAdvisoryStateStore(),
+        FirestoreAdvisoryStateStore(client=_FakeFirestoreClient()),
+    ):
+        assert store.try_acquire_lock("p1", "advise", now=t0, ttl_seconds=180, lock_token="tok-1") is True
+        # Le verrou expire et une seconde exécution le reprend.
+        assert (
+            store.try_acquire_lock(
+                "p1",
+                "advise",
+                now=t0 + timedelta(seconds=181),
+                ttl_seconds=180,
+                lock_token="tok-2",
+            )
+            is True
+        )
+        # La première exécution (tok-1 obsolète) ne peut ni écraser le résultat ni libérer le verrou actif.
+        store.save_result("p1", "advise", {"diagnosis": "STALE"}, now=t0 + timedelta(seconds=190), lock_token="tok-1")
+        state_after_stale_save = store.get_state("p1")
+        assert state_after_stale_save.advice is None
+        assert state_after_stale_save.advise_lock_token == "tok-2"
+        assert state_after_stale_save.advise_in_progress_since == t0 + timedelta(seconds=181)
+
+        store.release_lock("p1", "advise", lock_token="tok-1")
+        state_after_stale_release = store.get_state("p1")
+        assert state_after_stale_release.advise_lock_token == "tok-2"
+        assert state_after_stale_release.advise_in_progress_since == t0 + timedelta(seconds=181)
+
+        # Le détenteur légitime (tok-2) sauvegarde et libère le verrou normalement.
+        saved = store.save_result(
+            "p1",
+            "advise",
+            {"diagnosis": "FRESH"},
+            now=t0 + timedelta(seconds=200),
+            lock_token="tok-2",
+        )
+        assert saved.advice == {"diagnosis": "FRESH"}
+        assert saved.advise_in_progress_since is None
+        assert saved.advise_lock_token is None
+
+
+def test_try_claim_symbol_with_status_is_atomic_and_reports_ownership() -> None:
+    from portfolio_tracker.firestore_store import (
+        FirestoreMonthlyQuotaStore,
+        InMemoryMonthlyQuotaStore,
+    )
+
+    class _SubcolDocRef(_FakeDocumentReference):
+        def __init__(self, collection: _FakeCollectionReference, doc_id: str) -> None:
+            super().__init__(collection, doc_id)
+            self._subcollections: dict[str, _FakeCollectionReference] = {}
+
+        def collection(self, name: str) -> _FakeCollectionReference:
+            key = f"{self.collection_name}/{self.id}/{name}"
+            return self._subcollections.setdefault(
+                name,
+                _FakeCollectionReference(self._collection.client, key),
+            )
+
+    class _SubcolCollection(_FakeCollectionReference):
+        def __init__(self, client: _FakeFirestoreClient, name: str) -> None:
+            super().__init__(client, name)
+            self._refs: dict[str, _SubcolDocRef] = {}
+
+        def document(self, document_id: str) -> _SubcolDocRef:
+            return self._refs.setdefault(document_id, _SubcolDocRef(self, document_id))
+
+    class _SubcolClient(_FakeFirestoreClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self._subcol_map: dict[str, _SubcolCollection] = {}
+
+        def collection(self, name: str) -> _SubcolCollection:  # type: ignore[override]
+            return self._subcol_map.setdefault(name, _SubcolCollection(self, name))
+
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    for store in (
+        InMemoryMonthlyQuotaStore(),
+        FirestoreMonthlyQuotaStore(client=_SubcolClient()),
+    ):
+        usage1, newly_claimed1 = store.try_claim_symbol_with_status(
+            "p1", "2026-12", "AAPL", limit=1, now=now
+        )
+        assert newly_claimed1 is True
+        assert usage1.symbols == ["AAPL"]
+
+        # Un second appel concurrent sur le même symbole retourne newly_claimed=False.
+        usage2, newly_claimed2 = store.try_claim_symbol_with_status(
+            "p1", "2026-12", "AAPL", limit=1, now=now
+        )
+        assert newly_claimed2 is False
+        assert usage2.symbols == ["AAPL"]
+
+        # Quota atteint : nouveau symbole refusé avec newly_claimed=False.
+        usage3, newly_claimed3 = store.try_claim_symbol_with_status(
+            "p1", "2026-12", "MSFT", limit=1, now=now
+        )
+        assert newly_claimed3 is False
+        assert usage3.symbols == ["AAPL"]
+
+
 def test_create_advisory_state_store_factory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(FIRESTORE_PROJECT_ENV_VAR, raising=False)
     monkeypatch.delenv(GOOGLE_CLOUD_PROJECT_ENV_VAR, raising=False)

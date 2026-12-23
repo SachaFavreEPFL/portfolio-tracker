@@ -293,6 +293,7 @@ from portfolio_tracker.contracts import (
     ImportPreviewResponse,
     ImportSymbolResult,
     MarketDataProvider,
+    MonthlyAiQuotaUsage,
     MonthlyQuotaStore,
     PortfolioAdviceItem,
     PortfolioPosition,
@@ -327,9 +328,11 @@ from portfolio_tracker.firestore_store import (
     AlertInboxStore,
     FirestoreConflictError,
     FirestoreLimitError,
+    FirestoreMonthlyQuotaStore,
     FirestoreNotFoundError,
     FirestorePortfolioStore,
     FirestoreStoreError,
+    InMemoryMonthlyQuotaStore,
     build_quota_status,
     create_advisory_state_store,
     create_advisory_stats_store,
@@ -1454,13 +1457,16 @@ def create_app(
                 ),
             ) from exc
         except Exception as exc:
-            logger.warning(
+            logger.error(
                 "Impossible de vérifier le quota advisory pour '%s' (%s) : %s",
                 profile.id,
                 kind,
                 sanitize_usage_error_message(str(exc)),
             )
-            return month, slot, False
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Quota d'analyses IA temporairement indisponible.",
+            ) from exc
 
     def _release_advisory_quota_slot(
         profile_id: str,
@@ -1486,6 +1492,36 @@ def create_app(
             if cached_monthly_quota_store is None:
                 cached_monthly_quota_store = create_monthly_quota_store()
             return cached_monthly_quota_store
+
+    def _claim_single_symbol_atomic(
+        quota_store: MonthlyQuotaStore,
+        profile_id: str,
+        month: str,
+        symbol: str,
+        *,
+        limit: int,
+        now: datetime,
+    ) -> tuple[MonthlyAiQuotaUsage, bool]:
+        if isinstance(quota_store, (InMemoryMonthlyQuotaStore, FirestoreMonthlyQuotaStore)):
+            return quota_store.try_claim_symbol_with_status(
+                profile_id,
+                month,
+                symbol,
+                limit=limit,
+                now=now,
+            )
+        existing_usage = quota_store.get_usage(profile_id, month)
+        already_claimed = existing_usage is not None and symbol in existing_usage.symbols
+        if already_claimed and existing_usage is not None:
+            return existing_usage, False
+        claimed_usage = quota_store.try_claim_symbols(
+            profile_id,
+            month,
+            [symbol],
+            limit=limit,
+            now=now,
+        )
+        return claimed_usage, symbol in claimed_usage.symbols
 
     def _effective_monthly_ai_quota(profile: PortfolioProfile) -> int:
         if profile.monthly_ai_quota_limit is not None:
@@ -3953,25 +3989,22 @@ def create_app(
         claimed_by_this_request = False
         try:
             quota_store = _get_monthly_quota_store()
-            existing_usage = quota_store.get_usage(actor_id, month)
-            already_claimed = existing_usage is not None and symbol in existing_usage.symbols
-            if not already_claimed:
-                claimed_usage = quota_store.try_claim_symbols(
-                    actor_id,
-                    month,
-                    [symbol],
-                    limit=quota_limit,
-                    now=now,
+            claimed_usage, claimed_by_this_request = _claim_single_symbol_atomic(
+                quota_store,
+                actor_id,
+                month,
+                symbol,
+                limit=quota_limit,
+                now=now,
+            )
+            if symbol not in claimed_usage.symbols:
+                logger.info(
+                    "Évaluation différée pour %s lors de l'import : quota mensuel IA atteint (%d/%d).",
+                    symbol,
+                    len(claimed_usage.symbols),
+                    quota_limit,
                 )
-                if symbol not in claimed_usage.symbols:
-                    logger.info(
-                        "Évaluation différée pour %s lors de l'import : quota mensuel IA atteint (%d/%d).",
-                        symbol,
-                        len(claimed_usage.symbols),
-                        quota_limit,
-                    )
-                    return ImportSymbolResult(symbol=symbol, status="pending")
-                claimed_by_this_request = True
+                return ImportSymbolResult(symbol=symbol, status="pending")
         except Exception as exc:
             logger.warning(
                 "Impossible de vérifier le quota IA pour %s lors de l'import (%s) : %s",
@@ -4317,28 +4350,24 @@ def create_app(
         if evaluation_queued:
             try:
                 quota_store = _get_monthly_quota_store()
-                existing_usage = quota_store.get_usage(actor_id, claim_month)
-                already_claimed = existing_usage is not None and symbol in existing_usage.symbols
-                if not already_claimed:
-                    claimed_usage = quota_store.try_claim_symbols(
+                claimed_usage, claimed_by_this_request = _claim_single_symbol_atomic(
+                    quota_store,
+                    actor_id,
+                    claim_month,
+                    symbol,
+                    limit=quota_limit,
+                    now=datetime.now(UTC),
+                )
+                if symbol not in claimed_usage.symbols:
+                    logger.info(
+                        "Évaluation initiale ignorée pour %s (%s, %s) : quota mensuel IA atteint (%d/%d).",
+                        symbol,
+                        operation,
                         actor_id,
-                        claim_month,
-                        [symbol],
-                        limit=quota_limit,
-                        now=datetime.now(UTC),
+                        len(claimed_usage.symbols),
+                        quota_limit,
                     )
-                    if symbol not in claimed_usage.symbols:
-                        logger.info(
-                            "Évaluation initiale ignorée pour %s (%s, %s) : quota mensuel IA atteint (%d/%d).",
-                            symbol,
-                            operation,
-                            actor_id,
-                            len(claimed_usage.symbols),
-                            quota_limit,
-                        )
-                        evaluation_queued = False
-                    else:
-                        claimed_by_this_request = True
+                    evaluation_queued = False
             except Exception as exc:
                 logger.warning(
                     "Évaluation initiale ignorée pour %s (%s, %s) : erreur quota IA (%s) : %s",
@@ -4788,29 +4817,24 @@ def create_app(
         claimed_by_this_request = False
         try:
             quota_store = _get_monthly_quota_store()
-            existing_usage = quota_store.get_usage(profile.id, month)
-            already_claimed = (
-                existing_usage is not None and normalized in existing_usage.symbols
+            claimed_usage, claimed_by_this_request = _claim_single_symbol_atomic(
+                quota_store,
+                profile.id,
+                month,
+                normalized,
+                limit=quota_limit,
+                now=now,
             )
-            if not already_claimed:
-                claimed_usage = quota_store.try_claim_symbols(
-                    profile.id,
-                    month,
-                    [normalized],
-                    limit=quota_limit,
-                    now=now,
+            if normalized not in claimed_usage.symbols:
+                reset_date = next_month_reset_utc(now).strftime("%d/%m/%Y")
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        f"Quota mensuel d'analyses IA atteint "
+                        f"({len(claimed_usage.symbols)}/{quota_limit}). "
+                        f"Réinitialisation le {reset_date}."
+                    ),
                 )
-                if normalized not in claimed_usage.symbols:
-                    reset_date = next_month_reset_utc(now).strftime("%d/%m/%Y")
-                    raise HTTPException(
-                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                        detail=(
-                            f"Quota mensuel d'analyses IA atteint "
-                            f"({len(claimed_usage.symbols)}/{quota_limit}). "
-                            f"Réinitialisation le {reset_date}."
-                        ),
-                    )
-                claimed_by_this_request = True
         except HTTPException:
             raise
         except FirestoreStoreError as exc:
@@ -5065,9 +5089,14 @@ def create_app(
     ) -> dict[str, Any]:
         profile_id = profile.id
         adv_store = _get_advisory_state_store()
+        lock_token = secrets.token_hex(16)
         acquired = False
         try:
-            acquired = adv_store.try_acquire_lock(profile_id, kind)
+            acquired = adv_store.try_acquire_lock(
+                profile_id,
+                kind,
+                lock_token=lock_token,
+            )
         except Exception as exc:
             logger.warning(
                 "Impossible d'acquérir le verrou d'analyse %s pour '%s' : %s",
@@ -5105,7 +5134,12 @@ def create_app(
                     sanitize_usage_error_message(str(exc)),
                 )
             try:
-                adv_store.save_result(profile_id, kind, result)
+                adv_store.save_result(
+                    profile_id,
+                    kind,
+                    result,
+                    lock_token=lock_token,
+                )
                 saved = True
             except Exception as exc:
                 logger.warning(
@@ -5121,7 +5155,11 @@ def create_app(
                     profile_id, quota_month, quota_slot, quota_claimed
                 )
             if acquired and not saved:
-                adv_store.release_lock(profile_id, kind)
+                adv_store.release_lock(
+                    profile_id,
+                    kind,
+                    lock_token=lock_token,
+                )
 
     @application.get("/api/advisory")
     def api_get_advisory(

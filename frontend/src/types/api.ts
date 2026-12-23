@@ -94,6 +94,7 @@ export interface PortfolioPositionItem {
   native_currency?: string | null;
   earnings_date?: string | null;
   evaluation: PortfolioEvalSummary | null;
+  quota_exceeded?: boolean;
 }
 
 export interface WatchlistItem {
@@ -108,6 +109,7 @@ export interface WatchlistItem {
   fifty_two_week_low?: number | null;
   earnings_date?: string | null;
   evaluation: PortfolioEvalSummary | null;
+  quota_exceeded?: boolean;
 }
 
 export interface PortfolioHealthSummary {

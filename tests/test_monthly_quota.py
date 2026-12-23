@@ -33,6 +33,7 @@ from portfolio_tracker.contracts import (
 from portfolio_tracker.firestore_store import (
     DEFAULT_MONTHLY_AI_QUOTA,
     DEFAULT_MONTHLY_AI_QUOTA_ENV_VAR,
+    FirestoreStoreError,
     InMemoryMonthlyQuotaStore,
     build_quota_status,
     current_month_utc,
@@ -721,6 +722,63 @@ def test_advisory_quota_increments_and_enforces_429(
     resp_blocked = client.post("/api/suggest")
     assert resp_blocked.status_code == 429
     assert len(suggester.calls) == 1
+
+
+def test_advisory_quota_fail_closed_returns_503(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """En cas d'erreur Firestore sur le quota advisory, l'API renvoie 503 sans appeler Gemini."""
+    monkeypatch.setenv("PWA_SESSION_SECRET", _SESSION_SECRET)
+    monkeypatch.delenv("PORTFOLIO_FIRESTORE_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+
+    class _FailingQuotaStore(InMemoryMonthlyQuotaStore):
+        def try_claim_symbols(
+            self,
+            profile_id: str,
+            month: str,
+            symbols: Sequence[str],
+            *,
+            limit: int,
+            now: datetime | None = None,
+        ) -> MonthlyAiQuotaUsage:
+            raise FirestoreStoreError("Firestore indisponible")
+
+    catalog = JsonCatalogStore(directory=tmp_path / "catalog")
+    catalog.save_entry(_make_fresh_catalog_entry("AAPL", price=200.0))
+    suggester = _FakeSuggester()
+    advisor = _FakeAdvisor()
+    app = create_app(
+        store=_FakePortfolioStore(
+            PreferencesConfig(
+                profiles=[
+                    _make_profile(
+                        positions=[PortfolioPosition(symbol="AAPL", shares=2.0)]
+                    )
+                ]
+            )
+        ),
+        catalog_store=catalog,
+        monthly_quota_store=InMemoryMonthlyQuotaStore(),
+        advisory_quota_store=_FailingQuotaStore(),
+        default_monthly_advisory_quota=2,
+        market_data=_FakeMarketDataProvider(stocks={"AAPL": _make_stock("AAPL", price=200.0)}),
+        evaluator=_FakeEvaluator(),
+        suggester=suggester,
+        advisor=advisor,
+        ai_cooldown_seconds=0.0,
+    )
+    client = _make_authenticated_client(app)
+
+    resp_suggest = client.post("/api/suggest")
+    assert resp_suggest.status_code == 503
+    assert suggester.calls == []
+
+    resp_advise = client.post("/api/advise", json={"budget_amount": 500.0})
+    assert resp_advise.status_code == 503
+    assert advisor.calls == []
 
 
 def test_api_eval_symbol_uses_should_refresh_gemini_rules(
