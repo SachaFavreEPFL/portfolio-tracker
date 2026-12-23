@@ -341,11 +341,11 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                   key={rec.symbol}
                   className="w-full text-left rounded-xl p-4 bg-slate-50 dark:bg-[#0B0F17]/70 border border-slate-200 dark:border-white/[0.06] hover:border-[#6366F1]/50 transition-colors space-y-2"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-start sm:items-center justify-between gap-3">
                     <button
                       type="button"
                       onClick={() => onSelectSymbol(rec.symbol)}
-                      className="flex flex-wrap items-center gap-2 text-left rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1]"
+                      className="flex-1 min-w-0 flex flex-wrap items-center gap-2 text-left rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1]"
                     >
                       <span
                         className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${getActionBadgeClass(
@@ -365,7 +365,7 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
                         {rec.name} · {rec.sector}
                       </span>
                     </button>
-                    <div className="flex items-center gap-2.5">
+                    <div className="shrink-0 flex items-center gap-2.5">
                       {rec.action === 'ALLEGER' || rec.action === 'VENDRE' ? (
                         <button
                           type="button"
