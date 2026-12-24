@@ -6,6 +6,7 @@ import {
   CalendarDays,
   Check,
   CheckCheck,
+  ChevronRight,
   Eye,
   RefreshCw,
   TrendingUp,
@@ -14,6 +15,7 @@ import {
 import { ApiError, api } from '../api/client';
 import { AllocationChart } from '../components/AllocationChart';
 import { ImportPortfolioModal } from '../components/ImportPortfolioModal';
+import { ListExpandFooter, SCROLLABLE_LIST_CLASSES } from '../components/ListExpandFooter';
 import { VerdictBadge } from '../components/VerdictBadge';
 import type {
   PortfolioResponse,
@@ -34,6 +36,7 @@ interface PortfolioPageProps {
   error: string | null;
   onRefresh: () => void;
   onSelectSymbol: (symbol: string) => void;
+  onOpenPositions?: () => void;
   mode?: 'overview' | 'positions';
 }
 
@@ -42,8 +45,8 @@ const WEIGHT_PCT_FORMATTER = new Intl.NumberFormat('fr-FR', {
   maximumFractionDigits: 1,
 });
 
-const SCROLLABLE_LIST_CLASSES =
-  'overflow-y-auto [scrollbar-width:thin] [scrollbar-color:rgba(148,163,184,0.45)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300/70 dark:[&::-webkit-scrollbar-thumb]:bg-white/15';
+const POSITIONS_TOGGLE_THRESHOLD = 6;
+const WATCHLIST_TOGGLE_THRESHOLD = 5;
 
 type PositionFilter = 'all' | 'stocks' | 'etf';
 type PositionSort = 'value' | 'name';
@@ -120,6 +123,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   error,
   onRefresh,
   onSelectSymbol,
+  onOpenPositions,
   mode = 'overview',
 }) => {
   const currency = portfolio?.currency ?? profile.base_currency ?? 'EUR';
@@ -130,6 +134,8 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [positionFilter, setPositionFilter] = useState<PositionFilter>('all');
   const [positionSort, setPositionSort] = useState<PositionSort>('value');
+  const [showAllPositions, setShowAllPositions] = useState(false);
+  const [showAllWatchlist, setShowAllWatchlist] = useState(false);
   const alertsRequestSeqRef = useRef(0);
   const activeProfileIdRef = useRef(profile.id);
 
@@ -319,6 +325,92 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
 
       {mode === 'overview' && (
         <>
+      {/* Score de santé global (Spec 34) */}
+      {health && (() => {
+        const tone = getHealthScoreTone(health.score);
+        const clampedScore = Math.max(0, Math.min(100, Math.round(health.score)));
+        const delta = health.weekly_delta;
+        const deltaLabel =
+          delta === null
+            ? null
+            : delta > 0
+              ? `+${delta}\u00a0pt${delta > 1 ? 's' : ''}`
+              : delta < 0
+                ? `${delta}\u00a0pt${delta < -1 ? 's' : ''}`
+                : '0\u00a0pt';
+        const deltaClass =
+          delta === null
+            ? ''
+            : delta > 0
+              ? 'bg-[#10B981]/15 text-[#10B981]'
+              : delta < 0
+                ? 'bg-[#EF4444]/15 text-[#EF4444]'
+                : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-[#94A3B8]';
+        return (
+          <button
+            type="button"
+            onClick={onOpenPositions}
+            aria-label="Score de santé du portefeuille — voir les positions"
+            className="card-surface w-full text-left px-4 py-3.5 space-y-2.5 hover:border-[#6366F1]/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#6366F1] transition-colors cursor-pointer"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className={`w-4 h-4 ${tone.text}`} />
+                <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
+                  Santé globale
+                </h2>
+              </div>
+              <div className="flex items-center gap-2 tabular-nums">
+                <span className={`text-lg font-bold leading-none ${tone.text}`}>
+                  {clampedScore}
+                  <span className="text-xs font-medium text-slate-500 dark:text-[#94A3B8]">
+                    /100
+                  </span>
+                </span>
+                {deltaLabel !== null && (
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${deltaClass}`}
+                    title="Variation par rapport au dernier bilan hebdomadaire"
+                  >
+                    {deltaLabel}
+                  </span>
+                )}
+                {onOpenPositions && (
+                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                )}
+              </div>
+            </div>
+
+            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${tone.bar}`}
+                style={{ width: `${clampedScore}%` }}
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#10B981]/10 text-[#10B981] font-medium">
+                  Achat : {health.buy_count}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F59E0B]/10 text-[#F59E0B] font-medium">
+                  Conserver : {health.hold_count}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EF4444]/10 text-[#EF4444] font-medium">
+                  Vendre : {health.sell_count}
+                </span>
+              </div>
+              {health.evaluated_weight_pct < 100 && (
+                <span className="text-[11px] text-slate-500 dark:text-[#94A3B8] tabular-nums">
+                  Couverture : {WEIGHT_PCT_FORMATTER.format(health.evaluated_weight_pct)}&nbsp;% du
+                  portefeuille évalué
+                </span>
+              )}
+            </div>
+          </button>
+        );
+      })()}
+
       {/* Encart alertes non lues */}
       {alerts.length > 0 && (
         <section
@@ -443,87 +535,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           onSelectSymbol={onSelectSymbol}
         />
       )}
-
-      {/* Score de santé global (Spec 34) */}
-      {health && (() => {
-        const tone = getHealthScoreTone(health.score);
-        const clampedScore = Math.max(0, Math.min(100, Math.round(health.score)));
-        const delta = health.weekly_delta;
-        const deltaLabel =
-          delta === null
-            ? null
-            : delta > 0
-              ? `+${delta}\u00a0pt${delta > 1 ? 's' : ''}`
-              : delta < 0
-                ? `${delta}\u00a0pt${delta < -1 ? 's' : ''}`
-                : '0\u00a0pt';
-        const deltaClass =
-          delta === null
-            ? ''
-            : delta > 0
-              ? 'bg-[#10B981]/15 text-[#10B981]'
-              : delta < 0
-                ? 'bg-[#EF4444]/15 text-[#EF4444]'
-                : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-[#94A3B8]';
-        return (
-          <section
-            aria-label="Score de santé du portefeuille"
-            className="card-surface px-4 py-3.5 space-y-2.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Activity className={`w-4 h-4 ${tone.text}`} />
-                <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-                  Santé globale
-                </h2>
-              </div>
-              <div className="flex items-center gap-2 tabular-nums">
-                <span className={`text-lg font-bold leading-none ${tone.text}`}>
-                  {clampedScore}
-                  <span className="text-xs font-medium text-slate-500 dark:text-[#94A3B8]">
-                    /100
-                  </span>
-                </span>
-                {deltaLabel !== null && (
-                  <span
-                    className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${deltaClass}`}
-                    title="Variation par rapport au dernier bilan hebdomadaire"
-                  >
-                    {deltaLabel}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${tone.bar}`}
-                style={{ width: `${clampedScore}%` }}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2 tabular-nums">
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#10B981]/10 text-[#10B981] font-medium">
-                  Achat : {health.buy_count}
-                </span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F59E0B]/10 text-[#F59E0B] font-medium">
-                  Conserver : {health.hold_count}
-                </span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#EF4444]/10 text-[#EF4444] font-medium">
-                  Vendre : {health.sell_count}
-                </span>
-              </div>
-              {health.evaluated_weight_pct < 100 && (
-                <span className="text-[11px] text-slate-500 dark:text-[#94A3B8] tabular-nums">
-                  Couverture : {WEIGHT_PCT_FORMATTER.format(health.evaluated_weight_pct)}&nbsp;% du
-                  portefeuille évalué
-                </span>
-              )}
-            </div>
-          </section>
-        );
-      })()}
 
       {/* Prochains résultats 30j (Spec 34) */}
       {upcomingEarnings.length > 0 && (
@@ -656,7 +667,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               : 'Aucune action (hors ETF) détenue dans le portefeuille.'}
           </div>
         ) : (
-            <div className={`divide-y divide-slate-200 dark:divide-white/[0.06] max-h-[420px] sm:max-h-[480px] ${SCROLLABLE_LIST_CLASSES}`}>
+          <>
+            <div
+              className={`divide-y divide-slate-200 dark:divide-white/[0.06] ${
+                showAllPositions ? '' : `max-h-[420px] sm:max-h-[480px] ${SCROLLABLE_LIST_CLASSES}`
+              }`}
+            >
               {filteredPositions.map((pos) => {
                 const overweight =
                   pos.exceeds_max_weight ||
@@ -664,18 +680,16 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 const upcoming = earningsBySymbol.get(pos.symbol.trim().toUpperCase());
                 const showEarningsBadge =
                   upcoming !== undefined && upcoming.days_until >= 0 && upcoming.days_until <= 7;
-                const reinforceSignal = !overweight
-                  ? computeEntryPointSignal({
-                      price: pos.native_price ?? (
-                        pos.native_currency && pos.currency && pos.native_currency !== pos.currency
-                          ? null
-                          : pos.price
-                      ),
-                      fifty_two_week_low: pos.fifty_two_week_low,
-                      fifty_two_week_high: pos.fifty_two_week_high,
-                      evaluation: pos.evaluation,
-                    })
-                  : null;
+                const entryPointSignal = computeEntryPointSignal({
+                  price:
+                    pos.native_price ??
+                    (pos.native_currency && pos.currency && pos.native_currency !== pos.currency
+                      ? null
+                      : pos.price),
+                  fifty_two_week_low: pos.fifty_two_week_low,
+                  fifty_two_week_high: pos.fifty_two_week_high,
+                  evaluation: pos.evaluation,
+                });
                 return (
                   <button
                     key={pos.symbol}
@@ -702,12 +716,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                             &gt; {profile.max_position_pct}%
                           </span>
                         )}
-                        {reinforceSignal && (
+                        {entryPointSignal && (
                           <span
-                            title={reinforceSignal.tooltip}
+                            title={entryPointSignal.tooltip}
                             className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/25 shrink-0"
                           >
-                            Renforcer
+                            Point d&apos;entrée
                           </span>
                         )}
                         {showEarningsBadge && upcoming && (
@@ -758,6 +772,15 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 );
               })}
             </div>
+            {(filteredPositions.length > POSITIONS_TOGGLE_THRESHOLD || showAllPositions) && (
+              <ListExpandFooter
+                expanded={showAllPositions}
+                totalCount={filteredPositions.length}
+                onToggle={() => setShowAllPositions((prev) => !prev)}
+                className="px-4 py-2"
+              />
+            )}
+          </>
         )}
       </section>
 
@@ -775,7 +798,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
             Aucune action suivie en watchlist.
           </div>
         ) : (
-            <div className={`divide-y divide-slate-200 dark:divide-white/[0.06] max-h-[320px] sm:max-h-[360px] ${SCROLLABLE_LIST_CLASSES}`}>
+          <>
+            <div
+              className={`divide-y divide-slate-200 dark:divide-white/[0.06] ${
+                showAllWatchlist ? '' : `max-h-[320px] sm:max-h-[360px] ${SCROLLABLE_LIST_CLASSES}`
+              }`}
+            >
               {watchlistItems.map((item) => {
                 const upcoming = earningsBySymbol.get(item.symbol.trim().toUpperCase());
                 const showEarningsBadge =
@@ -846,6 +874,15 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 );
               })}
             </div>
+            {(watchlistItems.length > WATCHLIST_TOGGLE_THRESHOLD || showAllWatchlist) && (
+              <ListExpandFooter
+                expanded={showAllWatchlist}
+                totalCount={watchlistItems.length}
+                onToggle={() => setShowAllWatchlist((prev) => !prev)}
+                className="px-4 py-2"
+              />
+            )}
+          </>
         )}
       </section>
         </>

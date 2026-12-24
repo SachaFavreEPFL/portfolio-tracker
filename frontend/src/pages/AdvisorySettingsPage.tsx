@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Compass, Lightbulb, ShoppingCart, Sparkles, Target, TrendingDown } from 'lucide-react';
+import { AlertTriangle, Compass, Lightbulb, ShoppingCart, Sparkles, Target, TrendingDown } from 'lucide-react';
 import { AiProgressCard } from '../components/AiProgressCard';
 import {
   buildHeldSectors,
@@ -206,7 +206,8 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
     type OpportunityItem = {
       symbol: string;
       name: string | null;
-      kind: 'renforcer' | 'entree';
+      source: 'held' | 'watchlist';
+      overweight: boolean;
       score: number;
       tooltip: string;
       diversifies: boolean;
@@ -222,9 +223,6 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
       const overweight =
         pos.exceeds_max_weight ||
         (pos.weight_pct != null && pos.weight_pct > profile.max_position_pct);
-      if (overweight) {
-        continue;
-      }
       const signal = computeEntryPointSignal({
         price:
           pos.native_price ??
@@ -239,7 +237,8 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         items.push({
           symbol: pos.symbol,
           name: pos.name,
-          kind: 'renforcer',
+          source: 'held',
+          overweight,
           score: pos.evaluation.score,
           tooltip: signal.tooltip,
           diversifies: false,
@@ -258,7 +257,8 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
         items.push({
           symbol: item.symbol,
           name: item.name,
-          kind: 'entree',
+          source: 'watchlist',
+          overweight: false,
           score: item.evaluation.score,
           tooltip: signals.entryPoint.tooltip,
           diversifies: signals.diversifies,
@@ -288,29 +288,29 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
             Conseil
           </h1>
           <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
-            Opportunités détectées sans IA, idées de diversification et plan d&apos;action personnalisé.
+            Points d&apos;entrée détectés à partir de vos évaluations IA, idées de diversification et plan d&apos;action personnalisé.
           </p>
         </div>
       </div>
 
-      {/* Opportunités détectées (0 coût IA) */}
+      {/* Points d'entrée détectés (règles déterministes sur prix + score IA) */}
       {opportunities.length > 0 && (
         <section className="card-surface p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Target className="w-4 h-4 text-[#10B981]" />
               <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-                Points d&apos;entrée &amp; renforcements ({opportunities.length})
+                Points d&apos;entrée détectés ({opportunities.length})
               </h2>
             </div>
             <span className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
-              Filtre prix + score · 0 coût IA
+              Filtre déterministe : prix + score IA
             </span>
           </div>
           <div className="divide-y divide-slate-200 dark:divide-white/[0.06] rounded-xl border border-slate-200 dark:border-white/[0.06] overflow-hidden">
             {opportunities.map((opp) => (
               <button
-                key={`${opp.kind}-${opp.symbol}`}
+                key={`${opp.source}-${opp.symbol}`}
                 type="button"
                 onClick={() => onSelectSymbol(opp.symbol)}
                 title={opp.tooltip}
@@ -318,13 +318,28 @@ export const AdvisorySettingsPage: React.FC<AdvisorySettingsPageProps> = ({
               >
                 <div className="min-w-0 flex flex-wrap items-center gap-1.5">
                   <span className="font-bold text-sm leading-tight">{opp.symbol}</span>
+                  <span
+                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                      opp.source === 'held'
+                        ? 'bg-[#6366F1]/15 text-[#6366F1]'
+                        : 'bg-slate-100 dark:bg-white/[0.06] text-slate-600 dark:text-[#94A3B8]'
+                    }`}
+                  >
+                    {opp.source === 'held' ? 'Détenue' : 'Suivie'}
+                  </span>
                   {opp.name && (
                     <span className="text-xs text-slate-500 dark:text-[#94A3B8] truncate">
                       {opp.name}
                     </span>
                   )}
+                  {opp.overweight && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#EF4444]/15 text-[#EF4444] shrink-0">
+                      <AlertTriangle className="w-3 h-3" />
+                      &gt; {profile.max_position_pct}%
+                    </span>
+                  )}
                   <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/25 shrink-0">
-                    {opp.kind === 'renforcer' ? 'Renforcer' : "Point d'entrée"}
+                    Point d&apos;entrée
                   </span>
                   {opp.confirmedByAi && (
                     <span

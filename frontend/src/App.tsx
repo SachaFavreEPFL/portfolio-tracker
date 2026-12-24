@@ -722,6 +722,7 @@ export const App: React.FC = () => {
               error={portfolioError}
               onRefresh={() => void fetchPortfolio()}
               onSelectSymbol={handleSelectSymbol}
+              onOpenPositions={() => handleSelectTab('positions')}
             />
           ) : activeTab === 'positions' ? (
             <PortfolioPage

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, LayoutGrid, PieChart } from 'lucide-react';
+import { ListExpandFooter, SCROLLABLE_LIST_CLASSES } from './ListExpandFooter';
 import type { QuoteType } from '../types/api';
 import {
   ALLOCATION_DIMENSIONS,
@@ -278,9 +279,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   const canToggleShowAll = groups.length > LEGEND_TOGGLE_THRESHOLD || showAllGroups;
   const legendScrollClass = showAllGroups
     ? ''
-    : `${
-        viewMode === 'donut' ? 'max-h-[280px]' : 'max-h-[280px]'
-      } overflow-y-auto pr-1 [scrollbar-width:thin] [scrollbar-color:rgba(148,163,184,0.45)_transparent] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-slate-300/70 dark:[&::-webkit-scrollbar-thumb]:bg-white/15`;
+    : `max-h-[280px] pr-1 ${SCROLLABLE_LIST_CLASSES}`;
 
   return (
     <div className="card-surface p-5">
@@ -698,21 +697,11 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
             </div>
 
             {canToggleShowAll && (
-              <div className="mt-2 pt-2 border-t border-slate-200/70 dark:border-white/[0.06] flex justify-center">
-                <button
-                  type="button"
-                  onClick={() => setShowAllGroups((prev) => !prev)}
-                  aria-expanded={showAllGroups}
-                  className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-medium text-slate-600 dark:text-[#94A3B8] hover:text-[#6366F1] dark:hover:text-[#A5B4FC] hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
-                >
-                  <span>{showAllGroups ? 'Réduire' : `Tout afficher (${groups.length})`}</span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                      showAllGroups ? 'rotate-180' : ''
-                    }`}
-                  />
-                </button>
-              </div>
+              <ListExpandFooter
+                expanded={showAllGroups}
+                totalCount={groups.length}
+                onToggle={() => setShowAllGroups((prev) => !prev)}
+              />
             )}
           </div>
         </div>
