@@ -148,7 +148,8 @@ const AlertGroupList: React.FC<AlertGroupListProps> = ({
 };
 
 type PositionFilter = 'all' | 'stocks' | 'etf';
-type PositionSort = 'value' | 'name';
+type PositionStatusFilter = 'all' | 'ACHAT' | 'CONSERVER' | 'VENDRE' | 'unevaluated';
+type PositionSort = 'value' | 'name' | 'score';
 
 const POSITION_FILTER_OPTIONS: ReadonlyArray<{
   value: PositionFilter;
@@ -232,6 +233,7 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [alertsError, setAlertsError] = useState<string | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [positionFilter, setPositionFilter] = useState<PositionFilter>('all');
+  const [positionStatusFilter, setPositionStatusFilter] = useState<PositionStatusFilter>('all');
   const [positionSort, setPositionSort] = useState<PositionSort>('value');
   const alertsRequestSeqRef = useRef(0);
   const activeProfileIdRef = useRef(profile.id);
@@ -341,8 +343,14 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const filteredPositions = useMemo(() => {
     if (!portfolio) return [];
     const filtered = portfolio.positions.filter((pos) => {
-      if (positionFilter === 'etf') return pos.quote_type === 'ETF';
-      if (positionFilter === 'stocks') return pos.quote_type !== 'ETF';
+      if (positionFilter === 'etf' && pos.quote_type !== 'ETF') return false;
+      if (positionFilter === 'stocks' && pos.quote_type === 'ETF') return false;
+      if (positionStatusFilter === 'unevaluated') {
+        return !pos.evaluation?.verdict;
+      }
+      if (positionStatusFilter !== 'all') {
+        return pos.evaluation?.verdict?.toUpperCase() === positionStatusFilter;
+      }
       return true;
     });
     const compareNullableDesc = (left: number | null, right: number | null): number => {
@@ -355,10 +363,17 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
       if (positionSort === 'name') {
         return a.symbol.localeCompare(b.symbol, 'fr');
       }
+      if (positionSort === 'score') {
+        const scoreDiff = compareNullableDesc(
+          a.evaluation?.score ?? null,
+          b.evaluation?.score ?? null,
+        );
+        return scoreDiff !== 0 ? scoreDiff : a.symbol.localeCompare(b.symbol, 'fr');
+      }
       const valueDiff = compareNullableDesc(a.market_value, b.market_value);
       return valueDiff !== 0 ? valueDiff : a.symbol.localeCompare(b.symbol, 'fr');
     });
-  }, [portfolio, positionFilter, positionSort]);
+  }, [portfolio, positionFilter, positionStatusFilter, positionSort]);
 
   const watchlistItems = portfolio?.watchlist ?? [];
 
@@ -692,7 +707,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           <div className="flex items-center gap-2">
             <TrendingUp className="w-4 h-4 text-[#6366F1]" />
             <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-[#94A3B8]">
-              Positions détenues ({portfolio?.positions.length ?? 0})
+              Positions détenues (
+              {positionFilter !== 'all' || positionStatusFilter !== 'all'
+                ? `${filteredPositions.length}/${portfolio?.positions.length ?? 0}`
+                : (portfolio?.positions.length ?? 0)}
+              )
             </h2>
           </div>
 
@@ -724,12 +743,26 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               </div>
 
               <select
+                aria-label="Filtrer par statut"
+                value={positionStatusFilter}
+                onChange={(e) => setPositionStatusFilter(e.target.value as PositionStatusFilter)}
+                className="rounded-lg bg-slate-100 dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#6366F1]/40"
+              >
+                <option value="all">Statut : Tous</option>
+                <option value="ACHAT">Achat</option>
+                <option value="CONSERVER">Conserver</option>
+                <option value="VENDRE">Vendre</option>
+                <option value="unevaluated">Non évalué</option>
+              </select>
+
+              <select
                 aria-label="Trier les positions"
                 value={positionSort}
                 onChange={(e) => setPositionSort(e.target.value as PositionSort)}
                 className="rounded-lg bg-slate-100 dark:bg-[#131A26] border border-slate-200 dark:border-white/[0.08] px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] focus:outline-none focus:ring-2 focus:ring-[#6366F1]/40"
               >
                 <option value="value">Tri : Valeur</option>
+                <option value="score">Tri : Note</option>
                 <option value="name">Tri : Nom</option>
               </select>
             </div>
@@ -743,9 +776,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           </div>
         ) : filteredPositions.length === 0 ? (
           <div className="p-6 text-center text-sm text-slate-500 dark:text-[#94A3B8]">
-            {positionFilter === 'etf'
-              ? 'Aucun ETF détenu dans le portefeuille.'
-              : 'Aucune action (hors ETF) détenue dans le portefeuille.'}
+            {positionStatusFilter !== 'all'
+              ? 'Aucune position ne correspond aux filtres sélectionnés.'
+              : positionFilter === 'etf'
+                ? 'Aucun ETF détenu dans le portefeuille.'
+                : 'Aucune action (hors ETF) détenue dans le portefeuille.'}
           </div>
         ) : (
           <>
