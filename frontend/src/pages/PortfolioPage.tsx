@@ -17,6 +17,7 @@ import { AllocationChart } from '../components/AllocationChart';
 import { ImportPortfolioModal } from '../components/ImportPortfolioModal';
 import { ListExpandFooter, SCROLLABLE_LIST_CLASSES } from '../components/ListExpandFooter';
 import { VerdictBadge } from '../components/VerdictBadge';
+import { usePersistedListState } from '../hooks/usePersistedListState';
 import type {
   PortfolioResponse,
   ProfileOut,
@@ -47,6 +48,104 @@ const WEIGHT_PCT_FORMATTER = new Intl.NumberFormat('fr-FR', {
 
 const POSITIONS_TOGGLE_THRESHOLD = 6;
 const WATCHLIST_TOGGLE_THRESHOLD = 5;
+const EARNINGS_TOGGLE_THRESHOLD = 5;
+const ALERTS_TOGGLE_THRESHOLD = 4;
+
+interface AlertGroupListProps {
+  groupKey: string;
+  label: string;
+  items: UnreadAlert[];
+  headingClass: string;
+  rowClass: string;
+  ackingId: string | null;
+  ackingAll: boolean;
+  onSelectSymbol: (symbol: string) => void;
+  onAckOne: (alertId: string) => void;
+}
+
+const AlertGroupList: React.FC<AlertGroupListProps> = ({
+  groupKey,
+  label,
+  items,
+  headingClass,
+  rowClass,
+  ackingId,
+  ackingAll,
+  onSelectSymbol,
+  onAckOne,
+}) => {
+  const listState = usePersistedListState(`alerts-${groupKey}`, {
+    ready: items.length > 0,
+  });
+  const canToggle = items.length > ALERTS_TOGGLE_THRESHOLD || listState.expanded;
+
+  return (
+    <div className="space-y-2">
+      <h3 className={`text-xs font-semibold uppercase tracking-wider ${headingClass}`}>
+        {label} ({items.length})
+      </h3>
+      <div
+        ref={listState.scrollRef}
+        onScroll={listState.onScroll}
+        className={`space-y-2 ${
+          listState.expanded ? '' : `max-h-[280px] pr-1 ${SCROLLABLE_LIST_CLASSES}`
+        }`}
+      >
+        {items.map((alert) => (
+          <div
+            key={alert.id}
+            className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 border ${rowClass}`}
+          >
+            <button
+              type="button"
+              onClick={() => onSelectSymbol(alert.symbol)}
+              className="text-left min-w-0 flex-1 group"
+            >
+              <div className="flex items-center gap-2">
+                <span className="font-bold text-sm group-hover:text-[#6366F1] transition-colors">
+                  {alert.symbol}
+                </span>
+                <span className="text-xs font-semibold text-slate-700 dark:text-[#F8FAFC]">
+                  {alert.title}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-[#94A3B8] mt-0.5">
+                {alert.detail}
+              </p>
+            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => onSelectSymbol(alert.symbol)}
+                className="px-2.5 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
+              >
+                Voir la fiche
+              </button>
+              <button
+                type="button"
+                onClick={() => onAckOne(alert.id)}
+                disabled={ackingId === alert.id || ackingAll}
+                aria-label={`Marquer l'alerte ${alert.symbol} comme lue`}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-500 dark:text-[#94A3B8] hover:bg-slate-200/70 dark:hover:bg-white/[0.08] transition-colors disabled:opacity-50"
+              >
+                <Check className="w-3.5 h-3.5" />
+                Lue
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {canToggle && (
+        <ListExpandFooter
+          expanded={listState.expanded}
+          totalCount={items.length}
+          onToggle={listState.toggleExpanded}
+          className="pt-2"
+        />
+      )}
+    </div>
+  );
+};
 
 type PositionFilter = 'all' | 'stocks' | 'etf';
 type PositionSort = 'value' | 'name';
@@ -134,8 +233,6 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [positionFilter, setPositionFilter] = useState<PositionFilter>('all');
   const [positionSort, setPositionSort] = useState<PositionSort>('value');
-  const [showAllPositions, setShowAllPositions] = useState(false);
-  const [showAllWatchlist, setShowAllWatchlist] = useState(false);
   const alertsRequestSeqRef = useRef(0);
   const activeProfileIdRef = useRef(profile.id);
 
@@ -267,6 +364,16 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
 
   const health = portfolio?.health ?? null;
   const upcomingEarnings = portfolio?.upcoming_earnings ?? [];
+
+  const positionsList = usePersistedListState('portfolio-positions', {
+    ready: filteredPositions.length > 0,
+  });
+  const watchlistState = usePersistedListState('portfolio-watchlist', {
+    ready: watchlistItems.length > 0,
+  });
+  const earningsList = usePersistedListState('portfolio-upcoming-earnings', {
+    ready: upcomingEarnings.length > 0,
+  });
   const earningsBySymbol = useMemo(() => {
     const map = new Map<string, UpcomingEarning>();
     for (const item of upcomingEarnings) {
@@ -457,58 +564,18 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
           ]
             .filter((group) => group.items.length > 0)
             .map((group) => (
-              <div key={group.key} className="space-y-2">
-                <h3
-                  className={`text-xs font-semibold uppercase tracking-wider ${group.headingClass}`}
-                >
-                  {group.label} ({group.items.length})
-                </h3>
-                <div className={`space-y-2 max-h-[280px] pr-1 ${SCROLLABLE_LIST_CLASSES}`}>
-                  {group.items.map((alert) => (
-                    <div
-                      key={alert.id}
-                      className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 border ${group.rowClass}`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onSelectSymbol(alert.symbol)}
-                        className="text-left min-w-0 flex-1 group"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-sm group-hover:text-[#6366F1] transition-colors">
-                            {alert.symbol}
-                          </span>
-                          <span className="text-xs font-semibold text-slate-700 dark:text-[#F8FAFC]">
-                            {alert.title}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-600 dark:text-[#94A3B8] mt-0.5">
-                          {alert.detail}
-                        </p>
-                      </button>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onSelectSymbol(alert.symbol)}
-                          className="px-2.5 py-1 rounded-lg text-xs font-semibold text-[#6366F1] hover:bg-[#6366F1]/10 transition-colors"
-                        >
-                          Voir la fiche
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleAckOne(alert.id)}
-                          disabled={ackingId === alert.id || ackingAll}
-                          aria-label={`Marquer l'alerte ${alert.symbol} comme lue`}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-500 dark:text-[#94A3B8] hover:bg-slate-200/70 dark:hover:bg-white/[0.08] transition-colors disabled:opacity-50"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          Lue
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <AlertGroupList
+                key={group.key}
+                groupKey={group.key}
+                label={group.label}
+                items={group.items}
+                headingClass={group.headingClass}
+                rowClass={group.rowClass}
+                ackingId={ackingId}
+                ackingAll={ackingAll}
+                onSelectSymbol={onSelectSymbol}
+                onAckOne={(alertId) => void handleAckOne(alertId)}
+              />
             ))}
         </section>
       )}
@@ -553,7 +620,13 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               Réévaluation IA auto après publication
             </span>
           </div>
-          <div className={`divide-y divide-slate-200 dark:divide-white/[0.06] max-h-[280px] ${SCROLLABLE_LIST_CLASSES}`}>
+          <div
+            ref={earningsList.scrollRef}
+            onScroll={earningsList.onScroll}
+            className={`divide-y divide-slate-200 dark:divide-white/[0.06] ${
+              earningsList.expanded ? '' : `max-h-[280px] ${SCROLLABLE_LIST_CLASSES}`
+            }`}
+          >
             {upcomingEarnings.map((earning) => {
               const isImminent = earning.days_until >= 0 && earning.days_until <= 7;
               return (
@@ -598,6 +671,14 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
               );
             })}
           </div>
+          {(upcomingEarnings.length > EARNINGS_TOGGLE_THRESHOLD || earningsList.expanded) && (
+            <ListExpandFooter
+              expanded={earningsList.expanded}
+              totalCount={upcomingEarnings.length}
+              onToggle={earningsList.toggleExpanded}
+              className="px-4 py-2"
+            />
+          )}
         </section>
       )}
         </>
@@ -669,8 +750,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         ) : (
           <>
             <div
+              ref={positionsList.scrollRef}
+              onScroll={positionsList.onScroll}
               className={`divide-y divide-slate-200 dark:divide-white/[0.06] ${
-                showAllPositions ? '' : `max-h-[420px] sm:max-h-[480px] ${SCROLLABLE_LIST_CLASSES}`
+                positionsList.expanded
+                  ? ''
+                  : `max-h-[420px] sm:max-h-[480px] ${SCROLLABLE_LIST_CLASSES}`
               }`}
             >
               {filteredPositions.map((pos) => {
@@ -772,11 +857,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 );
               })}
             </div>
-            {(filteredPositions.length > POSITIONS_TOGGLE_THRESHOLD || showAllPositions) && (
+            {(filteredPositions.length > POSITIONS_TOGGLE_THRESHOLD || positionsList.expanded) && (
               <ListExpandFooter
-                expanded={showAllPositions}
+                expanded={positionsList.expanded}
                 totalCount={filteredPositions.length}
-                onToggle={() => setShowAllPositions((prev) => !prev)}
+                onToggle={positionsList.toggleExpanded}
                 className="px-4 py-2"
               />
             )}
@@ -800,8 +885,12 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
         ) : (
           <>
             <div
+              ref={watchlistState.scrollRef}
+              onScroll={watchlistState.onScroll}
               className={`divide-y divide-slate-200 dark:divide-white/[0.06] ${
-                showAllWatchlist ? '' : `max-h-[320px] sm:max-h-[360px] ${SCROLLABLE_LIST_CLASSES}`
+                watchlistState.expanded
+                  ? ''
+                  : `max-h-[320px] sm:max-h-[360px] ${SCROLLABLE_LIST_CLASSES}`
               }`}
             >
               {watchlistItems.map((item) => {
@@ -874,11 +963,11 @@ export const PortfolioPage: React.FC<PortfolioPageProps> = ({
                 );
               })}
             </div>
-            {(watchlistItems.length > WATCHLIST_TOGGLE_THRESHOLD || showAllWatchlist) && (
+            {(watchlistItems.length > WATCHLIST_TOGGLE_THRESHOLD || watchlistState.expanded) && (
               <ListExpandFooter
-                expanded={showAllWatchlist}
+                expanded={watchlistState.expanded}
                 totalCount={watchlistItems.length}
-                onToggle={() => setShowAllWatchlist((prev) => !prev)}
+                onToggle={watchlistState.toggleExpanded}
                 className="px-4 py-2"
               />
             )}

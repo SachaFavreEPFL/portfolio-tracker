@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, LayoutGrid, PieChart } from 'lucide-react';
 import { ListExpandFooter, SCROLLABLE_LIST_CLASSES } from './ListExpandFooter';
+import { usePersistedListState } from '../hooks/usePersistedListState';
 import type { QuoteType } from '../types/api';
 import {
   ALLOCATION_DIMENSIONS,
@@ -57,7 +58,6 @@ interface PersistedAllocationNav {
   dimension: AllocationDimension;
   viewMode: AllocationViewMode;
   expandedKey: string | null;
-  showAllGroups: boolean;
 }
 
 const VALID_DIMENSIONS = new Set<AllocationDimension>(
@@ -69,7 +69,6 @@ function loadPersistedAllocationNav(): PersistedAllocationNav {
     dimension: 'symbol',
     viewMode: 'donut',
     expandedKey: null,
-    showAllGroups: false,
   };
   try {
     const raw = window.sessionStorage.getItem(ALLOCATION_NAV_STORAGE_KEY);
@@ -91,7 +90,6 @@ function loadPersistedAllocationNav(): PersistedAllocationNav {
         typeof candidate.expandedKey === 'string' && candidate.expandedKey.length > 0
           ? candidate.expandedKey
           : null,
-      showAllGroups: Boolean(candidate.showAllGroups),
     };
   } catch {
     return defaults;
@@ -116,9 +114,6 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
   const [expandedKey, setExpandedKey] = useState<string | null>(
     () => loadPersistedAllocationNav().expandedKey
   );
-  const [showAllGroups, setShowAllGroups] = useState<boolean>(
-    () => loadPersistedAllocationNav().showAllGroups
-  );
 
   // Conserve l'état de navigation du graphique entre les changements d'onglet principal.
   useEffect(() => {
@@ -127,16 +122,14 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
         dimension,
         viewMode,
         expandedKey,
-        showAllGroups,
       };
       window.sessionStorage.setItem(ALLOCATION_NAV_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Stockage de session indisponible (WebView restreinte ou quota dépassé)
     }
-  }, [dimension, viewMode, expandedKey, showAllGroups]);
+  }, [dimension, viewMode, expandedKey]);
 
   const treemapRef = useRef<HTMLDivElement | null>(null);
-  const legendScrollRef = useRef<HTMLDivElement | null>(null);
   const legendItemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const pendingScrollKeyRef = useRef<string | null>(null);
   const [treemapWidth, setTreemapWidth] = useState<number>(560);
@@ -145,6 +138,11 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     () => buildAllocationGroups(lines, dimension, maxPositionPct, cash),
     [lines, dimension, maxPositionPct, cash]
   );
+
+  const legendList = usePersistedListState('allocation-legend', {
+    ready: groups.length > 0,
+  });
+  const showAllGroups = legendList.expanded;
 
   const effectiveTotal = useMemo(() => {
     const computed = groups.reduce((sum, g) => sum + g.market_value, 0);
@@ -166,7 +164,8 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
     setDimension(next);
     setActiveKey(null);
     setExpandedKey(null);
-    setShowAllGroups(false);
+    legendList.setExpanded(false);
+    legendList.resetScroll();
   };
 
   // Scroll la ligne sélectionnée en haut de la liste après le commit React
@@ -182,7 +181,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
       raf2 = window.requestAnimationFrame(() => {
         const item = legendItemRefs.current.get(targetKey);
         if (!item) return;
-        const container = legendScrollRef.current;
+        const container = legendList.scrollRef.current;
         // Ne scrolle que la liste interne : sans débordement, scrollIntoView déplacerait toute la page.
         if (!container || container.scrollHeight <= container.clientHeight) return;
         const containerRect = container.getBoundingClientRect();
@@ -537,7 +536,11 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
 
           {/* Légende interactive & barres horizontales avec dépliage inline */}
           <div className="min-w-0 flex flex-col">
-            <div ref={legendScrollRef} className={`space-y-1.5 ${legendScrollClass}`}>
+            <div
+              ref={legendList.scrollRef}
+              onScroll={legendList.onScroll}
+              className={`space-y-1.5 ${legendScrollClass}`}
+            >
             {groups.map((group) => {
               const isCash = group.key === CASH_GROUP_KEY;
               const isSelected = expandedKey === group.key;
@@ -700,7 +703,7 @@ export const AllocationChart: React.FC<AllocationChartProps> = ({
               <ListExpandFooter
                 expanded={showAllGroups}
                 totalCount={groups.length}
-                onToggle={() => setShowAllGroups((prev) => !prev)}
+                onToggle={legendList.toggleExpanded}
               />
             )}
           </div>
