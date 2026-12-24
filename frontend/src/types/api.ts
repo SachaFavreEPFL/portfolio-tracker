@@ -225,6 +225,8 @@ export interface StockSearchResponse {
   market_updated_at: string;
   evaluation: StockEvaluation | null;
   evaluation_updated_at: string | null;
+  market_refreshed?: boolean;
+  market_refresh_queued?: boolean;
 }
 
 export interface DiversificationIdea {

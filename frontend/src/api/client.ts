@@ -220,10 +220,15 @@ export const api = {
       method: 'DELETE',
     }),
 
-  searchStock: (symbol: string): Promise<StockSearchResponse> =>
-    request(`/api/stocks/${encodeURIComponent(symbol)}/search`, {
+  searchStock: (
+    symbol: string,
+    options?: { deferRefresh?: boolean },
+  ): Promise<StockSearchResponse> => {
+    const query = options?.deferRefresh ? '?defer_refresh=true' : '';
+    return request(`/api/stocks/${encodeURIComponent(symbol)}/search${query}`, {
       method: 'POST',
-    }),
+    });
+  },
 
   getTickerIndex: (): Promise<TickerIndexEntry[]> =>
     request('/api/tickers/index'),

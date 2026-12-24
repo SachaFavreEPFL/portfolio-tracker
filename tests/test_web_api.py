@@ -4315,6 +4315,77 @@ def test_api_search_stock_respects_30min_market_cooldown(
     assert msft_entry.evaluation_updated_at == old_eval_ts
 
 
+def test_api_search_stock_defer_refresh_returns_cached_and_queues_background_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    fresh_ts = now - timedelta(minutes=5)
+    stale_ts = now - timedelta(minutes=45)
+
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-search-defer")
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="AAPL",
+            stock=StockData(symbol="AAPL", name="Apple", price=195.0, currency="USD"),
+            evaluation=None,
+            updated_at=fresh_ts,
+            market_updated_at=fresh_ts,
+        )
+    )
+    catalog_store.save_entry(
+        CatalogEntry(
+            symbol="MSFT",
+            stock=StockData(symbol="MSFT", name="Microsoft", price=380.0, currency="USD"),
+            evaluation=None,
+            updated_at=stale_ts,
+            market_updated_at=stale_ts,
+        )
+    )
+
+    market_data = _FakeMarketDataProvider(
+        {
+            "AAPL": StockData(symbol="AAPL", name="Apple", price=205.0, currency="USD"),
+            "MSFT": StockData(symbol="MSFT", name="Microsoft", price=400.0, currency="USD"),
+        }
+    )
+    alice = _make_profile(profile_id="alice", email="alice@example.com", positions=[])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        google_oauth_client_id="test-client-id",
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    # Entrée fraîche : réponse immédiate, aucun appel yfinance ni tâche de fond.
+    resp_fresh = client.post("/api/stocks/AAPL/search?defer_refresh=true")
+    assert resp_fresh.status_code == 200
+    body_fresh = resp_fresh.json()
+    assert body_fresh["stock"]["price"] == 195.0
+    assert body_fresh["market_refreshed"] is False
+    assert body_fresh["market_refresh_queued"] is False
+    assert market_data.calls == []
+
+    # Entrée obsolète : renvoie immédiatement le cours en cache et rafraîchit en tâche de fond.
+    resp_stale = client.post("/api/stocks/MSFT/search?defer_refresh=true")
+    assert resp_stale.status_code == 200
+    body_stale = resp_stale.json()
+    assert body_stale["stock"]["price"] == 380.0
+    assert body_stale["market_refreshed"] is False
+    assert body_stale["market_refresh_queued"] is True
+    assert market_data.calls == [("MSFT", True)]
+    msft_after = catalog_store.get_entry("MSFT")
+    assert msft_after is not None
+    assert msft_after.stock.price == 400.0
+
+
 def test_monthly_quota_blocks_search_eval_leak_and_watch_gemini_call(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

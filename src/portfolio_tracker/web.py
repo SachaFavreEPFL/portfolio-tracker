@@ -1939,24 +1939,38 @@ def create_app(
 
         entry: CatalogEntry
         try:
-            existing_symbols = {item.strip().upper() for item in resolved_catalog_store.list_symbols()}
-            try:
-                max_catalog_entries = resolve_max_catalog_entries()
-            except ValueError as cfg_exc:
-                logger.warning(
-                    "Configuration %s invalide, défaut appliqué : %s",
-                    MAX_CATALOG_ENTRIES_ENV_VAR,
-                    sanitize_usage_error_message(str(cfg_exc)),
-                )
-                max_catalog_entries = MAX_CATALOG_ENTRIES
-            if normalized not in existing_symbols and len(existing_symbols) >= max_catalog_entries:
-                logger.warning(
-                    "Plafond du catalogue atteint (%d/%d) : %s ne sera pas persisté.",
-                    len(existing_symbols),
-                    max_catalog_entries,
-                    normalized,
-                )
-                entry = merge_catalog_market_data(None, fresh_stock, updated_at=resolved_now)
+            # Inutile de scanner tout le catalogue si le symbole existe déjà.
+            if existing is None:
+                existing_symbols = {
+                    item.strip().upper() for item in resolved_catalog_store.list_symbols()
+                }
+                try:
+                    max_catalog_entries = resolve_max_catalog_entries()
+                except ValueError as cfg_exc:
+                    logger.warning(
+                        "Configuration %s invalide, défaut appliqué : %s",
+                        MAX_CATALOG_ENTRIES_ENV_VAR,
+                        sanitize_usage_error_message(str(cfg_exc)),
+                    )
+                    max_catalog_entries = MAX_CATALOG_ENTRIES
+                if (
+                    normalized not in existing_symbols
+                    and len(existing_symbols) >= max_catalog_entries
+                ):
+                    logger.warning(
+                        "Plafond du catalogue atteint (%d/%d) : %s ne sera pas persisté.",
+                        len(existing_symbols),
+                        max_catalog_entries,
+                        normalized,
+                    )
+                    entry = merge_catalog_market_data(None, fresh_stock, updated_at=resolved_now)
+                else:
+                    entry = _persist_market_data_entry(
+                        resolved_catalog_store,
+                        fresh_stock=fresh_stock,
+                        existing=existing,
+                        now=resolved_now,
+                    )
             else:
                 entry = _persist_market_data_entry(
                     resolved_catalog_store,
@@ -4750,9 +4764,15 @@ def create_app(
     @application.post("/api/stocks/{symbol}/search")
     def api_search_stock(
         symbol: str,
+        background_tasks: BackgroundTasks,
+        defer_refresh: bool = False,
         profile: PortfolioProfile = Depends(_get_authenticated_profile),
     ) -> dict[str, Any]:
-        """Recherche les données marché à jour via yfinance sans appeler Gemini ni consommer le cooldown IA."""
+        """Recherche les données marché à jour via yfinance sans appeler Gemini ni consommer le cooldown IA.
+
+        Avec ``defer_refresh=true``, si une entrée catalogue valide existe déjà, elle est renvoyée
+        immédiatement et le rafraîchissement yfinance (s'il est périmé) s'exécute en tâche de fond.
+        """
         _enforce_search_rate_limit(profile)
         try:
             normalized = normalize_symbol(symbol, field_name="symbol")
@@ -4764,25 +4784,62 @@ def create_app(
 
         now = datetime.now(UTC)
         catalog_store = _get_catalog_store()
-        try:
-            entry, market_refreshed = _ensure_symbol_market_data(
-                normalized,
-                actor_type="user",
-                actor_id=profile.id,
-                operation="search",
-                catalog_store=catalog_store,
-                now=now,
-            )
-        except StockNotFoundError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=format_safe_symbol_error(exc),
-            ) from exc
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=format_safe_symbol_error(exc),
-            ) from exc
+        entry: CatalogEntry | None = None
+        market_refreshed = False
+        market_refresh_queued = False
+
+        if defer_refresh:
+            existing = _get_catalog_entry_safe(normalized)
+            if existing is not None and _has_valid_price(existing.stock):
+                entry = existing
+                try:
+                    cooldown_seconds = resolve_market_refresh_cooldown_seconds()
+                except ValueError:
+                    cooldown_seconds = DEFAULT_MARKET_REFRESH_COOLDOWN_SECONDS
+                if not _is_market_data_fresh(existing, now=now, cooldown_seconds=cooldown_seconds):
+                    market_refresh_queued = True
+
+                    def _bg_refresh_market() -> None:
+                        try:
+                            _ensure_symbol_market_data(
+                                normalized,
+                                actor_type="user",
+                                actor_id=profile.id,
+                                operation="search",
+                                catalog_store=catalog_store,
+                                existing_entry=existing,
+                                has_existing_entry=True,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Rafraîchissement marché en fond échoué pour %s (%s) : %s",
+                                normalized,
+                                type(exc).__name__,
+                                sanitize_usage_error_message(str(exc)),
+                            )
+
+                    background_tasks.add_task(_bg_refresh_market)
+
+        if entry is None:
+            try:
+                entry, market_refreshed = _ensure_symbol_market_data(
+                    normalized,
+                    actor_type="user",
+                    actor_id=profile.id,
+                    operation="search",
+                    catalog_store=catalog_store,
+                    now=now,
+                )
+            except StockNotFoundError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=format_safe_symbol_error(exc),
+                ) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=format_safe_symbol_error(exc),
+                ) from exc
 
         assert entry is not None
         market_updated_at = entry.market_updated_at or entry.updated_at
@@ -4815,6 +4872,7 @@ def create_app(
                 eval_updated_at.isoformat() if eval_updated_at is not None else None
             ),
             "market_refreshed": market_refreshed,
+            "market_refresh_queued": market_refresh_queued,
         }
 
     @application.post("/api/eval/{symbol}")

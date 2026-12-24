@@ -244,7 +244,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     (w) => w.symbol.toUpperCase() === activeSymbol,
   );
 
-  const runSearch = async (sym: string) => {
+  const runSearch = async (sym: string, options?: { deferRefresh?: boolean }) => {
     const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
     const reqId = ++searchRequestSeqRef.current;
@@ -257,7 +257,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     setShowSources(false);
     setTradeMessage(null);
     try {
-      const res = await api.searchStock(cleaned);
+      const res = await api.searchStock(cleaned, options);
       if (reqId !== searchRequestSeqRef.current) return;
       setSearchData(res);
     } catch (err) {
@@ -344,7 +344,7 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
     setActiveIndex(-1);
     if (selectedSymbol) {
       setSymbolInput(selectedSymbol);
-      void runSearch(selectedSymbol);
+      void runSearch(selectedSymbol, { deferRefresh: true });
     } else {
       searchRequestSeqRef.current += 1;
       tradeRequestSeqRef.current += 1;
@@ -736,6 +736,11 @@ export const StockDetailPage: React.FC<StockDetailPageProps> = ({
                 <span>
                   · Cours au {new Date(searchData.market_updated_at).toLocaleDateString('fr-FR')}
                 </span>
+                {searchData.market_refresh_queued && (
+                  <span className="text-slate-400 dark:text-[#64748B]">
+                    · Actualisation du cours en cours…
+                  </span>
+                )}
                 {searchData.evaluation_updated_at && (
                   <span>
                     ·{' '}
