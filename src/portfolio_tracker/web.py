@@ -4352,6 +4352,18 @@ def create_app(
             now=datetime.now(UTC),
             cooldown_seconds=cooldown_seconds,
         )
+        if market_refresh_queued:
+            # Limite aussi les refresh marché par profil pour éviter le contournement via watch/delete.
+            market_wait_seconds = search_rate_limiter.check_and_record(actor_id)
+            if market_wait_seconds is not None:
+                logger.warning(
+                    "Rafraîchissement marché ignoré pour %s (%s, %s) : limite atteinte (retry dans %ds).",
+                    symbol,
+                    operation,
+                    actor_id,
+                    max(1, math.ceil(market_wait_seconds)),
+                )
+                market_refresh_queued = False
         evaluation_queued = existing is None or existing.evaluation is None
         claimed_by_this_request = False
         claim_month = current_month_utc(datetime.now(UTC))

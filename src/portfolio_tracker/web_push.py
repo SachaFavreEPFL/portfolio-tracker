@@ -25,6 +25,10 @@ from portfolio_tracker.firestore_store import (
     DEFAULT_PROFILES_COLLECTION,
     FirestoreStoreError,
     _BaseFirestoreStore,
+    _call_with_timeout,
+    _get_doc_in_transaction,
+    _run_transaction,
+    _stream_in_transaction,
     _to_utc,
 )
 
@@ -208,7 +212,7 @@ class FirestorePushSubscriptionStore(_BaseFirestoreStore, PushSubscriptionStore)
 
     def list_for_profile(self, profile_id: str) -> list[PushSubscriptionRecord]:
         try:
-            docs = self._subcollection(profile_id).stream()
+            docs = _call_with_timeout(self._subcollection(profile_id).stream)
             records: list[PushSubscriptionRecord] = []
             for doc in docs:
                 raw = doc.to_dict()
@@ -232,34 +236,60 @@ class FirestorePushSubscriptionStore(_BaseFirestoreStore, PushSubscriptionStore)
         record: PushSubscriptionRecord,
     ) -> PushSubscriptionRecord:
         try:
+            client = self._get_client()
             col = self._subcollection(profile_id)
             doc_ref = col.document(record.id)
-            snapshot = doc_ref.get()
-            created_at = _to_utc(record.created_at)
-            if getattr(snapshot, "exists", False):
-                existing_data = snapshot.to_dict() or {}
-                raw_created = existing_data.get("created_at")
-                if isinstance(raw_created, datetime):
-                    created_at = _to_utc(raw_created)
-            updated_at = _to_utc(record.updated_at)
-            stored = record.model_copy(
-                update={"created_at": created_at, "updated_at": updated_at}
-            )
-            doc_ref.set(
-                {
-                    "id": stored.id,
-                    "endpoint": stored.endpoint,
-                    "keys": stored.keys.model_dump(mode="json"),
-                    "created_at": stored.created_at,
-                    "updated_at": stored.updated_at,
-                }
-            )
-            # Plafonne le nombre d'appareils conservés par profil.
-            all_records = self.list_for_profile(profile_id)
-            if len(all_records) > self._max_per_profile:
-                for stale in all_records[self._max_per_profile :]:
-                    col.document(stale.id).delete()
-            return stored
+
+            def _txn(transaction: Any) -> PushSubscriptionRecord:
+                snapshot = _get_doc_in_transaction(doc_ref, transaction)
+                created_at = _to_utc(record.created_at)
+                if getattr(snapshot, "exists", False):
+                    existing_data = snapshot.to_dict() or {}
+                    raw_created = existing_data.get("created_at")
+                    if isinstance(raw_created, datetime):
+                        created_at = _to_utc(raw_created)
+                updated_at = _to_utc(record.updated_at)
+                stored = record.model_copy(
+                    update={"created_at": created_at, "updated_at": updated_at}
+                )
+
+                # Lit la sous-collection dans la transaction avant toute écriture (exigence Firestore).
+                existing_records: list[PushSubscriptionRecord] = []
+                for doc in _stream_in_transaction(col, transaction):
+                    if doc.id == stored.id:
+                        continue
+                    raw = doc.to_dict()
+                    if not isinstance(raw, Mapping):
+                        continue
+                    payload = dict(raw)
+                    payload.setdefault("id", doc.id)
+                    try:
+                        existing_records.append(PushSubscriptionRecord.model_validate(payload))
+                    except ValidationError:
+                        continue
+
+                transaction.set(
+                    doc_ref,
+                    {
+                        "id": stored.id,
+                        "endpoint": stored.endpoint,
+                        "keys": stored.keys.model_dump(mode="json"),
+                        "created_at": stored.created_at,
+                        "updated_at": stored.updated_at,
+                    },
+                )
+                # Plafonne le nombre d'appareils conservés par profil de manière atomique.
+                all_records = sorted(
+                    [*existing_records, stored],
+                    key=lambda rec: rec.updated_at,
+                    reverse=True,
+                )
+                if len(all_records) > self._max_per_profile:
+                    for stale in all_records[self._max_per_profile :]:
+                        transaction.delete(col.document(stale.id))
+                return stored
+
+            return _run_transaction(client, _txn)  # type: ignore[no-any-return]
         except FirestoreStoreError:
             raise
         except Exception as exc:
@@ -270,10 +300,10 @@ class FirestorePushSubscriptionStore(_BaseFirestoreStore, PushSubscriptionStore)
     def delete(self, profile_id: str, subscription_id: str) -> bool:
         try:
             doc_ref = self._subcollection(profile_id).document(subscription_id)
-            snapshot = doc_ref.get()
+            snapshot = _call_with_timeout(doc_ref.get)
             if not getattr(snapshot, "exists", False):
                 return False
-            doc_ref.delete()
+            _call_with_timeout(doc_ref.delete)
             return True
         except Exception as exc:
             raise FirestoreStoreError(

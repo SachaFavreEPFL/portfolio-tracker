@@ -146,6 +146,7 @@ export const App: React.FC = () => {
   const adviseInFlightRef = useRef(false);
   const loadedAdvisoryProfileRef = useRef<string | null>(null);
   const skipNextPortfolioFetchRef = useRef<string | null>(null);
+  const bootstrapSeqRef = useRef(0);
 
   const profileId = profile?.id ?? null;
   const activeProfileIdRef = useRef<string | null>(profileId);
@@ -408,17 +409,14 @@ export const App: React.FC = () => {
   );
 
   const bootstrap = useCallback(async () => {
+    const seq = ++bootstrapSeqRef.current;
     setBootstrapping(true);
     setBootstrapError(null);
     setPortfolioError(null);
-    // Lance /api/me et /api/portfolio en parallèle pour éviter une cascade réseau au démarrage.
-    const mePromise = api.getMe();
-    const portfolioPromise = api.getPortfolio().then(
-      (data) => ({ ok: true as const, data }),
-      (err: unknown) => ({ ok: false as const, err }),
-    );
     try {
-      const me = await mePromise;
+      // Vérifie d'abord la session pour éviter un 401 inutile sur /api/portfolio.
+      const me = await api.getMe();
+      if (bootstrapSeqRef.current !== seq) return;
       activeProfileIdRef.current = me.id;
       skipNextPortfolioFetchRef.current = me.id;
       setProfile(me);
@@ -427,12 +425,16 @@ export const App: React.FC = () => {
       setBootstrapping(false);
       void fetchQuota();
 
-      const portfolioResult = await portfolioPromise;
-      if (activeProfileIdRef.current !== me.id) return;
-      if (portfolioResult.ok) {
-        setPortfolio(portfolioResult.data);
-      } else {
-        const err = portfolioResult.err;
+      try {
+        const data = await api.getPortfolio();
+        if (bootstrapSeqRef.current !== seq || activeProfileIdRef.current !== me.id) {
+          return;
+        }
+        setPortfolio(data);
+      } catch (err) {
+        if (bootstrapSeqRef.current !== seq || activeProfileIdRef.current !== me.id) {
+          return;
+        }
         if (err instanceof ApiError && err.status === 401) {
           activeProfileIdRef.current = null;
           setProfile(null);
@@ -452,11 +454,14 @@ export const App: React.FC = () => {
               : 'Impossible de charger le portefeuille.',
           );
         }
+      } finally {
+        if (bootstrapSeqRef.current === seq) {
+          setPortfolioLoading(false);
+        }
       }
-      setPortfolioLoading(false);
     } catch (err) {
+      if (bootstrapSeqRef.current !== seq) return;
       skipNextPortfolioFetchRef.current = null;
-      void portfolioPromise;
       if (err instanceof ApiError && err.status === 401) {
         setProfile(null);
         setPortfolio(null);
@@ -578,12 +583,14 @@ export const App: React.FC = () => {
   ]);
 
   const handleAuthenticated = (nextProfile: ProfileOut) => {
+    bootstrapSeqRef.current += 1;
     activeProfileIdRef.current = nextProfile.id;
     setProfile(nextProfile);
     setActiveTab('portfolio');
   };
 
   const handleLoggedOut = useCallback(() => {
+    bootstrapSeqRef.current += 1;
     activeProfileIdRef.current = null;
     clearAdvisoryState(loadedAdvisoryProfileRef.current);
     loadedAdvisoryProfileRef.current = null;

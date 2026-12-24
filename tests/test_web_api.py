@@ -4175,6 +4175,54 @@ def test_api_positions_watch_enforces_initial_eval_rate_limit(
     assert evaluator.calls == ["FIRST"]
 
 
+def test_api_positions_watch_enforces_market_refresh_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "test-client-id.apps.googleusercontent.com")
+    monkeypatch.setenv("PWA_SESSION_SECRET", "s" * 40)
+    monkeypatch.setenv("PORTFOLIO_SEARCH_RATE_LIMIT_MAX", "1")
+    monkeypatch.setenv("PORTFOLIO_SEARCH_RATE_LIMIT_WINDOW_SECONDS", "3600")
+    monkeypatch.setenv("PORTFOLIO_POSITION_EVAL_RATE_LIMIT_MAX", "0")
+
+    class _NoopEvaluator:
+        def evaluate(self, stock: StockData) -> StockEvaluation:
+            raise AssertionError(f"Ne doit pas évaluer {stock.symbol}")
+
+    market_data = _FakeMarketDataProvider(
+        {
+            "FIRST": StockData(symbol="FIRST", name="First", price=100.0, currency="USD"),
+            "SECOND": StockData(symbol="SECOND", name="Second", price=100.0, currency="USD"),
+        }
+    )
+
+    alice = _make_profile(profile_id="alice", email="alice@example.com", positions=[])
+    store = _FakePortfolioStore(PreferencesConfig(profiles=[alice]))
+    catalog_store = JsonCatalogStore(tmp_path / "catalog-market-rate-limit")
+    _mock_google_id_token(
+        monkeypatch,
+        {"alice-token": {"email": "alice@example.com", "email_verified": True}},
+    )
+    app = create_app(
+        store=store,
+        catalog_store=catalog_store,
+        market_data=market_data,
+        evaluator=_NoopEvaluator(),
+    )
+    client = TestClient(app, headers={"Origin": "http://testserver"})
+    assert client.post("/api/auth/google", json={"id_token": "alice-token"}).status_code == 200
+
+    first = client.post("/api/positions/watch", json={"symbol": "FIRST"})
+    assert first.status_code == 200
+    assert first.json()["market_refresh_queued"] is True
+    assert market_data.calls == [("FIRST", True)]
+
+    second = client.post("/api/positions/watch", json={"symbol": "SECOND"})
+    assert second.status_code == 200
+    assert second.json()["market_refresh_queued"] is False
+    assert market_data.calls == [("FIRST", True)]
+
+
 def test_api_search_stock_respects_30min_market_cooldown(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
