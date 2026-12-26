@@ -585,6 +585,8 @@ export const App: React.FC = () => {
   const handleAuthenticated = (nextProfile: ProfileOut) => {
     bootstrapSeqRef.current += 1;
     activeProfileIdRef.current = nextProfile.id;
+    setBootstrapping(false);
+    setBootstrapError(null);
     setProfile(nextProfile);
     setActiveTab('portfolio');
   };
@@ -592,10 +594,17 @@ export const App: React.FC = () => {
   const handleLoggedOut = useCallback(() => {
     bootstrapSeqRef.current += 1;
     activeProfileIdRef.current = null;
+    skipNextPortfolioFetchRef.current = null;
     clearAdvisoryState(loadedAdvisoryProfileRef.current);
     loadedAdvisoryProfileRef.current = null;
+    // Un 401 sur /api/me incrémente bootstrapSeqRef : bootstrap() sort alors tôt sans
+    // exécuter setBootstrapping(false). On réinitialise donc explicitement l'état ici.
+    setBootstrapping(false);
+    setBootstrapError(null);
     setProfile(null);
     setPortfolio(null);
+    setPortfolioLoading(false);
+    setPortfolioError(null);
     setQuota(null);
     setEvalJob(null);
     setEvalResult(null);
